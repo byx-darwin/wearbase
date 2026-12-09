@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-latest, macos-15, windows-latest]
+        platform: [ubuntu-latest]
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -110,17 +110,6 @@ jobs:
       - name: Run workspace tests and doctests
         working-directory: ${{ steps.project.outputs.directory }}
         run: cargo test --locked --workspace --all-features
-
-      - name: Exercise Windows file rotation and hard-link protection
-        if: runner.os == 'Windows' && hashFiles('cargo-generate.toml') != ''
-        shell: bash
-        run: |
-          source_dir=$(mktemp -d)
-          git archive HEAD | tar -xf - -C "$source_dir"
-          cargo +stable generate --path "$source_dir" --destination "$RUNNER_TEMP" --name template-storage-ci --vcs none --no-workspace --silent --define 'project_kind=server' --define 'description=Windows storage tests'
-          cd "$RUNNER_TEMP/template-storage-ci"
-          cargo generate-lockfile
-          cargo test --locked -p template-storage-ci-server bounded_file::
 
       - name: Set up Python for generated project checks
         if: runner.os == 'Linux' && hashFiles('cargo-generate.toml') != ''
@@ -234,35 +223,15 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
             cross: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
             cross: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
             cross: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            ext: ""
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            ext: ""
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            ext: ".exe"
-            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -314,8 +283,6 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          EXE_EXT: ${{ matrix.ext }}
-          ARCHIVE_FORMAT: ${{ matrix.archive }}
         run: |
           BINARY_TARGETS=$(cargo metadata --locked --no-deps --format-version 1 | jq -ej '
             [.packages[].targets[] | select(.kind == ["bin"]) | .name]
@@ -323,19 +290,11 @@ jobs:
             | if length > 0 then join(" ") else error("Expected at least one binary target") end
           ')
           read -r -a BIN_NAMES <<< "$BINARY_TARGETS"
-          BIN_FILES=()
-          for name in "${BIN_NAMES[@]}"; do
-            BIN_FILES+=("$name$EXE_EXT")
-          done
           RELEASE_DIR="target/$TARGET/release"
-          ARCHIVE_NAME="${BIN_NAMES[0]}-${GITHUB_REF_NAME#v}-$TARGET.$ARCHIVE_FORMAT"
+          ARCHIVE_NAME="${BIN_NAMES[0]}-${GITHUB_REF_NAME#v}-$TARGET.tar.gz"
           cd "$RELEASE_DIR"
 
-          if [[ "$ARCHIVE_FORMAT" == tar.gz ]]; then
-            tar czf "$ARCHIVE_NAME" "${BIN_FILES[@]}"
-          else
-            7z a -tzip "$ARCHIVE_NAME" "${BIN_FILES[@]}"
-          fi
+          tar czf "$ARCHIVE_NAME" "${BIN_NAMES[@]}"
 
           sha256sum -- "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256"
           printf 'archive=%s/%s\n' "$RELEASE_DIR" "$ARCHIVE_NAME" >> "$GITHUB_OUTPUT"
@@ -372,7 +331,7 @@ jobs:
       - name: Generate checksums file
         working-directory: artifacts
         run: |
-          sha256sum -- *.tar.gz *.zip > checksums.sha256
+          sha256sum -- *.tar.gz > checksums.sha256
 
       - name: Generate changelog
         uses: orhun/git-cliff-action@v4
