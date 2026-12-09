@@ -1,0 +1,51 @@
+[package]
+name = "wearbase-server"
+description = "Laravel + Volo-HTTP server for wearbase"
+categories = ["web-programming::http-server"]
+keywords = ["http", "server"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+wearbase-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
+http-body = "1"
+motore = "0.4.1"
+serde_json.workspace = true
+tracing.workspace = true
+time = { version = "0.3", features = ["formatting", "parsing"] }
+regex = "1"
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
+tokio = { workspace = true, features = ["net"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing-subscriber.workspace = true
+volo = "0.12.5"
+volo-http = { version = "=0.5.7", default-features = false, features = ["http1", "server"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+[dependencies.laravel]
+package = "laravel-rust"
+version = "=0.2.0"
+default-features = false
+features = [
+    "database-postgres",
+    "redis",
+]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,90 @@
+[workspace]
+members = ["crates/*", "apps/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+authors = ["byx-darwin"]
+edition = "2024"
+rust-version = "1.99.0"
+license = "MIT"
+documentation = "https://github.com/byx-darwin/wearbase#readme"
+repository = "https://github.com/byx-darwin/wearbase"
+readme = "README.md"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.18"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "signal"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# CLI dependencies
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
+miette = { version = "7", features = ["fancy"] }
+dirs = "6"
+toml = "0.8.23"
+tempfile = "3"
+is-terminal = "0.4"
+
+# CLI testing
+assert_cmd = "2"
+predicates = "3"
+
+# Uncomment when needed for your CLI tool:
+# reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# indicatif = "0.17"
+# console = "0.15"
+# Security: uncomment when your CLI handles secrets, tokens, or passwords.
+secrecy = "0.11"
+# dotenvy = "0.15"
+# self_update = "0.42"
+# owo-colors = "4"
+
+# workspace crates
+wearbase-core = { version = "0.1.0", path = "crates/core" }
+
+# Shared versions for test and benchmark dependencies.
+criterion = { version = "0.5", features = ["html_reports"] }
+rstest = "0.25"
+proptest = "1"
+
+[workspace.lints.rust]
+# The CLI explicitly allows its Unix SIGPIPE reset. The core library forbids unsafe code.
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Hard blockers (matches CLAUDE.md non-negotiables)
+todo = "deny"
+dbg_macro = "deny"
+
+# Production hygiene (promoted to error by CI's -D warnings)
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unwrap_in_result = "warn"
+
+# Documentation discipline
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+allow_attributes_without_reason = "warn"
+
+# Pedantic group
+pedantic = { level = "warn", priority = -1 }
+
+# Cargo.toml hygiene
+cargo = { level = "warn", priority = -1 }
+
+# Security
+indexing_slicing = "warn"
+
+# Pedantic lints that are too noisy for this template
+similar_names = "allow"
+module_name_repetitions = "allow"

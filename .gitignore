@@ -1,0 +1,28 @@
+/target/
+/database.sqlite*
+.vscode/
+
+# Local agent and editor state
+.claude-flow/
+.swarm/
+.claude/
+.codegraph/
+.mcp.json
+ruvector.db
+.idea/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+.env.local
+*.pem
+*.key
+*.p12
+*.cer
+*.pfx
+.ssh/
+secrets/
+credentials/
+.aws/
+.gcloud/

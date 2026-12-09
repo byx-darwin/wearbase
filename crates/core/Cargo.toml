@@ -1,0 +1,29 @@
+[package]
+name = "wearbase-core"
+description = "Core library for wearbase"
+categories = ["development-tools"]
+keywords = ["cli"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+rstest.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "config_bench"
+harness = false
+
+[lints]
+workspace = true

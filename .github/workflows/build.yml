@@ -1,0 +1,396 @@
+name: build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - v*
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_BUILD_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+
+jobs:
+  # ── PR checks: fast feedback ─────────────────────────────────
+  build-rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --component llvm-tools-preview
+
+      - name: Install cargo-generate
+        if: hashFiles('cargo-generate.toml') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate@0.23.8
+
+      - name: Prepare workspace
+        id: project
+        shell: bash
+        run: |
+          if [[ -f cargo-generate.toml ]]; then
+            cargo +stable generate --path . --name template-ci --vcs none --no-workspace --silent --define 'description=Generated template CI project'
+            project_dir=template-ci
+          else
+            project_dir=.
+          fi
+          cd "$project_dir"
+          test -f Cargo.lock || cargo generate-lockfile
+          echo "directory=$project_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install cargo-deny
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Install cargo-audit
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-audit
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.project.outputs.directory }} -> target
+
+      - name: Install nightly rustfmt
+        if: runner.os == 'Linux'
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+
+      - name: Check code format
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo +nightly fmt --all -- --check
+
+      - name: Check the package for errors
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo check --locked --workspace --all-targets --all-features
+
+      - name: Build the workspace
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo build --locked --workspace --all-features
+
+      - name: Lint rust sources
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Check dependency licenses and advisories
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo deny check
+
+      - name: Check for known security vulnerabilities
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo audit
+
+      - name: Execute rust tests
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo nextest run --locked --workspace --all-features
+
+      - name: Run workspace tests and doctests
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo test --locked --workspace --all-features
+
+      - name: Exercise Windows file rotation and hard-link protection
+        if: runner.os == 'Windows' && hashFiles('cargo-generate.toml') != ''
+        shell: bash
+        run: |
+          source_dir=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$source_dir"
+          cargo +stable generate --path "$source_dir" --destination "$RUNNER_TEMP" --name template-storage-ci --vcs none --no-workspace --silent --define 'project_kind=server' --define 'description=Windows storage tests'
+          cd "$RUNNER_TEMP/template-storage-ci"
+          cargo generate-lockfile
+          cargo test --locked -p template-storage-ci-server bounded_file::
+
+      - name: Set up Python for generated project checks
+        if: runner.os == 'Linux' && hashFiles('cargo-generate.toml') != ''
+        uses: actions/setup-python@v5
+        with:
+          # github-slugger 0.0.3 fails to import on Python 3.14.
+          python-version: '3.11'
+
+      - name: Verify generated skills and exercise server and combined templates
+        if: runner.os == 'Linux' && hashFiles('cargo-generate.toml') != ''
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/skills-venv"
+          skills_python="$RUNNER_TEMP/skills-venv/bin/python"
+          "$skills_python" -m pip install -r scripts/generated-skills-requirements.txt
+          "$skills_python" scripts/test-generated-skills.py
+          "$skills_python" scripts/check-generated-skills.py cli "${{ steps.project.outputs.directory }}"
+          python3 "${{ steps.project.outputs.directory }}/apps/cli/tests/logging_contract.py" "${{ steps.project.outputs.directory }}/target/debug/template-ci"
+          source_dir=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$source_dir"
+          for kind in server both; do
+            name="template-$kind-ci"
+            options=()
+            if [[ "$kind" == both ]]; then
+              options=(--define laravel_session=memory --define laravel_database=sqlite --define laravel_views=true --define traceway=true)
+            fi
+            cargo +stable generate --path "$source_dir" --destination "$RUNNER_TEMP" --name "$name" --vcs none --no-workspace --silent --define 'description=Generated template CI project' --define "project_kind=$kind" "${options[@]}"
+            "$skills_python" scripts/check-generated-skills.py "$kind" "$RUNNER_TEMP/$name"
+            (
+              cd "$RUNNER_TEMP/$name"
+              test -f apps/server/Cargo.toml
+              if [[ "$kind" == server ]]; then
+                test ! -e apps/cli
+              else
+                test -f apps/cli/Cargo.toml
+              fi
+              cargo generate-lockfile
+              MSRV=$(sed -nE 's/^rust-version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' Cargo.toml)
+              test -n "$MSRV"
+              rustup toolchain install "$MSRV" --profile minimal --no-self-update
+              cargo "+$MSRV" check --locked --workspace --all-features
+              cargo +nightly fmt --all -- --check
+              cargo build --locked --workspace --all-features
+              cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+              cargo test --locked --workspace --all-features
+              python3 apps/server/tests/smoke.py "target/debug/$name-server"
+              python3 apps/server/tests/bounded_file.py "target/debug/$name-server"
+              if [[ "$kind" == both ]]; then
+                python3 apps/cli/tests/logging_contract.py "target/debug/$name"
+                "$skills_python" -m pip install opentelemetry-proto==1.46.1
+                "$skills_python" apps/server/tests/traceway.py "target/debug/$name-server"
+              fi
+              cargo deny check
+              cargo audit
+            )
+          done
+
+  # ── MSRV check ─────────────────────────────────────────────
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-generate
+        if: hashFiles('cargo-generate.toml') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate@0.23.8
+
+      - name: Prepare workspace
+        id: project
+        shell: bash
+        run: |
+          if [[ -f cargo-generate.toml ]]; then
+            cargo +stable generate --path . --name template-ci --vcs none --no-workspace --silent --define 'description=Generated template CI project'
+            project_dir=template-ci
+          else
+            project_dir=.
+          fi
+          cd "$project_dir"
+          test -f Cargo.lock || cargo generate-lockfile
+          echo "directory=$project_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Parse MSRV from Cargo.toml
+        id: msrv
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          MSRV=$(sed -nE 's/^rust-version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' Cargo.toml)
+          test -n "$MSRV"
+          echo "msrv=$MSRV" >> "$GITHUB_OUTPUT"
+
+      - name: Install MSRV toolchain
+        env:
+          MSRV: ${{ steps.msrv.outputs.msrv }}
+        run: rustup toolchain install "$MSRV" --profile minimal
+
+      - name: Check with MSRV toolchain
+        working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          MSRV: ${{ steps.msrv.outputs.msrv }}
+        run: cargo "+$MSRV" check --locked --workspace --all-features
+
+  # ── Binary builds for release ──────────────────────────────
+  build-binaries:
+    needs: build-rust
+    if: startsWith(github.ref, 'refs/tags/')
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: ""
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            ext: ""
+            archive: tar.gz
+            cross: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: ""
+            archive: tar.gz
+            cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            ext: ""
+            archive: tar.gz
+            cross: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: ""
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: ""
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: ".exe"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-generate
+        if: hashFiles('cargo-generate.toml') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate@0.23.8
+
+      - name: Prepare release workspace
+        id: project
+        shell: bash
+        run: |
+          if [[ -f cargo-generate.toml ]]; then
+            cargo +stable generate --path . --name rust-lib-template --vcs none --no-workspace --silent --define 'description=Rust CLI template release'
+            project_dir=rust-lib-template
+          else
+            project_dir=.
+          fi
+          cd "$project_dir"
+          test -f Cargo.lock || cargo generate-lockfile
+          echo "directory=$project_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Install cross-compilation toolchain
+        if: matrix.cross
+        uses: taiki-e/install-action@cross
+
+      - name: Install Rust target
+        if: "!matrix.cross"
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binary
+        if: "!matrix.cross"
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cargo build --locked --workspace --release --target ${{ matrix.target }}
+
+      - name: Build release binary (cross)
+        if: matrix.cross
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: cross build --locked --workspace --release --target ${{ matrix.target }}
+
+      - name: Package artifact
+        id: package
+        working-directory: ${{ steps.project.outputs.directory }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE_EXT: ${{ matrix.ext }}
+          ARCHIVE_FORMAT: ${{ matrix.archive }}
+        run: |
+          BINARY_TARGETS=$(cargo metadata --locked --no-deps --format-version 1 | jq -ej '
+            [.packages[].targets[] | select(.kind == ["bin"]) | .name]
+            | sort
+            | if length > 0 then join(" ") else error("Expected at least one binary target") end
+          ')
+          read -r -a BIN_NAMES <<< "$BINARY_TARGETS"
+          BIN_FILES=()
+          for name in "${BIN_NAMES[@]}"; do
+            BIN_FILES+=("$name$EXE_EXT")
+          done
+          RELEASE_DIR="target/$TARGET/release"
+          ARCHIVE_NAME="${BIN_NAMES[0]}-${GITHUB_REF_NAME#v}-$TARGET.$ARCHIVE_FORMAT"
+          cd "$RELEASE_DIR"
+
+          if [[ "$ARCHIVE_FORMAT" == tar.gz ]]; then
+            tar czf "$ARCHIVE_NAME" "${BIN_FILES[@]}"
+          else
+            7z a -tzip "$ARCHIVE_NAME" "${BIN_FILES[@]}"
+          fi
+
+          sha256sum -- "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256"
+          printf 'archive=%s/%s\n' "$RELEASE_DIR" "$ARCHIVE_NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ steps.project.outputs.directory }}/${{ steps.package.outputs.archive }}
+            ${{ steps.project.outputs.directory }}/${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+
+  # ── GitHub Release ─────────────────────────────────────────
+  release:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: "*-*"
+          merge-multiple: true
+
+      - name: Generate checksums file
+        working-directory: artifacts
+        run: |
+          sha256sum -- *.tar.gz *.zip > checksums.sha256
+
+      - name: Generate changelog
+        uses: orhun/git-cliff-action@v4
+        id: git-cliff
+        with:
+          config: cliff.toml
+          args: -vv --latest --strip header
+        env:
+          OUTPUT: CHANGES.md
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          body: ${{ steps.git-cliff.outputs.content }}
+          generate_release_notes: true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: artifacts/checksums.sha256
