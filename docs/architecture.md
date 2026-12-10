@@ -44,7 +44,9 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 - 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
 - 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
 
-角色分配的差异预览和 TOTP 验证各自签发凭据。`SecurityService.VerifyStepUp` 校验已绑定的验证器，并签发一张有效期为 2 分钟的单次票据，绑定当前会话、目标用户、角色和预期版本。`IamService.AssignRole` 在写入时复查权限，并在同一个事务中消耗票据和需要的差异确认凭据。登录和逐笔验证共用 TOTP 的已使用时间步，防止同一个验证码被重复使用。
+角色分配和角色权限变更默认要求 TOTP，差异预览由原有的业务确认配置管理。拥有 `security:policy:manage` 的会话可通过 `SecurityService.ListStepUpPolicies` 和 `SetStepUpPolicy` 读取和保存每项策略，默认有效期为 120 秒，可设为 30 至 600 秒。数据库迁移向内置管理员角色授予此权限并推进角色版本。内置管理员保留此权限，以便在分配策略管理角色后仍可管理策略。
+
+`SecurityService.VerifyStepUp` 校验已绑定的验证器，签发绑定会话、目标、变更内容、目标版本和策略版本的单次票据。两项 IAM 写入在同一个事务中复查当前权限和策略，并消费所需的票据及差异确认凭据。更新策略会使该操作的旧票据失效。登录和逐笔验证共用 TOTP 的已使用时间步。
 
 ## 本地验证
 

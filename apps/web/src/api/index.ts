@@ -28,6 +28,9 @@ import type {
   SetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
+  ListStepUpPoliciesResponse,
+  SetStepUpPolicyRequest,
+  StepUpPolicyItem,
   VerifyStepUpRequest,
   VerifyStepUpResponse,
   VerifyTotpRequest,
@@ -45,6 +48,14 @@ interface ManualOptions {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
+  return isObject(value) &&
+    (value.operation === "ASSIGN_ROLE" || value.operation === "SET_ROLE_PERMISSIONS") &&
+    typeof value.required === "boolean" && typeof value.ttlSeconds === "number" &&
+    Number.isInteger(value.ttlSeconds) && value.ttlSeconds >= 30 && value.ttlSeconds <= 600 &&
+    typeof value.revision === "string" && /^[1-9]\d{0,18}$/.test(value.revision);
 }
 
 function invalidResponse(): ApiError {
@@ -383,7 +394,7 @@ export const api = {
     });
   },
 
-  setRolePermissions(params: SetRolePermissionsRequest): Promise<SetRolePermissionsResponse> {
+  setRolePermissions(params: Omit<SetRolePermissionsRequest, "stepUpToken"> & { stepUpToken?: string }): Promise<SetRolePermissionsResponse> {
     return request<SetRolePermissionsResponse>("/IamService/SetRolePermissions", {
       body: params,
       manual: true,
@@ -391,7 +402,35 @@ export const api = {
     });
   },
 
-  verifyStepUp(params: VerifyStepUpRequest): Promise<VerifyStepUpResponse> {
+  listStepUpPolicies(options: ManualOptions = {}): Promise<ListStepUpPoliciesResponse> {
+    return request<ListStepUpPoliciesResponse>("/SecurityService/ListStepUpPolicies", {
+      body: {},
+      manual: options.manual === true,
+      validate: (data) => {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length !== 2 ||
+            !data.items.every(isStepUpPolicy) || new Set(data.items.map((item) => item.operation)).size !== 2) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  setStepUpPolicy(params: SetStepUpPolicyRequest): Promise<StepUpPolicyItem> {
+    return request<StepUpPolicyItem>("/SecurityService/SetStepUpPolicy", {
+      body: params,
+      manual: true,
+      validate: (data) => {
+        if (!isStepUpPolicy(data) || data.operation !== params.operation) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  verifyStepUp(params: { code: string } & (
+    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never } |
+    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never }
+  )): Promise<VerifyStepUpResponse> {
     return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {
       body: params,
       manual: true,

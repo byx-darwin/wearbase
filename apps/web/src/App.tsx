@@ -11,6 +11,7 @@ import { Login } from "./pages/Login";
 import { Permissions } from "./pages/Permissions";
 import { Review } from "./pages/Review";
 import { Roles } from "./pages/Roles";
+import { StepUpPolicies } from "./pages/StepUpPolicies";
 import { TotpSetup } from "./pages/TotpSetup";
 import { TotpVerify } from "./pages/TotpVerify";
 import { Users } from "./pages/Users";
@@ -75,6 +76,14 @@ export default function App() {
           element={
             <RequirePermission permission="permission:read">
               <Permissions />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="security/step-up"
+          element={
+            <RequirePermission permission="security:policy:manage">
+              <StepUpPolicies />
             </RequirePermission>
           }
         />

@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use wearbase_server::{
     domain::{
         ApiError, BusinessCode, EnterpriseProvider, MockEnterpriseProvider, NoopIdentityVerifier,
-        Permission, TotpVerifier,
+        Permission, RateLimiter, TotpVerifier,
     },
     proto::admin::v1,
     service::{self, AppConfig, AppState, Clock, FixedClock, Principal},
@@ -49,6 +49,94 @@ fn test_state(rate_limit: u64) -> (AppState, Arc<FixedClock>) {
         rate_limit,
         ..AppConfig::default()
     })
+}
+
+// Legacy confirmation tests opt out of step-up through the protected policy API.
+async fn disable_role_permission_step_up(state: &AppState, credential: &str) {
+    let principal = principal_for(state, credential).await;
+    service::security::set_step_up_policy(
+        state,
+        &principal,
+        credential,
+        &v1::SetStepUpPolicyRequest {
+            operation: v1::StepUpOperation::SetRolePermissions.into(),
+            required: Some(false),
+            ttl_seconds: 120,
+            expected_revision: 1,
+        },
+    )
+    .await
+    .expect("disable role permission step-up for the legacy confirmation fixture");
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keeps legacy confirmation cases readable"
+)]
+async fn set_role_permissions(
+    state: &AppState,
+    principal: &Principal,
+    credential: &str,
+    role_id: &str,
+    permissions: Vec<String>,
+    revision: i64,
+    preview: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<v1::SetRolePermissionsResponse, ApiError> {
+    service::iam::set_role_permissions(
+        state,
+        principal,
+        credential,
+        &v1::SetRolePermissionsRequest {
+            role_id: role_id.to_owned(),
+            permissions,
+            expected_revision: revision,
+            confirmation_token: preview.map(str::to_owned),
+            step_up_token: None,
+        },
+        now,
+    )
+    .await
+}
+
+async fn set_role_permissions_without_preview(
+    state: &AppState,
+    role_id: &str,
+    permissions: Vec<Permission>,
+    revision: i64,
+    auth: &WriteAuth<'_>,
+) -> Result<v1::SetRolePermissionsResponse, ApiError> {
+    let config = AppConfig {
+        sensitive_confirmation: false,
+        ..state.config.clone()
+    };
+    let limiter = RateLimiter::memory(config.rate_limit, config.rate_window);
+    let state = AppState::with_store(
+        config,
+        Arc::clone(&state.verifier),
+        Arc::clone(&state.clock),
+        state.store.clone(),
+        limiter,
+    );
+    let principal = Principal {
+        user_id: auth.operator_user_id.to_owned(),
+        permissions: auth.required.to_vec(),
+    };
+    let permissions = permissions
+        .iter()
+        .map(|permission| permission.code().to_owned())
+        .collect();
+    set_role_permissions(
+        &state,
+        &principal,
+        auth.session_token,
+        role_id,
+        permissions,
+        revision,
+        None,
+        state.now(),
+    )
+    .await
 }
 
 fn assert_code<T>(result: &Result<T, ApiError>, expected: BusinessCode) {
@@ -270,7 +358,7 @@ async fn test_should_run_approval_login_and_iam_flow() {
     assert!(users.items.iter().any(|user| user.user_id == "uA"));
 
     // AC-08: viewer cannot write role permissions.
-    let forbidden = service::iam::set_role_permissions(
+    let forbidden = set_role_permissions(
         &state,
         &viewer,
         "no-session",
@@ -288,11 +376,12 @@ async fn test_should_run_approval_login_and_iam_flow() {
 async fn test_should_gate_sensitive_writes_with_confirmation() {
     let (state, _clock) = test_state(1000);
     let (admin_credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &admin_credential).await;
     let admin = principal_for(&state, &admin_credential).await;
 
     // First write triggers a confirmation request.
     let target = vec!["user:read".to_owned(), "role:read".to_owned()];
-    let first = service::iam::set_role_permissions(
+    let first = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -316,7 +405,7 @@ async fn test_should_gate_sensitive_writes_with_confirmation() {
         .to_owned();
 
     // Confirming applies the change exactly once.
-    let confirmed = service::iam::set_role_permissions(
+    let confirmed = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -332,7 +421,7 @@ async fn test_should_gate_sensitive_writes_with_confirmation() {
     assert_eq!(confirmed.permissions, target);
 
     // Reusing the consumed token is rejected.
-    let reuse = service::iam::set_role_permissions(
+    let reuse = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -346,7 +435,7 @@ async fn test_should_gate_sensitive_writes_with_confirmation() {
     assert_code(&reuse, BusinessCode::ConfirmationRequired);
 
     // A stale revision is detected at preview time (before issuing a new token).
-    let stale_write = service::iam::set_role_permissions(
+    let stale_write = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -529,6 +618,7 @@ async fn test_should_bind_login_state_to_browser_nonce() {
 async fn test_should_apply_live_rbac_after_role_revocation() {
     let (state, _clock) = test_state(1000);
     let (credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &credential).await;
     let session = state
         .store
         .session(&credential, now())
@@ -549,18 +639,22 @@ async fn test_should_apply_live_rbac_after_role_revocation() {
         operator_user_id: "admin",
         required: &required,
     };
-    state
-        .store
-        .set_role_permissions("admin", vec![Permission::UserRead], 1, &auth, None, now())
-        .await
-        .expect("narrow admin role");
+    set_role_permissions_without_preview(
+        &state,
+        "admin",
+        vec![Permission::UserRead, Permission::SecurityPolicyManage],
+        1,
+        &auth,
+    )
+    .await
+    .expect("narrow admin role");
 
     let principal = service::resolve_principal(&state, &session)
         .await
         .expect("permissions");
     assert!(!principal.can(Permission::RolePermissionWrite));
 
-    let denied = service::iam::set_role_permissions(
+    let denied = set_role_permissions(
         &state,
         &principal,
         &credential,
@@ -587,28 +681,26 @@ async fn test_should_require_assign_permission_when_review_grants_role() {
     // Narrow the reviewer role to drop `user:role:assign` while keeping
     // `access:review`, so the reviewer is a real, session-bound user.
     let (admin_credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &admin_credential).await;
     let admin_required = [Permission::RolePermissionWrite];
     let admin_auth = WriteAuth {
         session_token: &admin_credential,
         operator_user_id: "admin",
         required: &admin_required,
     };
-    state
-        .store
-        .set_role_permissions(
-            "reviewer",
-            vec![
-                Permission::AccessReview,
-                Permission::UserRead,
-                Permission::RoleRead,
-            ],
-            1,
-            &admin_auth,
-            None,
-            now(),
-        )
-        .await
-        .expect("narrow reviewer role");
+    set_role_permissions_without_preview(
+        &state,
+        "reviewer",
+        vec![
+            Permission::AccessReview,
+            Permission::UserRead,
+            Permission::RoleRead,
+        ],
+        1,
+        &admin_auth,
+    )
+    .await
+    .expect("narrow reviewer role");
 
     let (reviewer_credential, _) = seed_session(&state, "admin_reviewer").await;
     let reviewer = principal_for(&state, &reviewer_credential).await;
@@ -726,11 +818,12 @@ async fn test_should_reject_a_second_first_binding_challenge() {
 async fn test_should_bind_confirmation_to_issuing_session() {
     let (state, _clock) = test_state(1000);
     let (admin_a, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &admin_a).await;
     let (admin_b, _) = seed_session(&state, "admin").await;
     let admin = principal_for(&state, &admin_a).await;
 
     let target = vec!["user:read".to_owned(), "role:read".to_owned()];
-    let first = service::iam::set_role_permissions(
+    let first = set_role_permissions(
         &state,
         &admin,
         &admin_a,
@@ -753,7 +846,7 @@ async fn test_should_bind_confirmation_to_issuing_session() {
         .to_owned();
 
     // Confirming from a different session is rejected and consumes nothing.
-    let other = service::iam::set_role_permissions(
+    let other = set_role_permissions(
         &state,
         &admin,
         &admin_b,
@@ -767,7 +860,7 @@ async fn test_should_bind_confirmation_to_issuing_session() {
     assert_code(&other, BusinessCode::ConfirmationRequired);
 
     // The original session can still confirm.
-    let confirmed = service::iam::set_role_permissions(
+    let confirmed = set_role_permissions(
         &state,
         &admin,
         &admin_a,
@@ -1059,10 +1152,14 @@ async fn test_should_refuse_sensitive_write_with_revoked_session() {
         .await
         .expect("revoke");
 
-    let denied = state
-        .store
-        .set_role_permissions("viewer", vec![Permission::UserRead], 1, &auth, None, now())
-        .await;
+    let denied = set_role_permissions_without_preview(
+        &state,
+        "viewer",
+        vec![Permission::UserRead],
+        1,
+        &auth,
+    )
+    .await;
     assert_code(&denied, BusinessCode::Unauthenticated);
 }
 
@@ -1072,6 +1169,7 @@ async fn test_should_refuse_sensitive_write_with_revoked_permission() {
     // able to commit a write the operator no longer has permission for.
     let (state, _clock) = test_state(1000);
     let (credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &credential).await;
 
     let required = [Permission::RolePermissionWrite];
     let auth = WriteAuth {
@@ -1082,17 +1180,25 @@ async fn test_should_refuse_sensitive_write_with_revoked_permission() {
 
     // Narrow the admin role to drop the write permission (this call is itself
     // authorized while the operator is still fully privileged).
-    state
-        .store
-        .set_role_permissions("admin", vec![Permission::UserRead], 1, &auth, None, now())
-        .await
-        .expect("narrow admin role");
+    set_role_permissions_without_preview(
+        &state,
+        "admin",
+        vec![Permission::UserRead, Permission::SecurityPolicyManage],
+        1,
+        &auth,
+    )
+    .await
+    .expect("narrow admin role");
 
     // The same auth, captured before the narrowing, must now be refused.
-    let denied = state
-        .store
-        .set_role_permissions("viewer", vec![Permission::UserRead], 1, &auth, None, now())
-        .await;
+    let denied = set_role_permissions_without_preview(
+        &state,
+        "viewer",
+        vec![Permission::UserRead],
+        1,
+        &auth,
+    )
+    .await;
     assert_code(&denied, BusinessCode::PermissionDenied);
 }
 
@@ -1170,10 +1276,11 @@ async fn test_should_return_recoverable_confirmation_on_invalid_token() {
     // confirmation_required without data.
     let (state, _clock) = test_state(1000);
     let (admin_credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &admin_credential).await;
     let admin = principal_for(&state, &admin_credential).await;
 
     let target = vec!["user:read".to_owned(), "role:read".to_owned()];
-    let first = service::iam::set_role_permissions(
+    let first = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -1193,7 +1300,7 @@ async fn test_should_return_recoverable_confirmation_on_invalid_token() {
         .expect("token")
         .to_owned();
 
-    let invalid = service::iam::set_role_permissions(
+    let invalid = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -1223,7 +1330,7 @@ async fn test_should_return_recoverable_confirmation_on_invalid_token() {
     );
 
     // The freshly issued token is usable for the exact previewed change.
-    let confirmed = service::iam::set_role_permissions(
+    let confirmed = set_role_permissions(
         &state,
         &admin,
         &admin_credential,
@@ -1385,10 +1492,11 @@ async fn test_should_return_revision_conflict_when_target_version_changed() {
     // must yield 40902 and must not write.
     let (state, _clock) = test_state(1000);
     let (credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &credential).await;
     let admin = principal_for(&state, &credential).await;
 
     let target = vec!["user:read".to_owned(), "role:read".to_owned()];
-    let preview = service::iam::set_role_permissions(
+    let preview = set_role_permissions(
         &state,
         &admin,
         &credential,
@@ -1414,14 +1522,12 @@ async fn test_should_return_revision_conflict_when_target_version_changed() {
         operator_user_id: "admin",
         required: &required,
     };
-    state
-        .store
-        .set_role_permissions("viewer", vec![Permission::UserRead], 1, &auth, None, now())
+    set_role_permissions_without_preview(&state, "viewer", vec![Permission::UserRead], 1, &auth)
         .await
         .expect("bump viewer role");
 
     // Confirming the stale token now returns a revision conflict, not a write.
-    let stale_write = service::iam::set_role_permissions(
+    let stale_write = set_role_permissions(
         &state,
         &admin,
         &credential,
@@ -1465,6 +1571,7 @@ async fn test_should_revalidate_target_revision_before_issuing_a_confirmation_pr
     // preview is a 40902 revision conflict, never a 40901 carrying a stale diff.
     let (state, _clock) = test_state(1000);
     let (credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &credential).await;
     let admin = principal_for(&state, &credential).await;
     let required = [Permission::RolePermissionWrite];
     let auth = WriteAuth {
@@ -1474,14 +1581,12 @@ async fn test_should_revalidate_target_revision_before_issuing_a_confirmation_pr
     };
 
     // Move the viewer role to revision 2 outside the confirmation flow.
-    state
-        .store
-        .set_role_permissions("viewer", vec![Permission::UserRead], 1, &auth, None, now())
+    set_role_permissions_without_preview(&state, "viewer", vec![Permission::UserRead], 1, &auth)
         .await
         .expect("bump viewer role");
 
     let target = vec!["user:read".to_owned(), "role:read".to_owned()];
-    let preview = service::iam::set_role_permissions(
+    let preview = set_role_permissions(
         &state,
         &admin,
         &credential,
@@ -1512,6 +1617,7 @@ async fn test_should_refuse_confirmation_preview_after_live_revocation() {
     // the preview must return 403 and leave the target and its revision intact.
     let (state, _clock) = test_state(1000);
     let (credential, _) = seed_session(&state, "admin").await;
+    disable_role_permission_step_up(&state, &credential).await;
     let admin = principal_for(&state, &credential).await;
     let required = [Permission::RolePermissionWrite];
     let auth = WriteAuth {
@@ -1522,13 +1628,17 @@ async fn test_should_refuse_confirmation_preview_after_live_revocation() {
 
     // Narrow the admin role so the captured principal no longer holds
     // `role:permission:write`.
-    state
-        .store
-        .set_role_permissions("admin", vec![Permission::UserRead], 1, &auth, None, now())
-        .await
-        .expect("narrow admin role");
+    set_role_permissions_without_preview(
+        &state,
+        "admin",
+        vec![Permission::UserRead, Permission::SecurityPolicyManage],
+        1,
+        &auth,
+    )
+    .await
+    .expect("narrow admin role");
 
-    let denied = service::iam::set_role_permissions(
+    let denied = set_role_permissions(
         &state,
         &admin,
         &credential,
@@ -1652,6 +1762,7 @@ fn verification_request(
             role_id: assignment.role_id.clone(),
             expected_revision: assignment.expected_revision,
         }),
+        set_role_permissions: None,
     }
 }
 
@@ -1712,4 +1823,263 @@ async fn test_should_reject_role_authorization_at_its_expiry() {
         .expect("lookup")
         .expect("target exists");
     assert_eq!(user.role_ids, ["reviewer"]);
+}
+
+fn permissions_operation(
+    request: &v1::SetRolePermissionsRequest,
+    code: String,
+) -> v1::VerifyStepUpRequest {
+    v1::VerifyStepUpRequest {
+        code,
+        assign_role: None,
+        set_role_permissions: Some(v1::RolePermissionsOperation {
+            role_id: request.role_id.clone(),
+            permissions: request.permissions.clone(),
+            expected_revision: request.expected_revision,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn test_should_enforce_permission_change_grant_scope_expiry_and_policy_revision() {
+    let (state, clock, admin, credential, secret) = enrolled_assignment_admin().await;
+    let mut request = v1::SetRolePermissionsRequest {
+        role_id: "viewer".to_owned(),
+        permissions: vec!["user:read".to_owned(), "role:read".to_owned()],
+        expected_revision: 1,
+        ..v1::SetRolePermissionsRequest::default()
+    };
+    let missing =
+        service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())
+            .await;
+    assert_code(&missing, BusinessCode::StepUpRequired);
+
+    let mut policy = v1::SetStepUpPolicyRequest {
+        operation: v1::StepUpOperation::SetRolePermissions.into(),
+        required: Some(true),
+        ttl_seconds: 45,
+        expected_revision: 1,
+    };
+    let saved = service::security::set_step_up_policy(&state, &admin, &credential, &policy)
+        .await
+        .expect("save TTL");
+    assert_eq!(saved.ttl_seconds, 45);
+    let conflict =
+        service::security::set_step_up_policy(&state, &admin, &credential, &policy).await;
+    assert_code(&conflict, BusinessCode::RevisionConflict);
+
+    let verify = permissions_operation(
+        &request,
+        TotpVerifier::current_code(&secret, state.now()).expect("OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("valid grant");
+    assert_eq!(
+        grant.expires_at,
+        (state.now() + time::Duration::seconds(45))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("RFC3339 timestamp")
+    );
+    request.step_up_token = Some(grant.step_up_token);
+    let mut changed = request.clone();
+    changed.permissions = vec!["user:read".to_owned()];
+    let mismatch =
+        service::iam::set_role_permissions(&state, &admin, &credential, &changed, state.now())
+            .await;
+    assert_code(&mismatch, BusinessCode::StepUpRequired);
+    clock.advance(time::Duration::seconds(45));
+    let expired =
+        service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())
+            .await;
+    assert_code(&expired, BusinessCode::StepUpRequired);
+
+    let verify = permissions_operation(
+        &request,
+        TotpVerifier::current_code(&secret, state.now()).expect("OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("new grant");
+    policy.expected_revision = saved.revision;
+    policy.ttl_seconds = 60;
+    service::security::set_step_up_policy(&state, &admin, &credential, &policy)
+        .await
+        .expect("change policy");
+    request.step_up_token = Some(grant.step_up_token);
+    let invalidated =
+        service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())
+            .await;
+    assert_code(&invalidated, BusinessCode::StepUpRequired);
+    let unchanged = state
+        .store
+        .role("viewer")
+        .await
+        .expect("read role")
+        .expect("viewer");
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.permissions, [Permission::UserRead]);
+
+    clock.advance(time::Duration::seconds(30));
+    let verify = permissions_operation(
+        &request,
+        TotpVerifier::current_code(&secret, state.now()).expect("OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("current grant");
+    request.step_up_token = Some(grant.step_up_token);
+    let updated =
+        service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())
+            .await
+            .expect("commit exact set");
+    assert_eq!(updated.permissions, request.permissions);
+    assert_eq!(updated.revision, 2);
+}
+
+#[tokio::test]
+async fn test_should_require_policy_privilege_even_when_role_verification_is_disabled() {
+    let (state, _, admin, credential, _) = enrolled_assignment_admin().await;
+    disable_role_permission_step_up(&state, &credential).await;
+    let allow_role_edits = v1::SetRolePermissionsRequest {
+        role_id: "reviewer".to_owned(),
+        permissions: vec!["role:permission:write".to_owned()],
+        expected_revision: 1,
+        ..v1::SetRolePermissionsRequest::default()
+    };
+    service::iam::set_role_permissions(&state, &admin, &credential, &allow_role_edits, state.now())
+        .await
+        .expect("set up delegated role editor");
+    let (editor_session, _) = seed_session(&state, "admin_reviewer").await;
+    let editor = principal_for(&state, &editor_session).await;
+
+    let read = service::security::list_step_up_policies(&state, &editor, &editor_session).await;
+    assert_code(&read, BusinessCode::PermissionDenied);
+    let edit = service::security::set_step_up_policy(
+        &state,
+        &editor,
+        &editor_session,
+        &v1::SetStepUpPolicyRequest {
+            operation: v1::StepUpOperation::AssignRole.into(),
+            required: Some(false),
+            ttl_seconds: 120,
+            expected_revision: 1,
+        },
+    )
+    .await;
+    assert_code(&edit, BusinessCode::PermissionDenied);
+    let mut elevation = allow_role_edits;
+    elevation.expected_revision = 2;
+    elevation
+        .permissions
+        .push("security:policy:manage".to_owned());
+    let elevation = service::iam::set_role_permissions(
+        &state,
+        &editor,
+        &editor_session,
+        &elevation,
+        state.now(),
+    )
+    .await;
+    assert_code(&elevation, BusinessCode::PermissionDenied);
+
+    let assignment = assignment_request("viewer");
+    let denied =
+        service::iam::assign_role(&state, &editor, &editor_session, &assignment, state.now()).await;
+    assert_code(&denied, BusinessCode::PermissionDenied);
+}
+
+#[tokio::test]
+async fn test_should_bind_permission_change_to_target_and_session_and_recheck_live_privilege() {
+    let (state, clock, admin, credential, secret) = enrolled_assignment_admin().await;
+    let mut request = v1::SetRolePermissionsRequest {
+        role_id: "viewer".to_owned(),
+        permissions: vec!["user:read".to_owned(), "role:read".to_owned()],
+        expected_revision: 1,
+        ..v1::SetRolePermissionsRequest::default()
+    };
+    let verify = permissions_operation(&request, "00000".to_owned());
+    let invalid = service::security::verify_step_up(&state, &admin, &credential, &verify).await;
+    assert_code(&invalid, BusinessCode::InvalidTotpCode);
+    let code = TotpVerifier::current_code(&secret, state.now()).expect("OTP");
+    let verify = permissions_operation(&request, code);
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("verify viewer permission change");
+    request.step_up_token = Some(grant.step_up_token);
+    let repeated_otp =
+        service::security::verify_step_up(&state, &admin, &credential, &verify).await;
+    assert_code(&repeated_otp, BusinessCode::InvalidTotpCode);
+
+    let (other_session, _) = seed_session(&state, "admin").await;
+    let mismatched_session =
+        service::iam::set_role_permissions(&state, &admin, &other_session, &request, state.now())
+            .await;
+    assert_code(&mismatched_session, BusinessCode::StepUpRequired);
+
+    let different_role = v1::SetRolePermissionsRequest {
+        role_id: "reviewer".to_owned(),
+        ..request.clone()
+    };
+    let mismatched_role = service::iam::set_role_permissions(
+        &state,
+        &admin,
+        &credential,
+        &different_role,
+        state.now(),
+    )
+    .await;
+    assert_code(&mismatched_role, BusinessCode::StepUpRequired);
+
+    let mut revoke = v1::SetRolePermissionsRequest {
+        role_id: "admin".to_owned(),
+        permissions: vec!["security:policy:manage".to_owned()],
+        expected_revision: 1,
+        ..v1::SetRolePermissionsRequest::default()
+    };
+    let remove_last_manager = v1::SetRolePermissionsRequest {
+        permissions: vec![],
+        ..revoke.clone()
+    };
+    let denied = service::iam::set_role_permissions(
+        &state,
+        &admin,
+        &credential,
+        &remove_last_manager,
+        state.now(),
+    )
+    .await;
+    assert_code(&denied, BusinessCode::PermissionDenied);
+    clock.advance(time::Duration::seconds(30));
+    let verify = permissions_operation(
+        &revoke,
+        TotpVerifier::current_code(&secret, state.now()).expect("next OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("verify removal of role-write privilege");
+    revoke.step_up_token = Some(grant.step_up_token);
+    service::iam::set_role_permissions(&state, &admin, &credential, &revoke, state.now())
+        .await
+        .expect("drop role-write privilege");
+
+    let revoked =
+        service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())
+            .await;
+    assert_code(&revoked, BusinessCode::PermissionDenied);
+    let viewer = state
+        .store
+        .role("viewer")
+        .await
+        .expect("read")
+        .expect("viewer");
+    assert_eq!(viewer.revision, 1);
+    assert_eq!(viewer.permissions, [Permission::UserRead]);
+    let reviewer = state
+        .store
+        .role("reviewer")
+        .await
+        .expect("read")
+        .expect("reviewer");
+    assert_eq!(reviewer.revision, 1);
 }

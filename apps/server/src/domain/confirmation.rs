@@ -14,12 +14,10 @@ use time::OffsetDateTime;
 
 use crate::domain::{ApiError, BusinessCode};
 
-pub(crate) const ASSIGN_ROLE_STEP_UP: &str = "step_up.iam.assign_role";
-
 // Step-up credentials are indexed by digest. A stored key cannot be submitted
 // as a credential, and an existing confirmation keeps its original format.
 pub(crate) fn confirmation_key<'a>(method: &str, value: &'a str) -> Result<Cow<'a, str>, ApiError> {
-    if method != ASSIGN_ROLE_STEP_UP {
+    if !method.starts_with("step_up.") {
         return Ok(Cow::Borrowed(value));
     }
     let SupportedCipherSuite::Tls13(suite) = TLS13_AES_128_GCM_SHA256 else {

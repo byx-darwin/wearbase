@@ -22,6 +22,7 @@ import { DiffView } from "../components/DiffView";
 import { EmptyState } from "../components/EmptyState";
 import { Field } from "../components/Field";
 import { ListState } from "../components/ListState";
+import { StepUpDialog } from "../components/StepUpDialog";
 import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { StatusBadge } from "../components/StatusBadge";
@@ -79,7 +80,6 @@ export function Users() {
   const [pending, setPending] = useState<PendingAssign | null>(null);
   const [confirmation, setConfirmation] = useState<AssignConfirmation | null>(null);
   const [stepUp, setStepUp] = useState<AssignRoleRequest | null>(null);
-  const [stepUpCode, setStepUpCode] = useState("");
   const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [assignError, setAssignError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -121,7 +121,6 @@ export function Users() {
 
   function closeStepUp() {
     setStepUp(null);
-    setStepUpCode("");
     setStepUpError(null);
   }
 
@@ -216,8 +215,7 @@ export function Users() {
     }
     if (err.isStepUpRequired()) {
       setConfirmation(null);
-      setStepUpCode("");
-      setStepUpError(assignment.stepUpToken ? "本次验证已失效，请重新输入验证码。" : null);
+        setStepUpError(assignment.stepUpToken ? "本次验证已失效，请重新输入验证码。" : null);
       setStepUp({
         userId: assignment.userId,
         roleId: assignment.roleId,
@@ -298,22 +296,23 @@ export function Users() {
     await submitAssign({ ...confirmation.assignment, confirmationToken: confirmation.preview.confirmationToken });
   }
 
-  async function handleStepUp() {
-    if (!stepUp || !/^\d{6}$/.test(stepUpCode) || busy) {
+  async function handleStepUp(code: string) {
+    if (!stepUp || busy) {
       return;
     }
     const assignment = stepUp;
     const { userId, roleId, expectedRevision } = assignment;
-    const code = stepUpCode;
     setBusy(true);
-    setStepUpCode("");
     setStepUpError(null);
     try {
       const grant = await api.verifyStepUp({ code, assignRole: { userId, roleId, expectedRevision } });
       closeStepUp();
       await submitAssign({ ...assignment, stepUpToken: grant.stepUpToken });
     } catch (err) {
-      if (err instanceof ApiError && (err.isPermissionDenied() || err.isRevisionConflict())) {
+      if (err instanceof ApiError && err.isStepUpDisabled()) {
+        closeStepUp();
+        setAssignError("此操作已关闭二次验证，请重新确认。");
+      } else if (err instanceof ApiError && (err.isPermissionDenied() || err.isRevisionConflict())) {
         closeStepUp();
         await handleWriteError(err, assignment);
       } else {
@@ -520,33 +519,18 @@ export function Users() {
       >
         {confirmation ? <DiffView diff={confirmation.preview.diff} /> : null}
       </ConfirmDialog>
-      <ConfirmDialog
-        open={assignState !== null && stepUp !== null}
-        title="验证角色分配"
-        confirmLabel="验证并分配"
-        confirmDisabled={!/^\d{6}$/.test(stepUpCode)}
-        busy={busy}
-        onConfirm={() => void handleStepUp()}
-        onCancel={closeStepUp}
-      >
-        {assignState && stepUp ? (
+      {assignState && stepUp ? (
+        <StepUpDialog
+          title="验证角色分配"
+          confirmLabel="验证并分配"
+          busy={busy}
+          error={stepUpError}
+          onVerify={(code) => void handleStepUp(code)}
+          onCancel={closeStepUp}
+        >
           <p>为 <strong>{assignState.user.displayName}</strong> 添加 <strong>{roleName(roles, stepUp.roleId)}</strong>。</p>
-        ) : null}
-        {stepUpError ? <Alert kind="error">{stepUpError}</Alert> : null}
-        <Field label="6 位验证码" htmlFor="assign-step-up-code" required>
-          <input
-            id="assign-step-up-code"
-            className="input"
-            type="text"
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            maxLength={6}
-            value={stepUpCode}
-            disabled={busy}
-            onChange={(event) => setStepUpCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
-          />
-        </Field>
-      </ConfirmDialog>
+        </StepUpDialog>
+      ) : null}
     </>
   );
 }

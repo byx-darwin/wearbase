@@ -9,11 +9,12 @@
 mod confirmation;
 mod enterprise;
 mod ratelimit;
+pub(crate) mod step_up;
 pub(crate) mod totp;
 
 use std::fmt;
 
-pub(crate) use confirmation::{ASSIGN_ROLE_STEP_UP, confirmation_key};
+pub(crate) use confirmation::confirmation_key;
 pub use confirmation::{Confirmation, ConfirmationService};
 pub use enterprise::{
     DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerification,
@@ -40,6 +41,8 @@ pub enum Permission {
     UserRoleAssign,
     /// Replace a role's permission set (`role:permission:write`).
     RolePermissionWrite,
+    /// Read and configure sensitive operation verification policies.
+    SecurityPolicyManage,
 }
 
 impl Permission {
@@ -53,6 +56,7 @@ impl Permission {
             Self::AccessReview => "access:review",
             Self::UserRoleAssign => "user:role:assign",
             Self::RolePermissionWrite => "role:permission:write",
+            Self::SecurityPolicyManage => "security:policy:manage",
         }
     }
 
@@ -66,6 +70,7 @@ impl Permission {
             Self::AccessReview => "审批申请",
             Self::UserRoleAssign => "分配角色",
             Self::RolePermissionWrite => "配置角色权限",
+            Self::SecurityPolicyManage => "管理二次验证策略",
         }
     }
 
@@ -83,13 +88,14 @@ impl Permission {
             "access:review" => Some(Self::AccessReview),
             "user:role:assign" => Some(Self::UserRoleAssign),
             "role:permission:write" => Some(Self::RolePermissionWrite),
+            "security:policy:manage" => Some(Self::SecurityPolicyManage),
             _ => None,
         }
     }
 
     /// Every known permission, in display order.
     #[must_use]
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 7] {
         [
             Self::UserRead,
             Self::RoleRead,
@@ -97,6 +103,7 @@ impl Permission {
             Self::AccessReview,
             Self::UserRoleAssign,
             Self::RolePermissionWrite,
+            Self::SecurityPolicyManage,
         ]
     }
 }

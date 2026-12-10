@@ -3,10 +3,13 @@
 use time::OffsetDateTime;
 
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, Permission},
+    domain::{
+        ApiError, BusinessCode, FieldError, Permission,
+        step_up::{RoleAssignment, RolePermissionsChange},
+    },
     proto::admin::v1,
     service::{AppState, Principal},
-    store::{ConfirmationConsume, RoleAssignment, WriteAuth},
+    store::{ConfirmationConsume, SensitiveWrite, WriteAuth},
 };
 
 /// Lists users for a principal with `user:read`.
@@ -89,89 +92,57 @@ pub fn list_permissions(
     })
 }
 
-/// Replaces a role's permission set (sensitive, confirmation-gated).
+/// Replaces a role's permission set after the configured confirmations.
 ///
 /// # Errors
-///
-/// Returns `permission_denied`, `not_found`, `invalid_field`, `revision_conflict`,
-/// or `confirmation_required`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the write mirrors the proto RPC signature with its confirmation token"
-)]
+/// Fails on invalid input, missing permissions or credentials, and stale writes.
 pub async fn set_role_permissions(
     state: &AppState,
     principal: &Principal,
     session_token: &str,
-    role_id: &str,
-    permissions: Vec<String>,
-    expected_revision: i64,
-    confirmation_token: Option<&str>,
+    request: &v1::SetRolePermissionsRequest,
     now: OffsetDateTime,
 ) -> Result<v1::SetRolePermissionsResponse, ApiError> {
     if !principal.can(Permission::RolePermissionWrite) {
         return Err(ApiError::new(BusinessCode::PermissionDenied));
     }
-    let permissions = parse_permissions(&permissions)?;
-
-    let required = [Permission::RolePermissionWrite];
-    let auth = WriteAuth {
-        session_token,
-        operator_user_id: &principal.user_id,
-        required: &required,
+    let permissions = parse_permissions(&request.permissions)?;
+    let change =
+        role_permissions_change(&request.role_id, &permissions, request.expected_revision)?;
+    let auth =
+        super::security::write_auth(principal, session_token, &[Permission::RolePermissionWrite]);
+    let canonical = change.change();
+    let confirmation = if state.config.sensitive_confirmation {
+        let Some(token) = request
+            .confirmation_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+        else {
+            return Err(preview_set_role_permissions(state, change, &auth, now).await);
+        };
+        Some(ConfirmationConsume {
+            token,
+            session: session_token,
+            method: "iam.set_role_permissions",
+            target: change.role_id,
+            change: &canonical,
+            revision: change.revision,
+        })
+    } else {
+        None
     };
-
-    if state.config.sensitive_confirmation {
-        if let Some(token) = confirmation_token {
-            let change = canonical_set_permissions_change(role_id, &permissions, expected_revision);
-            match state
-                .store
-                .set_role_permissions(
-                    role_id,
-                    permissions.clone(),
-                    expected_revision,
-                    &auth,
-                    Some(ConfirmationConsume {
-                        token,
-                        session: session_token,
-                        method: "iam.set_role_permissions",
-                        target: role_id,
-                        change: &change,
-                        revision: expected_revision,
-                    }),
-                    now,
-                )
-                .await
-            {
-                Ok(updated) => return Ok(set_role_permissions_response(&updated)),
-                // An expired, unknown, or mismatched token writes nothing but must
-                // still return a recoverable 40901 preview (B3).
-                Err(err) if err.code() == BusinessCode::ConfirmationRequired => {}
-                Err(err) => return Err(err),
-            }
+    let write = SensitiveWrite {
+        confirmation,
+        step_up_token: step_up_token(request.step_up_token.as_deref()),
+        clock: state.clock.as_ref(),
+    };
+    match state.store.set_role_permissions(change, &auth, write).await {
+        Ok(updated) => Ok(set_role_permissions_response(&updated)),
+        Err(error) if error.code() == BusinessCode::ConfirmationRequired => {
+            Err(preview_set_role_permissions(state, change, &auth, now).await)
         }
-
-        // Recovery preview (no token, or a token that no longer applies):
-        // re-read the live authorization and the target's current revision
-        // before issuing a fresh token, so a concurrent write between the
-        // failed consumption and this re-preview is reflected (B3).
-        return Err(preview_set_role_permissions(
-            state,
-            principal,
-            session_token,
-            role_id,
-            &permissions,
-            expected_revision,
-            now,
-        )
-        .await);
+        Err(error) => Err(error),
     }
-
-    let updated = state
-        .store
-        .set_role_permissions(role_id, permissions, expected_revision, &auth, None, now)
-        .await?;
-    Ok(set_role_permissions_response(&updated))
 }
 
 /// Assigns a role to a user after business confirmation (when configured) and
@@ -202,16 +173,6 @@ pub async fn assign_role(
         .confirmation_token
         .as_deref()
         .filter(|token| !token.is_empty());
-    let step_up = request
-        .step_up_token
-        .as_deref()
-        .filter(|token| {
-            token.len() == 32
-                && token
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
-        .unwrap_or_default();
     let confirmation = if state.config.sensitive_confirmation {
         let Some(token) = confirmation else {
             return Err(preview_assign_role(state, assignment, &auth, now).await);
@@ -232,9 +193,11 @@ pub async fn assign_role(
         .assign_role(
             assignment,
             &auth,
-            confirmation,
-            step_up,
-            state.clock.as_ref(),
+            SensitiveWrite {
+                confirmation,
+                step_up_token: step_up_token(request.step_up_token.as_deref()),
+                clock: state.clock.as_ref(),
+            },
         )
         .await
     {
@@ -266,12 +229,7 @@ pub(crate) fn role_assignment<'a>(
             reason: "invalid",
         });
     }
-    if role_id.is_empty()
-        || role_id.len() > 255
-        || !role_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !valid_role_id(role_id) {
         fields.push(FieldError {
             field: "roleId",
             reason: "invalid",
@@ -291,6 +249,49 @@ pub(crate) fn role_assignment<'a>(
         role_id,
         revision,
     })
+}
+
+fn valid_role_id(role_id: &str) -> bool {
+    !role_id.is_empty()
+        && role_id.len() <= 255
+        && role_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn role_permissions_change<'a>(
+    role_id: &'a str,
+    permissions: &'a [Permission],
+    revision: i64,
+) -> Result<RolePermissionsChange<'a>, ApiError> {
+    if !valid_role_id(role_id) {
+        return Err(ApiError::invalid_field(vec![FieldError {
+            field: "roleId",
+            reason: "invalid",
+        }]));
+    }
+    if revision < 1 {
+        return Err(ApiError::invalid_field(vec![FieldError {
+            field: "expectedRevision",
+            reason: "invalid",
+        }]));
+    }
+    Ok(RolePermissionsChange {
+        role_id,
+        permissions,
+        revision,
+    })
+}
+
+fn step_up_token(candidate: Option<&str>) -> &str {
+    candidate
+        .filter(|token| {
+            token.len() == 32
+                && token
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn role_assignment_auth<'a>(
@@ -327,31 +328,20 @@ fn set_role_permissions_response(
 )]
 async fn preview_set_role_permissions(
     state: &AppState,
-    principal: &Principal,
-    session_token: &str,
-    role_id: &str,
-    permissions: &[Permission],
-    expected_revision: i64,
+    change: RolePermissionsChange<'_>,
+    auth: &WriteAuth<'_>,
     now: OffsetDateTime,
 ) -> ApiError {
-    let required = [Permission::RolePermissionWrite];
-    let auth = WriteAuth {
-        session_token,
-        operator_user_id: &principal.user_id,
-        required: &required,
-    };
-    let change = canonical_set_permissions_change(role_id, permissions, expected_revision);
-    let expires_at = now + state.config.confirmation_ttl;
     match state
         .store
         .preview_set_role_permissions(
-            role_id,
-            permissions,
-            expected_revision,
-            &auth,
+            change.role_id,
+            change.permissions,
+            change.revision,
+            auth,
             "iam.set_role_permissions",
-            &change,
-            expires_at,
+            &change.change(),
+            now + state.config.confirmation_ttl,
             now,
         )
         .await
@@ -404,7 +394,13 @@ async fn preview_assign_role(
 }
 
 /// Parses and de-duplicates a permission code list, rejecting unknown codes.
-fn parse_permissions(codes: &[String]) -> Result<Vec<Permission>, ApiError> {
+pub(crate) fn parse_permissions(codes: &[String]) -> Result<Vec<Permission>, ApiError> {
+    if codes.len() > 64 || codes.iter().any(|code| code.len() > 64) {
+        return Err(ApiError::invalid_field(vec![FieldError {
+            field: "permissions",
+            reason: "invalid",
+        }]));
+    }
     let mut permissions = Vec::new();
     for code in codes {
         let Some(permission) = Permission::from_code(code) else {
@@ -418,23 +414,6 @@ fn parse_permissions(codes: &[String]) -> Result<Vec<Permission>, ApiError> {
         }
     }
     Ok(permissions)
-}
-
-/// Canonical change string for a role permission replacement.
-fn canonical_set_permissions_change(
-    role_id: &str,
-    permissions: &[Permission],
-    revision: i64,
-) -> String {
-    let mut codes: Vec<&str> = permissions
-        .iter()
-        .map(|permission| permission.code())
-        .collect();
-    codes.sort_unstable();
-    format!(
-        "set_role_permissions:{role_id}:{}:{revision}",
-        codes.join(",")
-    )
 }
 
 /// Maps a permission slice to its code list in display order.

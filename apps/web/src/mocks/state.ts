@@ -4,6 +4,7 @@
 
 // CSRF Cookie/请求头映射由生产客户端唯一维护；Mock 复用同一常量，
 // 避免「Mock 通过、真实服务拒绝」的双套映射漂移。
+import type { StepUpPolicyItem } from "../api/types";
 import { CSRF_COOKIE } from "../api/client";
 
 export { CSRF_COOKIE };
@@ -54,6 +55,8 @@ export interface PendingConfirmation {
   expiresAt: string;
 }
 
+export type MockStepUpOperation = "ASSIGN_ROLE" | "SET_ROLE_PERMISSIONS";
+
 export interface MockState {
   applications: Record<string, MockApplication>;
   users: Record<string, MockUser>;
@@ -64,7 +67,8 @@ export interface MockState {
   bindings: Record<string, { secret: string; otpauthUri: string }>;
   sessions: Record<string, { sessionId: string; userId: string; expiresAt: string }>;
   pendingConfirmations: Record<string, PendingConfirmation>;
-  roleStepUps: Record<string, { sessionId: string; userId: string; roleId: string; revision: string; expiresAt: number }>;
+  stepUpPolicies: Record<MockStepUpOperation, StepUpPolicyItem>;
+  stepUps: Record<string, { sessionId: string; operation: MockStepUpOperation; change: string; policyRevision: string; expiresAt: number }>;
   nextChallengeSeq: number;
   nextSessionSeq: number;
   nextRequestSeq: number;
@@ -165,6 +169,7 @@ export function seedState(): MockState {
           "role:read",
           "permission:read",
           "role:permission:write",
+          "security:policy:manage",
           "user:role:assign",
         ],
         revision: 1,
@@ -214,7 +219,11 @@ export function seedState(): MockState {
     bindings: {},
     sessions: {},
     pendingConfirmations: {},
-    roleStepUps: {},
+    stepUpPolicies: {
+      ASSIGN_ROLE: { operation: "ASSIGN_ROLE", required: true, ttlSeconds: 120, revision: "1" },
+      SET_ROLE_PERMISSIONS: { operation: "SET_ROLE_PERMISSIONS", required: true, ttlSeconds: 120, revision: "1" },
+    },
+    stepUps: {},
     nextChallengeSeq: 1,
     nextSessionSeq: 1,
     nextRequestSeq: 1,

@@ -45,4 +45,12 @@ pub fn register(routes: &mut Router) {
     );
     pb_route!("/pb/admin/v1/IamService/AssignRole", "AssignRole");
     pb_route!("/pb/admin/v1/SecurityService/VerifyStepUp", "VerifyStepUp");
+    pb_route!(
+        "/pb/admin/v1/SecurityService/ListStepUpPolicies",
+        "ListStepUpPolicies"
+    );
+    pb_route!(
+        "/pb/admin/v1/SecurityService/SetStepUpPolicy",
+        "SetStepUpPolicy"
+    );
 }

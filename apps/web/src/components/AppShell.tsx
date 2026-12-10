@@ -14,6 +14,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/admin/users", label: "用户管理", permission: "user:read" },
   { to: "/admin/roles", label: "角色管理", permission: "role:read" },
   { to: "/admin/permissions", label: "权限字典", permission: "permission:read" },
+  { to: "/admin/security/step-up", label: "二次验证策略", permission: "security:policy:manage" },
   { to: "/admin/access/review", label: "申请审批", permission: "access:review" },
 ];
 

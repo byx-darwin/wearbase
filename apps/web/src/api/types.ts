@@ -135,3 +135,5 @@ export interface Page<T> {
 
 /** GetApplication 请求参数：applicationId / applicationProof 至少其一，按需省略。 */
 export type GetApplicationParams = Partial<GetApplicationRequest>;
+
+export type { ListStepUpPoliciesResponse, SetStepUpPolicyRequest, StepUpOperation, StepUpPolicyItem } from "../generated";

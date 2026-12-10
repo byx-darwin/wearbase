@@ -414,21 +414,32 @@ async fn dispatch_inner(
             let session = resolve_session(state, metadata, now).await?;
             check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
-            let confirmation_token = request
-                .confirmation_token
-                .as_deref()
-                .filter(|token| !token.is_empty());
             let response = service::iam::set_role_permissions(
                 state,
                 &principal,
                 &session.token,
-                &request.role_id,
-                request.permissions,
-                request.expected_revision,
-                confirmation_token,
+                &request,
                 now,
             )
             .await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "ListStepUpPolicies" => {
+            let _: v1::ListStepUpPoliciesRequest = decode(body)?;
+            let session = resolve_session(state, metadata, now).await?;
+            let principal = principal_for(state, &session).await?;
+            let response =
+                service::security::list_step_up_policies(state, &principal, &session.token).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "SetStepUpPolicy" => {
+            let request: v1::SetStepUpPolicyRequest = decode(body)?;
+            let session = resolve_session(state, metadata, now).await?;
+            check_write_binding(state, metadata, &session)?;
+            let principal = principal_for(state, &session).await?;
+            let response =
+                service::security::set_step_up_policy(state, &principal, &session.token, &request)
+                    .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "VerifyStepUp" => {

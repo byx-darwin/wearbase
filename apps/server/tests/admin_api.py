@@ -185,6 +185,41 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(response.status, 403, denied)
         self.assertEqual(denied, {"code": 40303, "msg": "step_up_required"})
 
+    def test_should_require_step_up_for_permission_changes_and_allow_explicit_policy_updates(self):
+        self.start_server(SENSITIVE_CONFIRMATION="false")
+        _, cookies = self.login("admin-code")
+        headers = {
+            "Cookie": f"wb_session={cookies['wb_session']}",
+            "X-CSRF-Token": cookies["XSRF-TOKEN"],
+            "Origin": "https://admin.example.test",
+        }
+        operation = {"roleId": "viewer", "permissions": ["user:read", "role:read"], "expectedRevision": "1"}
+        write = "/api/admin/v1/IamService/SetRolePermissions"
+        response, denied = self.request("POST", write, operation, headers)
+        self.assertEqual(response.status, 403, denied)
+        self.assertEqual(denied["code"], 40303)
+
+        security = "/api/admin/v1/SecurityService/"
+        response, policy_data = self.request("POST", security + "ListStepUpPolicies", {}, headers)
+        self.assertEqual(response.status, 200, policy_data)
+        policies = {item["operation"]: item for item in policy_data["data"]["items"]}
+        self.assertTrue(policies["ASSIGN_ROLE"]["required"])
+        self.assertTrue(policies["SET_ROLE_PERMISSIONS"]["required"])
+        policy = {"operation": "SET_ROLE_PERMISSIONS", "ttlSeconds": 45,
+                  "expectedRevision": policies["SET_ROLE_PERMISSIONS"]["revision"]}
+        response, invalid = self.request("POST", security + "SetStepUpPolicy", policy, headers)
+        self.assertEqual(response.status, 400, invalid)
+        response, saved = self.request("POST", security + "SetStepUpPolicy", {**policy, "required": False}, headers)
+        self.assertEqual(response.status, 200, saved)
+        self.assertFalse(saved["data"]["required"])
+        response, rejected = self.request("POST", security + "VerifyStepUp", {
+            "code": "000000", "setRolePermissions": operation,
+        }, headers)
+        self.assertEqual(response.status, 400, rejected)
+        response, applied = self.request("POST", write, operation, headers)
+        self.assertEqual(response.status, 200, applied)
+        self.assertEqual(set(applied["data"]["permissions"]), {"user:read", "role:read"})
+
     def test_admin_flow(self):
         self.start_server()
 

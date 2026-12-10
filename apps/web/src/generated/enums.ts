@@ -9,3 +9,5 @@ export type LoginPurpose = "LOGIN_PURPOSE_UNSPECIFIED" | "APPLY" | "LOGIN";
 export type ApplicationStatus = "APPLICATION_STATUS_UNSPECIFIED" | "PENDING" | "APPROVED" | "REJECTED";
 
 export type ReviewDecision = "REVIEW_DECISION_UNSPECIFIED" | "APPROVE" | "REJECT";
+
+export type StepUpOperation = "STEP_UP_OPERATION_UNSPECIFIED" | "ASSIGN_ROLE" | "SET_ROLE_PERMISSIONS";

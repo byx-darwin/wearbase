@@ -6,7 +6,7 @@
 //! `database/migrations`; this store is the deterministic stand-in used by
 //! unit and integration tests and local single-instance runs.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use secrecy::{ExposeSecret, SecretString};
 use time::OffsetDateTime;
@@ -14,8 +14,12 @@ use tokio::sync::Mutex;
 
 use crate::{
     domain::{
-        ASSIGN_ROLE_STEP_UP, ApiError, BusinessCode, Confirmation, ConfirmationService, Permission,
-        TotpSecret, TotpVerifier, VerifyOutcome,
+        ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
+        TotpVerifier, VerifyOutcome,
+        step_up::{
+            RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
+            StepUpTarget,
+        },
     },
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
 };
@@ -37,6 +41,7 @@ struct State {
     proofs: HashMap<String, ProofRecord>,
     sessions: HashMap<String, SessionRecord>,
     confirmations: ConfirmationService,
+    step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
 }
 
 /// An access application record.
@@ -279,20 +284,20 @@ pub struct ConfirmationConsume<'a> {
     pub revision: i64,
 }
 
-/// Canonical inputs to the role assignment and its single-use authorization.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RoleAssignment<'a> {
-    pub(crate) user_id: &'a str,
-    pub(crate) role_id: &'a str,
-    pub(crate) revision: i64,
+/// Credentials and clock used together inside a sensitive write.
+pub(crate) struct SensitiveWrite<'a> {
+    pub(crate) confirmation: Option<ConfirmationConsume<'a>>,
+    pub(crate) step_up_token: &'a str,
+    pub(crate) clock: &'a dyn crate::service::Clock,
 }
 
-impl RoleAssignment<'_> {
-    pub(crate) fn change(self) -> String {
-        format!(
-            "assign_role:{}:{}:{}",
-            self.user_id, self.role_id, self.revision
-        )
+impl fmt::Debug for SensitiveWrite<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SensitiveWrite")
+            .field("has_confirmation", &self.confirmation.is_some())
+            .field("has_step_up", &!self.step_up_token.is_empty())
+            .finish_non_exhaustive()
     }
 }
 
@@ -385,9 +390,7 @@ fn check_role_assignment(
     state: &State,
     assignment: RoleAssignment<'_>,
     auth: &WriteAuth<'_>,
-    now: OffsetDateTime,
 ) -> Result<(), ApiError> {
-    authorize_inner(state, auth, now)?;
     if !state.roles.contains_key(assignment.role_id) {
         return Err(ApiError::new(BusinessCode::NotFound));
     }
@@ -400,6 +403,79 @@ fn check_role_assignment(
         .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
     if user.revision != assignment.revision {
         return Err(ApiError::new(BusinessCode::RevisionConflict));
+    }
+    Ok(())
+}
+
+fn check_role_permissions(
+    state: &State,
+    change: RolePermissionsChange<'_>,
+    auth: &WriteAuth<'_>,
+) -> Result<(), ApiError> {
+    let role = state
+        .roles
+        .get(change.role_id)
+        .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+    if role.revision != change.revision {
+        return Err(ApiError::new(BusinessCode::RevisionConflict));
+    }
+    change.check_policy_management(
+        &role.permissions,
+        &permissions_inner(state, auth.operator_user_id),
+    )
+}
+
+fn read_step_up_policy(state: &State, operation: StepUpAction) -> Result<StepUpPolicy, ApiError> {
+    state
+        .step_up_policies
+        .get(&operation)
+        .copied()
+        .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))
+}
+
+fn consume_sensitive_write(
+    state: &mut State,
+    target: StepUpTarget<'_>,
+    auth: &WriteAuth<'_>,
+    write: SensitiveWrite<'_>,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    if let Some(confirmation) = &write.confirmation {
+        state.confirmations.check(
+            confirmation.token,
+            confirmation.session,
+            confirmation.method,
+            confirmation.target,
+            confirmation.change,
+            confirmation.revision,
+            now,
+        )?;
+    }
+    let policy = read_step_up_policy(state, target.operation())?;
+    if policy.required {
+        state
+            .confirmations
+            .consume(
+                write.step_up_token,
+                auth.session_token,
+                target.operation().grant_method(),
+                target.target(),
+                &target.grant_change(policy),
+                target.revision(),
+                now,
+            )
+            .map_err(|_| ApiError::new(BusinessCode::StepUpRequired))?;
+    }
+    if let Some(confirmation) = write.confirmation {
+        state.confirmations.consume(
+            confirmation.token,
+            confirmation.session,
+            confirmation.method,
+            confirmation.target,
+            confirmation.change,
+            confirmation.revision,
+            now,
+        )?;
     }
     Ok(())
 }
@@ -534,6 +610,10 @@ impl MemoryStore {
                 proofs: HashMap::new(),
                 sessions: HashMap::new(),
                 confirmations: ConfirmationService::new(),
+                step_up_policies: STEP_UP_OPERATIONS
+                    .into_iter()
+                    .map(|operation| (operation, StepUpPolicy::initial(operation)))
+                    .collect(),
             })),
         }
     }
@@ -784,6 +864,15 @@ impl MemoryStore {
         if role.revision != expected_revision {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
+        RolePermissionsChange {
+            role_id,
+            permissions,
+            revision: expected_revision,
+        }
+        .check_policy_management(
+            &role.permissions,
+            &permissions_inner(&state, auth.operator_user_id),
+        )?;
         let confirmation = state.confirmations.issue(
             auth.session_token,
             method,
@@ -947,40 +1036,28 @@ impl MemoryStore {
     /// # Errors
     ///
     /// Returns `not_found`, `revision_conflict`, or `confirmation_required`.
-    pub async fn set_role_permissions(
+    pub(crate) async fn set_role_permissions(
         &self,
-        role_id: &str,
-        permissions: Vec<Permission>,
-        expected_revision: i64,
+        change: RolePermissionsChange<'_>,
         auth: &WriteAuth<'_>,
-        confirmation: Option<ConfirmationConsume<'_>>,
-        now: OffsetDateTime,
+        write: SensitiveWrite<'_>,
     ) -> Result<RoleRecord, ApiError> {
         let mut state = self.lock().await;
+        let now = write.clock.now_utc();
         authorize_inner(&state, auth, now)?;
-        {
-            let Some(role) = state.roles.get(role_id) else {
-                return Err(ApiError::new(BusinessCode::NotFound));
-            };
-            if role.revision != expected_revision {
-                return Err(ApiError::new(BusinessCode::RevisionConflict));
-            }
-        }
-        if let Some(confirmation) = confirmation {
-            state.confirmations.consume(
-                confirmation.token,
-                confirmation.session,
-                confirmation.method,
-                confirmation.target,
-                confirmation.change,
-                confirmation.revision,
-                now,
-            )?;
-        }
-        let Some(role) = state.roles.get_mut(role_id) else {
-            return Err(ApiError::new(BusinessCode::NotFound));
-        };
-        role.permissions = permissions;
+        check_role_permissions(&state, change, auth)?;
+        consume_sensitive_write(
+            &mut state,
+            StepUpTarget::SetRolePermissions(change),
+            auth,
+            write,
+            now,
+        )?;
+        let role = state
+            .roles
+            .get_mut(change.role_id)
+            .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+        role.permissions = change.permissions.to_vec();
         role.revision = role.revision.saturating_add(1);
         Ok(role.clone())
     }
@@ -1006,47 +1083,19 @@ impl MemoryStore {
         &self,
         assignment: RoleAssignment<'_>,
         auth: &WriteAuth<'_>,
-        confirmation: Option<ConfirmationConsume<'_>>,
-        step_up_token: &str,
-        clock: &dyn crate::service::Clock,
+        write: SensitiveWrite<'_>,
     ) -> Result<UserRecord, ApiError> {
         let mut state = self.lock().await;
-        let now = clock.now_utc();
-        check_role_assignment(&state, assignment, auth, now)?;
-        if let Some(confirmation) = &confirmation {
-            state.confirmations.check(
-                confirmation.token,
-                confirmation.session,
-                confirmation.method,
-                confirmation.target,
-                confirmation.change,
-                confirmation.revision,
-                now,
-            )?;
-        }
-        state
-            .confirmations
-            .consume(
-                step_up_token,
-                auth.session_token,
-                ASSIGN_ROLE_STEP_UP,
-                assignment.user_id,
-                &assignment.change(),
-                assignment.revision,
-                now,
-            )
-            .map_err(|_| ApiError::new(BusinessCode::StepUpRequired))?;
-        if let Some(confirmation) = confirmation {
-            state.confirmations.consume(
-                confirmation.token,
-                confirmation.session,
-                confirmation.method,
-                confirmation.target,
-                confirmation.change,
-                confirmation.revision,
-                now,
-            )?;
-        }
+        let now = write.clock.now_utc();
+        authorize_inner(&state, auth, now)?;
+        check_role_assignment(&state, assignment, auth)?;
+        consume_sensitive_write(
+            &mut state,
+            StepUpTarget::AssignRole(assignment),
+            auth,
+            write,
+            now,
+        )?;
         let user = state
             .users
             .get_mut(assignment.user_id)
@@ -1058,17 +1107,55 @@ impl MemoryStore {
         Ok(user.clone())
     }
 
-    pub(crate) async fn verify_role_step_up(
+    async fn list_step_up_policies(
         &self,
-        assignment: RoleAssignment<'_>,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<Vec<StepUpPolicy>, ApiError> {
+        let state = self.lock().await;
+        authorize_inner(&state, auth, clock.now_utc())?;
+        STEP_UP_OPERATIONS
+            .into_iter()
+            .map(|operation| read_step_up_policy(&state, operation))
+            .collect()
+    }
+
+    async fn set_step_up_policy(
+        &self,
+        mut requested: StepUpPolicy,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<StepUpPolicy, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, clock.now_utc())?;
+        let current = read_step_up_policy(&state, requested.operation)?;
+        requested.revision = current.next_revision(requested.revision)?;
+        state
+            .step_up_policies
+            .insert(requested.operation, requested);
+        Ok(requested)
+    }
+
+    async fn verify_step_up(
+        &self,
+        target: StepUpTarget<'_>,
         auth: &WriteAuth<'_>,
         code: &str,
         clock: &dyn crate::service::Clock,
-        ttl: time::Duration,
     ) -> Result<Confirmation, ApiError> {
         let mut state = self.lock().await;
         let now = clock.now_utc();
-        check_role_assignment(&state, assignment, auth, now)?;
+        authorize_inner(&state, auth, now)?;
+        match target {
+            StepUpTarget::AssignRole(assignment) => {
+                check_role_assignment(&state, assignment, auth)?;
+            }
+            StepUpTarget::SetRolePermissions(change) => {
+                check_role_permissions(&state, change, auth)?;
+            }
+        }
+        let policy = read_step_up_policy(&state, target.operation())?;
+        policy.verify_enabled()?;
         let step = state
             .totp
             .get(auth.operator_user_id)
@@ -1077,11 +1164,11 @@ impl MemoryStore {
         state.confirmations.prune(now);
         let grant = state.confirmations.issue(
             auth.session_token,
-            ASSIGN_ROLE_STEP_UP,
-            assignment.user_id,
-            &assignment.change(),
-            assignment.revision,
-            now + ttl,
+            target.operation().grant_method(),
+            target.target(),
+            &target.grant_change(policy),
+            target.revision(),
+            now + time::Duration::seconds(i64::from(policy.ttl_seconds)),
         )?;
         if let Some(binding) = state.totp.get_mut(auth.operator_user_id) {
             binding.last_step = Some(step);
@@ -1709,41 +1796,15 @@ impl Store {
         }
     }
 
-    /// Replaces a role's permission set.
-    pub async fn set_role_permissions(
+    pub(crate) async fn set_role_permissions(
         &self,
-        role_id: &str,
-        permissions: Vec<Permission>,
-        expected_revision: i64,
+        change: RolePermissionsChange<'_>,
         auth: &WriteAuth<'_>,
-        confirmation: Option<ConfirmationConsume<'_>>,
-        now: OffsetDateTime,
+        write: SensitiveWrite<'_>,
     ) -> Result<RoleRecord, ApiError> {
         match self {
-            Self::Memory(store) => {
-                store
-                    .set_role_permissions(
-                        role_id,
-                        permissions,
-                        expected_revision,
-                        auth,
-                        confirmation,
-                        now,
-                    )
-                    .await
-            }
-            Self::Sql(store) => {
-                store
-                    .set_role_permissions(
-                        role_id,
-                        permissions,
-                        expected_revision,
-                        auth,
-                        confirmation,
-                        now,
-                    )
-                    .await
-            }
+            Self::Memory(store) => store.set_role_permissions(change, auth, write).await,
+            Self::Sql(store) => store.set_role_permissions(change, auth, write).await,
         }
     }
 
@@ -1760,43 +1821,47 @@ impl Store {
         &self,
         assignment: RoleAssignment<'_>,
         auth: &WriteAuth<'_>,
-        confirmation: Option<ConfirmationConsume<'_>>,
-        step_up_token: &str,
-        clock: &dyn crate::service::Clock,
+        write: SensitiveWrite<'_>,
     ) -> Result<UserRecord, ApiError> {
         match self {
-            Self::Memory(store) => {
-                store
-                    .assign_role(assignment, auth, confirmation, step_up_token, clock)
-                    .await
-            }
-            Self::Sql(store) => {
-                store
-                    .assign_role(assignment, auth, confirmation, step_up_token, clock)
-                    .await
-            }
+            Self::Memory(store) => store.assign_role(assignment, auth, write).await,
+            Self::Sql(store) => store.assign_role(assignment, auth, write).await,
         }
     }
 
-    pub(crate) async fn verify_role_step_up(
+    pub(crate) async fn list_step_up_policies(
         &self,
-        assignment: RoleAssignment<'_>,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<Vec<StepUpPolicy>, ApiError> {
+        match self {
+            Self::Memory(store) => store.list_step_up_policies(auth, clock).await,
+            Self::Sql(store) => store.list_step_up_policies(auth, clock).await,
+        }
+    }
+
+    pub(crate) async fn set_step_up_policy(
+        &self,
+        requested: StepUpPolicy,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<StepUpPolicy, ApiError> {
+        match self {
+            Self::Memory(store) => store.set_step_up_policy(requested, auth, clock).await,
+            Self::Sql(store) => store.set_step_up_policy(requested, auth, clock).await,
+        }
+    }
+
+    pub(crate) async fn verify_step_up(
+        &self,
+        target: StepUpTarget<'_>,
         auth: &WriteAuth<'_>,
         code: &str,
         clock: &dyn crate::service::Clock,
-        ttl: time::Duration,
     ) -> Result<Confirmation, ApiError> {
         match self {
-            Self::Memory(store) => {
-                store
-                    .verify_role_step_up(assignment, auth, code, clock, ttl)
-                    .await
-            }
-            Self::Sql(store) => {
-                store
-                    .verify_role_step_up(assignment, auth, code, clock, ttl)
-                    .await
-            }
+            Self::Memory(store) => store.verify_step_up(target, auth, code, clock).await,
+            Self::Sql(store) => store.verify_step_up(target, auth, code, clock).await,
         }
     }
 

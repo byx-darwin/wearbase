@@ -20,6 +20,35 @@ service IamService {
 
 service SecurityService {
   rpc VerifyStepUp(VerifyStepUpRequest) returns (VerifyStepUpResponse);
+  rpc ListStepUpPolicies(ListStepUpPoliciesRequest) returns (ListStepUpPoliciesResponse);
+  rpc SetStepUpPolicy(SetStepUpPolicyRequest) returns (StepUpPolicyItem);
+}
+
+enum StepUpOperation {
+  STEP_UP_OPERATION_UNSPECIFIED = 0;
+  ASSIGN_ROLE = 1;
+  SET_ROLE_PERMISSIONS = 2;
+}
+
+message ListStepUpPoliciesRequest {}
+
+message ListStepUpPoliciesResponse {
+  repeated StepUpPolicyItem items = 1;
+}
+
+message StepUpPolicyItem {
+  StepUpOperation operation = 1;
+  bool required = 2;
+  int32 ttl_seconds = 3;
+  int64 revision = 4;
+}
+
+message SetStepUpPolicyRequest {
+  StepUpOperation operation = 1;
+  // Presence is required to distinguish disabling from an omitted field.
+  optional bool required = 2;
+  int32 ttl_seconds = 3;
+  int64 expected_revision = 4;
 }
 
 message RoleAssignmentOperation {
@@ -28,9 +57,17 @@ message RoleAssignmentOperation {
   int64 expected_revision = 3;
 }
 
+message RolePermissionsOperation {
+  string role_id = 1;
+  repeated string permissions = 2;
+  int64 expected_revision = 3;
+}
+
 message VerifyStepUpRequest {
   string code = 1;
+  // Supply exactly one operation.
   optional RoleAssignmentOperation assign_role = 2;
+  optional RolePermissionsOperation set_role_permissions = 3;
 }
 
 message VerifyStepUpResponse {
@@ -100,6 +137,7 @@ message SetRolePermissionsRequest {
   int64 expected_revision = 3;
   // Optional confirmation token when the change requires confirmation.
   optional string confirmation_token = 4;
+  optional string step_up_token = 5;
 }
 
 message SetRolePermissionsResponse {

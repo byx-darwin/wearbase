@@ -544,22 +544,7 @@ pub(crate) async fn set_role_permissions(app: Inject<AppState>, request: Request
         Ok(principal) => principal,
         Err(err) => return error(err),
     };
-    let confirmation_token = body
-        .confirmation_token
-        .as_deref()
-        .filter(|token| !token.is_empty());
-    match service::iam::set_role_permissions(
-        &app,
-        &principal,
-        &session.token,
-        &body.role_id,
-        body.permissions,
-        body.expected_revision,
-        confirmation_token,
-        now,
-    )
-    .await
-    {
+    match service::iam::set_role_permissions(&app, &principal, &session.token, &body, now).await {
         Ok(response) => success(json!({
             "revision": response.revision.to_string(),
             "permissions": response.permissions,
@@ -622,6 +607,64 @@ pub(crate) async fn verify_step_up(app: Inject<AppState>, request: Request) -> R
         ),
         Err(err) => error(err),
     }
+}
+
+pub(crate) async fn list_step_up_policies(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app).await {
+        return response;
+    }
+    if let Err(err) = parse_body::<v1::ListStepUpPoliciesRequest>(&request) {
+        return error(err);
+    }
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    match service::security::list_step_up_policies(&app, &principal, &session.token).await {
+        Ok(response) => success(json!({
+            "items": response.items.iter().map(step_up_policy_json).collect::<Vec<_>>(),
+        })),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn set_step_up_policy(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app).await {
+        return response;
+    }
+    let body: v1::SetStepUpPolicyRequest = match parse_body(&request) {
+        Ok(body) => body,
+        Err(err) => return error(err),
+    };
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    if let Err(err) = check_write_binding(&app, &request, &session) {
+        return error(err);
+    }
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    match service::security::set_step_up_policy(&app, &principal, &session.token, &body).await {
+        Ok(response) => success(step_up_policy_json(&response)),
+        Err(err) => error(err),
+    }
+}
+
+fn step_up_policy_json(item: &v1::StepUpPolicyItem) -> Value {
+    json!({
+        "operation": v1::StepUpOperation::try_from(item.operation)
+            .unwrap_or(v1::StepUpOperation::Unspecified).as_str_name(),
+        "required": item.required,
+        "ttlSeconds": item.ttl_seconds,
+        "revision": item.revision.to_string(),
+    })
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────

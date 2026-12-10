@@ -5,6 +5,7 @@ const LANDING_ORDER: Array<{ permission: string; path: string }> = [
   { permission: "role:read", path: "/admin/roles" },
   { permission: "permission:read", path: "/admin/permissions" },
   { permission: "access:review", path: "/admin/access/review" },
+  { permission: "security:policy:manage", path: "/admin/security/step-up" },
 ];
 
 /** 首个有读取权限的页面路径；全无权限返回 null。 */
