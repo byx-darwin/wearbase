@@ -11,12 +11,15 @@
 //! re-checks, confirmation consumption, and the writes they guard commit or
 //! roll back together.
 
+mod audit;
+
 use secrecy::SecretString;
 use time::OffsetDateTime;
 
 use crate::{
     domain::{
         ApiError, BusinessCode, Confirmation, Permission, TotpSecret, TotpVerifier, VerifyOutcome,
+        audit::AuditWrite,
         confirmation_key,
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
@@ -529,7 +532,7 @@ impl SqlStore {
                 permissions,
                 revision: expected_revision,
             }
-            .check_policy_management(
+            .check_restricted_permissions(
                 &current,
                 &self.permissions_for_user(auth.operator_user_id).await?,
             )?;
@@ -579,6 +582,7 @@ impl SqlStore {
             revision: expected_revision,
         } = change;
         let new_revision = expected_revision.saturating_add(1);
+        let audit = write.audit;
         laravel::db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
             self.authorize_locked(auth, write.clock.now_utc()).await?;
@@ -611,6 +615,9 @@ impl SqlStore {
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
             }
 
+            if let Some(event) = audit {
+                self.append_audit(&event.event).await?;
+            }
             self.role(role_id)
                 .await?
                 .ok_or_else(|| ApiError::new(BusinessCode::NotFound).into())
@@ -740,6 +747,7 @@ impl SqlStore {
             revision,
         } = assignment;
         let new_revision = revision.saturating_add(1);
+        let audit = write.audit;
         laravel::db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
             self.authorize_locked(auth, write.clock.now_utc()).await?;
@@ -763,6 +771,9 @@ impl SqlStore {
             .insert()
             .await
             .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            if let Some(event) = audit {
+                self.append_audit(&event.event).await?;
+            }
             self.user(user_id)
                 .await?
                 .ok_or_else(|| ApiError::new(BusinessCode::NotFound).into())
@@ -794,6 +805,7 @@ impl SqlStore {
         mut requested: StepUpPolicy,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
+        audit: Option<&AuditWrite>,
     ) -> Result<StepUpPolicy, ApiError> {
         use laravel::db;
         laravel::db::transaction(async |_tx| {
@@ -807,6 +819,9 @@ impl SqlStore {
             ).update().await.map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
             if updated == 0 {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
+            }
+            if let Some(event) = audit {
+                self.append_audit(&event.event).await?;
             }
             requested.revision = revision;
             Ok(requested)
@@ -885,7 +900,7 @@ impl SqlStore {
         if role.revision != change.revision {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
-        change.check_policy_management(
+        change.check_restricted_permissions(
             &role.permissions,
             &self.permissions_for_user(auth.operator_user_id).await?,
         )

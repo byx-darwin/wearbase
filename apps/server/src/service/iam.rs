@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 use crate::{
     domain::{
         ApiError, BusinessCode, FieldError, Permission,
+        audit::AuditWrite,
         step_up::{RoleAssignment, RolePermissionsChange},
     },
     proto::admin::v1,
@@ -103,6 +104,17 @@ pub async fn set_role_permissions(
     request: &v1::SetRolePermissionsRequest,
     now: OffsetDateTime,
 ) -> Result<v1::SetRolePermissionsResponse, ApiError> {
+    set_role_permissions_with_audit(state, principal, session_token, request, now, None).await
+}
+
+pub(crate) async fn set_role_permissions_with_audit(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    request: &v1::SetRolePermissionsRequest,
+    now: OffsetDateTime,
+    audit: Option<&AuditWrite>,
+) -> Result<v1::SetRolePermissionsResponse, ApiError> {
     if !principal.can(Permission::RolePermissionWrite) {
         return Err(ApiError::new(BusinessCode::PermissionDenied));
     }
@@ -135,6 +147,7 @@ pub async fn set_role_permissions(
         confirmation,
         step_up_token: step_up_token(request.step_up_token.as_deref()),
         clock: state.clock.as_ref(),
+        audit,
     };
     match state.store.set_role_permissions(change, &auth, write).await {
         Ok(updated) => Ok(set_role_permissions_response(&updated)),
@@ -158,6 +171,17 @@ pub async fn assign_role(
     session_token: &str,
     request: &v1::AssignRoleRequest,
     now: OffsetDateTime,
+) -> Result<v1::AssignRoleResponse, ApiError> {
+    assign_role_with_audit(state, principal, session_token, request, now, None).await
+}
+
+pub(crate) async fn assign_role_with_audit(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    request: &v1::AssignRoleRequest,
+    now: OffsetDateTime,
+    audit: Option<&AuditWrite>,
 ) -> Result<v1::AssignRoleResponse, ApiError> {
     if !principal.can(Permission::UserRoleAssign) {
         return Err(ApiError::new(BusinessCode::PermissionDenied));
@@ -197,6 +221,7 @@ pub async fn assign_role(
                 confirmation,
                 step_up_token: step_up_token(request.step_up_token.as_deref()),
                 clock: state.clock.as_ref(),
+                audit,
             },
         )
         .await

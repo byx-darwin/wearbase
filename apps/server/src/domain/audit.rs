@@ -1,0 +1,80 @@
+//! Audit records contain only server-selected identifiers and outcomes.
+
+use time::OffsetDateTime;
+
+use crate::proto::admin::v1::{AuditMethod, AuditOutcome};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SensitiveOperation {
+    AssignRole,
+    SetRolePermissions,
+    SetStepUpPolicy,
+}
+
+impl SensitiveOperation {
+    pub(crate) fn from_rpc(method: &str) -> Option<Self> {
+        match method {
+            "AssignRole" => Some(Self::AssignRole),
+            "SetRolePermissions" => Some(Self::SetRolePermissions),
+            "SetStepUpPolicy" => Some(Self::SetStepUpPolicy),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn wire(self) -> AuditMethod {
+        match self {
+            Self::AssignRole => AuditMethod::AssignRole,
+            Self::SetRolePermissions => AuditMethod::SetRolePermissions,
+            Self::SetStepUpPolicy => AuditMethod::SetStepUpPolicy,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuditEvent {
+    pub(crate) request_id: String,
+    pub(crate) actor_user_id: String,
+    pub(crate) method: AuditMethod,
+    pub(crate) occurred_at: OffsetDateTime,
+    pub(crate) outcome: AuditOutcome,
+    pub(crate) business_code: i32,
+}
+
+#[derive(Debug)]
+pub(crate) struct AuditWrite {
+    pub(crate) event: AuditEvent,
+    pub(crate) retain_from: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuditRow {
+    pub(crate) id: i64,
+    pub(crate) event: AuditEvent,
+}
+
+#[derive(Debug)]
+pub(crate) struct AuditQuery<'a> {
+    pub(crate) request_id: Option<&'a str>,
+    pub(crate) actor_user_id: Option<&'a str>,
+    pub(crate) method: Option<AuditMethod>,
+    pub(crate) outcome: Option<AuditOutcome>,
+    pub(crate) from_inclusive: i64,
+    pub(crate) to_exclusive: i64,
+    pub(crate) before_id: Option<i64>,
+    pub(crate) limit: i32,
+}
+
+impl AuditQuery<'_> {
+    pub(crate) fn matches(&self, row: &AuditRow) -> bool {
+        let event = &row.event;
+        let occurred_at = event.occurred_at.unix_timestamp();
+        self.before_id.is_none_or(|before| row.id < before)
+            && (self.from_inclusive..self.to_exclusive).contains(&occurred_at)
+            && self.request_id.is_none_or(|id| id == event.request_id)
+            && self
+                .actor_user_id
+                .is_none_or(|actor| actor == event.actor_user_id)
+            && self.method.is_none_or(|method| method == event.method)
+            && self.outcome.is_none_or(|outcome| outcome == event.outcome)
+    }
+}

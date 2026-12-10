@@ -6,6 +6,7 @@
 //! identifiers must never change; see `proto/wearbase/admin/v1/*.proto` and the
 //! cross-module contract.
 
+pub(crate) mod audit;
 mod confirmation;
 mod enterprise;
 mod ratelimit;
@@ -43,6 +44,8 @@ pub enum Permission {
     RolePermissionWrite,
     /// Read and configure sensitive operation verification policies.
     SecurityPolicyManage,
+    /// Read sensitive operation audit events.
+    AuditRead,
 }
 
 impl Permission {
@@ -57,6 +60,7 @@ impl Permission {
             Self::UserRoleAssign => "user:role:assign",
             Self::RolePermissionWrite => "role:permission:write",
             Self::SecurityPolicyManage => "security:policy:manage",
+            Self::AuditRead => "audit:read",
         }
     }
 
@@ -71,6 +75,7 @@ impl Permission {
             Self::UserRoleAssign => "分配角色",
             Self::RolePermissionWrite => "配置角色权限",
             Self::SecurityPolicyManage => "管理二次验证策略",
+            Self::AuditRead => "读取审计记录",
         }
     }
 
@@ -89,13 +94,14 @@ impl Permission {
             "user:role:assign" => Some(Self::UserRoleAssign),
             "role:permission:write" => Some(Self::RolePermissionWrite),
             "security:policy:manage" => Some(Self::SecurityPolicyManage),
+            "audit:read" => Some(Self::AuditRead),
             _ => None,
         }
     }
 
     /// Every known permission, in display order.
     #[must_use]
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 8] {
         [
             Self::UserRead,
             Self::RoleRead,
@@ -104,6 +110,7 @@ impl Permission {
             Self::UserRoleAssign,
             Self::RolePermissionWrite,
             Self::SecurityPolicyManage,
+            Self::AuditRead,
         ]
     }
 }

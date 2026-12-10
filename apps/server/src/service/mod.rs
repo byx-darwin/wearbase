@@ -6,7 +6,9 @@
 //! envelope.
 
 pub mod access;
+pub(crate) mod audit;
 pub mod auth;
+pub(crate) mod guards;
 pub mod iam;
 pub mod security;
 
@@ -113,6 +115,8 @@ pub struct AppConfig {
     pub proof_ttl: Duration,
     /// Confirmation token lifetime.
     pub confirmation_ttl: Duration,
+    /// Maximum age of sensitive-operation audit events.
+    pub audit_retention: Duration,
     /// Whether `SetRolePermissions` and `AssignRole` require confirmation.
     pub sensitive_confirmation: bool,
     /// Whether `Review` requires confirmation.
@@ -139,6 +143,7 @@ impl Default for AppConfig {
             state_ttl: Duration::seconds(300),
             proof_ttl: Duration::seconds(300),
             confirmation_ttl: Duration::seconds(120),
+            audit_retention: Duration::days(90),
             sensitive_confirmation: true,
             review_confirmation: false,
             secure_cookies: true,

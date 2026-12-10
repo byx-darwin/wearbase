@@ -642,7 +642,11 @@ async fn test_should_apply_live_rbac_after_role_revocation() {
     set_role_permissions_without_preview(
         &state,
         "admin",
-        vec![Permission::UserRead, Permission::SecurityPolicyManage],
+        vec![
+            Permission::UserRead,
+            Permission::SecurityPolicyManage,
+            Permission::AuditRead,
+        ],
         1,
         &auth,
     )
@@ -1183,7 +1187,11 @@ async fn test_should_refuse_sensitive_write_with_revoked_permission() {
     set_role_permissions_without_preview(
         &state,
         "admin",
-        vec![Permission::UserRead, Permission::SecurityPolicyManage],
+        vec![
+            Permission::UserRead,
+            Permission::SecurityPolicyManage,
+            Permission::AuditRead,
+        ],
         1,
         &auth,
     )
@@ -1631,7 +1639,11 @@ async fn test_should_refuse_confirmation_preview_after_live_revocation() {
     set_role_permissions_without_preview(
         &state,
         "admin",
-        vec![Permission::UserRead, Permission::SecurityPolicyManage],
+        vec![
+            Permission::UserRead,
+            Permission::SecurityPolicyManage,
+            Permission::AuditRead,
+        ],
         1,
         &auth,
     )
@@ -2033,7 +2045,7 @@ async fn test_should_bind_permission_change_to_target_and_session_and_recheck_li
 
     let mut revoke = v1::SetRolePermissionsRequest {
         role_id: "admin".to_owned(),
-        permissions: vec!["security:policy:manage".to_owned()],
+        permissions: vec!["security:policy:manage".to_owned(), "audit:read".to_owned()],
         expected_revision: 1,
         ..v1::SetRolePermissionsRequest::default()
     };

@@ -10,6 +10,7 @@
 
 mod admin_bootstrap;
 pub mod app;
+mod audit_prune;
 mod config;
 mod deployment;
 pub mod domain;

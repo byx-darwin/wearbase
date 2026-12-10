@@ -137,3 +137,5 @@ export interface Page<T> {
 export type GetApplicationParams = Partial<GetApplicationRequest>;
 
 export type { ListStepUpPoliciesResponse, SetStepUpPolicyRequest, StepUpOperation, StepUpPolicyItem } from "../generated";
+
+export type { AuditEventItem, AuditMethod, AuditOutcome, ListEventsRequest, ListEventsResponse } from "../generated";

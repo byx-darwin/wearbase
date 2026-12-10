@@ -84,6 +84,7 @@ ADMIN_PERMISSIONS = [
     "user:role:assign",
     "role:permission:write",
     "security:policy:manage",
+    "audit:read",
 ]
 MAINTENANCE_DATABASES = {"postgres", "template1"}
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
@@ -441,7 +442,7 @@ def seed(database, *, protect_role_permissions=False):
         """
         TRUNCATE access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
-                 admin_sessions, admin_confirmations;
+                 admin_sessions, admin_confirmations, admin_audit_events;
         UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
             required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
@@ -450,7 +451,7 @@ def seed(database, *, protect_role_permissions=False):
             ('user:read', '查看用户'), ('role:read', '查看角色'),
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
             ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
-            ('security:policy:manage', '管理二次验证策略');
+            ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录');
         INSERT INTO role_permissions (role_id, permission_code)
             SELECT 'admin', code FROM permissions;
         INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
@@ -897,7 +898,7 @@ class PgBootstrapTest(unittest.TestCase):
             "SELECT operation || ':' || required || ':' || ttl_seconds "
             "FROM admin_step_up_policies ORDER BY operation;"),
             "ASSIGN_ROLE:true:120\nSET_ROLE_PERMISSIONS:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "2")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "3")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -1261,6 +1262,160 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(first_varint(items[0], 2), 1)
         self.assertEqual(first_varint(items[1], 3), 45)
         self.assertEqual(first_varint(items[1], 4), 3)
+
+    def test_should_correlate_audit_across_transports_and_prune_expired_rows(self):
+        policy_path = "/api/admin/v1/SecurityService/SetStepUpPolicy"
+        audit_path = "/api/admin/v1/AuditService/ListEvents"
+        pb_audit_path = "/pb/admin/v1/AuditService/ListEvents"
+        policy = {"operation": "ASSIGN_ROLE", "required": False,
+                  "ttlSeconds": 45, "expectedRevision": "1"}
+        response, raw = http_request("POST", policy_path, policy, {"X-Request-Id": "client-label"})
+        self.assertEqual(response.status, 200, raw)
+        successful_id = response.getheader("x-request-id")
+        self.assertNotEqual(successful_id, "client-label")
+
+        self.database.verify_target()
+        run_psql(self.database.dsn,
+            "INSERT INTO admin_sessions "
+            "(token, public_id, user_id, permissions, csrf_token, expires_at) VALUES "
+            "('sess-audit-viewer', 'public-audit-viewer', 'uA', 'user:read', 'csrf-audit-viewer', 4102444800);")
+        viewer_headers = {"Cookie": "wb_session=sess-audit-viewer", "X-CSRF-Token": "csrf-audit-viewer"}
+        response, raw = pb_request("/pb/admin/v1/SecurityService/SetStepUpPolicy",
+            message([tag_varint(1, 1), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)]),
+            viewer_headers)
+        self.assertEqual(response.status, 403, raw)
+        denied_id = response.getheader("x-request-id")
+        self.assertEqual(pb_business(raw)["code"], 40302)
+
+        response, raw = pb_request(pb_audit_path, tag_bytes(1, successful_id.encode()))
+        self.assertEqual(response.status, 200, raw)
+        item = parse(str_fields(parse(raw), 1)[0])
+        self.assertEqual((first_str(item, 2), first_str(item, 3)), (successful_id, "admin"))
+        self.assertEqual((first_varint(item, 4), first_varint(item, 6), first_varint(item, 7)), (3, 1, 200))
+        response, raw = http_request("POST", audit_path, {
+            "requestId": denied_id, "actorUserId": "uA", "method": "AUDIT_METHOD_SET_STEP_UP_POLICY",
+            "outcome": "AUDIT_OUTCOME_REJECTED",
+        })
+        self.assertEqual(response.status, 200, raw)
+        events = envelope(raw)["data"]["items"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["businessCode"], 40302)
+        self.assertEqual(events[0]["actorUserId"], "uA")
+        self.assertEqual(set(events[0]), {
+            "eventId", "requestId", "actorUserId", "method", "occurredAt", "outcome", "businessCode",
+        })
+        response, raw = pb_request(pb_audit_path, b"", viewer_headers)
+        self.assertEqual(response.status, 403, raw)
+        self.assertEqual(pb_business(raw)["code"], 40302)
+
+        response, raw = http_request("POST", audit_path, {"pageSize": 1})
+        first_page = envelope(raw)["data"]
+        self.assertEqual(len(first_page["items"]), 1)
+        response, raw = http_request("POST", audit_path, {
+            "beforeEventId": first_page["nextBeforeEventId"], "pageSize": 1,
+        })
+        second_page = envelope(raw)["data"]
+        self.assertEqual(second_page["items"][0]["requestId"], successful_id)
+        self.assertNotIn("nextBeforeEventId", second_page)
+
+        start = "2030-01-01T00:00:00.100Z"
+        end = "2030-01-01T00:00:00.200Z"
+        response, raw = http_request("POST", audit_path, {"fromTime": start, "toTime": end})
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(envelope(raw)["data"]["items"], [])
+        response, raw = pb_request(pb_audit_path,
+            message([tag_bytes(5, start.encode()), tag_bytes(6, end.encode())]))
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(str_fields(parse(raw), 1), [])
+
+        mutations = [
+            ("/api/admin/v1/IamService/AssignRole",
+             {"userId": "admin", "roleId": "viewer", "expectedRevision": "1"},
+             "AUDIT_METHOD_ASSIGN_ROLE"),
+            ("/api/admin/v1/IamService/SetRolePermissions",
+             {"roleId": "viewer", "permissions": ["user:read", "role:read"],
+              "expectedRevision": "1"},
+             "AUDIT_METHOD_SET_ROLE_PERMISSIONS"),
+        ]
+        for path, body, method in mutations:
+            response, raw = http_request("POST", path, body)
+            self.assertEqual(response.status, 409, raw)
+            preview_request_id = response.getheader("x-request-id")
+            preview = envelope(raw)["data"]["confirmationToken"]
+            response, raw = http_request("POST", path,
+                {**body, "confirmationToken": preview}, viewer_headers)
+            self.assertEqual(response.status, 403, raw)
+            unauthorized_id = response.getheader("x-request-id")
+            response, raw = http_request("POST", audit_path, {"requestId": unauthorized_id})
+            unauthorized = envelope(raw)["data"]["items"]
+            self.assertEqual(len(unauthorized), 1)
+            self.assertEqual((unauthorized[0]["method"], unauthorized[0]["businessCode"]), (method, 40302))
+
+            response, raw = http_request("POST", path,
+                {**body, "confirmationToken": "stale-confirmation"})
+            self.assertEqual(response.status, 409, raw)
+            rejected_id = response.getheader("x-request-id")
+            response, raw = http_request("POST", audit_path, {"requestId": rejected_id})
+            stale = envelope(raw)["data"]["items"]
+            self.assertEqual(len(stale), 1)
+            self.assertEqual((stale[0]["method"], stale[0]["businessCode"]), (method, 40901))
+            response, raw = http_request("POST", path, {**body, "confirmationToken": preview})
+            self.assertEqual(response.status, 200, raw)
+            operation_request_id = response.getheader("x-request-id")
+            response, raw = http_request("POST", audit_path, {"requestId": preview_request_id})
+            self.assertEqual(envelope(raw)["data"]["items"], [])
+            response, raw = http_request("POST", audit_path, {"requestId": operation_request_id})
+            recorded = envelope(raw)["data"]["items"]
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual((recorded[0]["method"], recorded[0]["outcome"]),
+                             (method, "AUDIT_OUTCOME_SUCCEEDED"))
+
+        self.database.verify_target()
+        run_psql(self.database.dsn,
+            "INSERT INTO admin_audit_events "
+            "(request_id, actor_user_id, method, occurred_at, outcome, business_code) VALUES "
+            "('older-audit', 'admin', 'AUDIT_METHOD_ASSIGN_ROLE', "
+            "extract(epoch from now() - interval '120 days')::bigint, 'AUDIT_OUTCOME_SUCCEEDED', 200), "
+            "('retained-audit', 'admin', 'AUDIT_METHOD_ASSIGN_ROLE', "
+            "extract(epoch from now() - interval '30 days')::bigint, 'AUDIT_OUTCOME_SUCCEEDED', 200);")
+        response, raw = http_request("POST", audit_path, {"requestId": "older-audit"})
+        self.assertEqual(envelope(raw)["data"]["items"], [])
+        schedule = subprocess.run([str(BINARY), "schedule:list"],
+            env=server_environment(self.database.dsn),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(schedule.returncode, 0, _last_line(schedule.stderr))
+        self.assertIn("audit:prune", schedule.stdout)
+        cutoff = subprocess.run([str(BINARY), "audit:prune"],
+            env={**server_environment(self.database.dsn), "AUDIT_RETENTION_DAYS": "60"},
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(cutoff.returncode, 0, _last_line(cutoff.stderr))
+        self.assertEqual(fetch(self.database.dsn,
+            "SELECT request_id FROM admin_audit_events WHERE request_id IN ('older-audit','retained-audit');"),
+            "retained-audit")
+
+    def test_should_roll_back_policy_when_success_cannot_be_audited(self):
+        self.database.verify_target()
+        run_psql(self.database.dsn, """
+            CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'audit fixture failure'; END;
+            $$;
+            CREATE TRIGGER fail_audit BEFORE INSERT ON admin_audit_events
+            FOR EACH ROW EXECUTE FUNCTION fail_audit_insert();
+        """)
+        try:
+            policy = {"operation": "ASSIGN_ROLE", "required": False,
+                      "ttlSeconds": 45, "expectedRevision": "1"}
+            response, raw = http_request("POST", "/api/admin/v1/SecurityService/SetStepUpPolicy", policy)
+            self.assertEqual(response.status, 503, raw)
+            self.assertEqual(envelope(raw)["code"], 50301)
+            self.assertEqual(fetch(self.database.dsn,
+                "SELECT required || ':' || ttl_seconds || ':' || revision "
+                "FROM admin_step_up_policies WHERE operation = 'ASSIGN_ROLE';"), "true:120:1")
+            self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_audit_events;"), "0")
+        finally:
+            self.database.verify_target()
+            run_psql(self.database.dsn, "DROP TRIGGER fail_audit ON admin_audit_events; "
+                     "DROP FUNCTION fail_audit_insert();")
 
     def _role_state(self):
         return fetch(self.database.dsn, ROLE_STATE_SQL)

@@ -736,3 +736,47 @@ p {
     padding: 12px;
   }
 }
+
+.audit-filter__fields,
+.audit-entry {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  column-gap: 16px;
+}
+
+.audit-filter + .audit-entries,
+.audit-pages {
+  margin-top: 16px;
+}
+
+.audit-filter button + button,
+.audit-pages button + button {
+  margin-left: 8px;
+}
+
+.audit-entries {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+
+.audit-entry {
+  row-gap: 12px;
+  margin: 0;
+}
+
+.audit-entry dt {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.audit-entry dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.audit-entry__request {
+  grid-column: 1 / -1;
+}

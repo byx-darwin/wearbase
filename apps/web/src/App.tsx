@@ -5,6 +5,7 @@ import { RequireAuth, RequirePermission } from "./auth/guards";
 import { AppShell } from "./components/AppShell";
 import { AdminHome } from "./pages/AdminHome";
 import { ApplicationStatus } from "./pages/ApplicationStatus";
+import { AuditEvents } from "./pages/AuditEvents";
 import { Apply } from "./pages/Apply";
 import { EnterpriseCallback } from "./pages/EnterpriseCallback";
 import { Login } from "./pages/Login";
@@ -84,6 +85,14 @@ export default function App() {
           element={
             <RequirePermission permission="security:policy:manage">
               <StepUpPolicies />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="audit"
+          element={
+            <RequirePermission permission="audit:read">
+              <AuditEvents />
             </RequirePermission>
           }
         />

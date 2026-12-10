@@ -4,6 +4,7 @@ use super::{AppState, Principal, iam, rfc3339};
 use crate::{
     domain::{
         ApiError, BusinessCode, FieldError, Permission,
+        audit::AuditWrite,
         step_up::{StepUpAction, StepUpPolicy, StepUpTarget},
     },
     proto::admin::v1,
@@ -76,6 +77,16 @@ pub async fn set_step_up_policy(
     session_token: &str,
     request: &v1::SetStepUpPolicyRequest,
 ) -> Result<v1::StepUpPolicyItem, ApiError> {
+    set_step_up_policy_with_audit(state, principal, session_token, request, None).await
+}
+
+pub(crate) async fn set_step_up_policy_with_audit(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    request: &v1::SetStepUpPolicyRequest,
+    audit: Option<&AuditWrite>,
+) -> Result<v1::StepUpPolicyItem, ApiError> {
     require(principal, Permission::SecurityPolicyManage)?;
     let operation = StepUpAction::from_wire(request.operation)
         .ok_or_else(|| invalid_field("operation", "invalid"))?;
@@ -100,6 +111,7 @@ pub async fn set_step_up_policy(
             },
             &auth,
             state.clock.as_ref(),
+            audit,
         )
         .await
         .map(policy_item)

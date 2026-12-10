@@ -220,6 +220,64 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(response.status, 200, applied)
         self.assertEqual(set(applied["data"]["permissions"]), {"user:read", "role:read"})
 
+    def test_should_find_sensitive_success_and_rejection_by_server_request_id(self):
+        self.start_server(SENSITIVE_CONFIRMATION="false")
+        _, admin = self.login("admin-code")
+        _, reviewer = self.login("reviewer-code")
+
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}",
+                    "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        path = "/api/admin/v1/SecurityService/SetStepUpPolicy"
+        policy = {"operation": "ASSIGN_ROLE", "ttlSeconds": 45, "expectedRevision": "1",
+                  "required": False}
+        supplied = "client-request-marker"
+        response, _ = self.request("POST", path, policy, {**headers(admin), "X-Request-Id": supplied})
+        self.assertEqual(response.status, 200)
+        succeeded = response.getheader("X-Request-Id")
+        response, _ = self.request("POST", path, policy, headers(reviewer))
+        self.assertEqual(response.status, 403)
+        rejected = response.getheader("X-Request-Id")
+        self.assertTrue(succeeded)
+        self.assertNotEqual(succeeded, supplied)
+        self.assertTrue(rejected)
+        self.assertNotEqual(succeeded, rejected)
+        listing = "/api/admin/v1/AuditService/ListEvents"
+        for request_id, outcome, actor in (
+            (succeeded, "AUDIT_OUTCOME_SUCCEEDED", "admin"), (rejected, "AUDIT_OUTCOME_REJECTED", "admin_reviewer"),
+        ):
+            response, found = self.request("POST", listing, {"requestId": request_id}, headers(admin))
+            self.assertEqual(response.status, 200, found)
+            events = found["data"]["items"]
+            self.assertEqual(len(events), 1)
+            event = events[0]
+            self.assertEqual(event["requestId"], request_id)
+            self.assertEqual(event["method"], "AUDIT_METHOD_SET_STEP_UP_POLICY")
+            self.assertEqual(event["actorUserId"], actor)
+            self.assertEqual(event["outcome"], outcome)
+            self.assertTrue(event["occurredAt"])
+            self.assertNotIn(admin["wb_session"], json.dumps(event))
+
+        response, denied = self.request("POST", path, "malformed operation", headers(admin))
+        self.assertEqual(response.status, 400, denied)
+        malformed_id = response.getheader("X-Request-Id")
+        response, found = self.request("POST", listing, {"requestId": malformed_id}, headers(admin))
+        self.assertEqual(found["data"]["items"][0]["actorUserId"], "admin")
+
+        response, denied = self.request("POST", path, policy,
+            {**headers(admin), "X-CSRF-Token": "incorrect-fixture-csrf"})
+        self.assertEqual(response.status, 401, denied)
+        unbound_id = response.getheader("X-Request-Id")
+        response, found = self.request("POST", listing, {"requestId": unbound_id}, headers(admin))
+        event = found["data"]["items"][0]
+        self.assertNotIn("actorUserId", event)
+        self.assertEqual(event["businessCode"], 40101)
+
+        response, denied = self.request("POST", listing, {}, headers(reviewer))
+        self.assertEqual(response.status, 403, denied)
+
     def test_admin_flow(self):
         self.start_server()
 

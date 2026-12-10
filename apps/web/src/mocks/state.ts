@@ -4,7 +4,7 @@
 
 // CSRF Cookie/请求头映射由生产客户端唯一维护；Mock 复用同一常量，
 // 避免「Mock 通过、真实服务拒绝」的双套映射漂移。
-import type { StepUpPolicyItem } from "../api/types";
+import type { AuditEventItem, StepUpPolicyItem } from "../api/types";
 import { CSRF_COOKIE } from "../api/client";
 
 export { CSRF_COOKIE };
@@ -72,6 +72,7 @@ export interface MockState {
   nextChallengeSeq: number;
   nextSessionSeq: number;
   nextRequestSeq: number;
+  auditEvents: AuditEventItem[];
   nextApplicationSeq: number;
   nextStateSeq: number;
 }
@@ -170,6 +171,7 @@ export function seedState(): MockState {
           "permission:read",
           "role:permission:write",
           "security:policy:manage",
+          "audit:read",
           "user:role:assign",
         ],
         revision: 1,
@@ -227,6 +229,7 @@ export function seedState(): MockState {
     nextChallengeSeq: 1,
     nextSessionSeq: 1,
     nextRequestSeq: 1,
+    auditEvents: [],
     nextApplicationSeq: 1,
     nextStateSeq: 1,
   };

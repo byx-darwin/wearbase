@@ -123,18 +123,19 @@ impl RolePermissionsChange<'_> {
         )
     }
 
-    // Only policy managers may change who holds the policy management privilege.
-    pub(crate) fn check_policy_management(
+    // Delegation of restricted privileges requires holding the same privilege.
+    pub(crate) fn check_restricted_permissions(
         self,
         before: &[Permission],
         operator: &[Permission],
     ) -> Result<(), ApiError> {
-        let permission = Permission::SecurityPolicyManage;
-        let requested = self.permissions.contains(&permission);
-        if (self.role_id == "admin" && !requested)
-            || (!operator.contains(&permission) && before.contains(&permission) != requested)
-        {
-            return Err(ApiError::new(BusinessCode::PermissionDenied));
+        for permission in [Permission::SecurityPolicyManage, Permission::AuditRead] {
+            let requested = self.permissions.contains(&permission);
+            if (self.role_id == "admin" && !requested)
+                || (!operator.contains(&permission) && before.contains(&permission) != requested)
+            {
+                return Err(ApiError::new(BusinessCode::PermissionDenied));
+            }
         }
         Ok(())
     }

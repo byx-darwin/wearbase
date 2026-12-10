@@ -2,6 +2,8 @@ import { request } from "./client";
 import { ApiError } from "./errors";
 import type {
   Application,
+  ListEventsRequest,
+  ListEventsResponse,
   ApplyRequest,
   ApplyResponse,
   AssignRoleRequest,
@@ -48,6 +50,24 @@ interface ManualOptions {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAuditId(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{0,18}$/.test(value);
+}
+
+function isAuditEvent(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  const { eventId, requestId, actorUserId, method, occurredAt, outcome, businessCode } = value;
+  return isAuditId(eventId) && typeof requestId === "string" &&
+    /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
+    (actorUserId === undefined || typeof actorUserId === "string") &&
+    (method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
+      method === "AUDIT_METHOD_SET_STEP_UP_POLICY") &&
+    typeof occurredAt === "string" && Number.isFinite(Date.parse(occurredAt)) &&
+    ((outcome === "AUDIT_OUTCOME_SUCCEEDED" && businessCode === 200) ||
+      (outcome === "AUDIT_OUTCOME_REJECTED" && typeof businessCode === "number" &&
+        Number.isInteger(businessCode) && businessCode >= 40000));
 }
 
 function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
@@ -399,6 +419,20 @@ export const api = {
       body: params,
       manual: true,
       validate: assertSetRolePermissionsResponse,
+    });
+  },
+
+  listAuditEvents(params: ListEventsRequest, options: ManualOptions = {}): Promise<ListEventsResponse> {
+    return request<ListEventsResponse>("/AuditService/ListEvents", {
+      body: params,
+      manual: options.manual === true,
+      validate: (data) => {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length > 100 ||
+            !data.items.every(isAuditEvent) ||
+            (data.nextBeforeEventId !== undefined && !isAuditId(data.nextBeforeEventId))) {
+          throw invalidResponse();
+        }
+      },
     });
   },
 

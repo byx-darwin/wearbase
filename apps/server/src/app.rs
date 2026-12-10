@@ -8,6 +8,7 @@ use secrecy::SecretString;
 
 use crate::{
     admin_bootstrap::AdminBootstrap,
+    audit_prune::AuditPrune,
     config, deployment,
     domain::{
         DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerifier,
@@ -46,6 +47,7 @@ pub(crate) fn configure_with_runtime(
     ];
 
     let app_config = config::from_env(&env)?;
+    let persistent_store = app_config.persistent_store;
     // Short-term authentication state (login states, proofs, challenges) is
     // Redis-bound and namespaced per environment so instances sharing one Redis
     // see the same state without cross-environment collisions.
@@ -66,8 +68,14 @@ pub(crate) fn configure_with_runtime(
         .with_config(deployment::configure)
         .with_migrations(migrations())
         .with_migrations(queue_migrations())
+        .with_schedule(move |schedule, _| {
+            if persistent_store {
+                schedule.command("audit:prune").daily();
+            }
+        })
         .with_commands(|commands, _| {
             commands.add::<AdminBootstrap>();
+            commands.add::<AuditPrune>();
         })
         .with_services(move |app| {
             // One Redis connection shared by the single-app rate-limit bucket and

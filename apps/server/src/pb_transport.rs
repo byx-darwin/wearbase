@@ -17,14 +17,12 @@
 //! and must be protected in the same way (never exposed to scripts).
 
 use prost::Message;
-use subtle::ConstantTimeEq;
 
 use crate::{
     domain::{ApiError, BusinessCode, FieldError},
     pb,
     proto::admin::v1,
     service::{self, AppState},
-    store::SessionLookup,
 };
 
 /// The PB metadata carrying protected transport state: the session credential,
@@ -129,23 +127,71 @@ pub async fn dispatch(
     now: time::OffsetDateTime,
     request_id: &str,
 ) -> PbOutcome {
-    match dispatch_inner(state, method, body, metadata, now, request_id.to_owned()).await {
+    let result = if let Some(operation) = crate::domain::audit::SensitiveOperation::from_rpc(method)
+    {
+        dispatch_audited(state, body, metadata, now, request_id, operation).await
+    } else {
+        dispatch_inner(state, method, body, metadata, now, request_id.to_owned()).await
+    };
+    match result {
         Ok(message) => message,
         Err(error) => PbOutcome::err(&error, request_id.to_owned()),
     }
 }
 
-/// Applies the single-app rate limit, failing closed on a degraded Redis bucket.
-async fn check_rate_limit(state: &AppState, now: time::OffsetDateTime) -> Result<(), ApiError> {
-    match state
-        .ratelimiter
-        .check(&state.config.rate_limit_namespace, now)
-        .await
-    {
-        Ok(decision) if decision.allowed => Ok(()),
-        Ok(decision) => Err(ApiError::rate_limited(decision.retry_after_seconds)),
-        Err(error) => Err(error),
-    }
+async fn dispatch_audited(
+    state: &AppState,
+    body: &[u8],
+    metadata: &PbMetadata,
+    now: time::OffsetDateTime,
+    request_id: &str,
+    operation: crate::domain::audit::SensitiveOperation,
+) -> Result<PbOutcome, ApiError> {
+    use crate::domain::audit::SensitiveOperation;
+    let metadata = service::audit::MutationMetadata {
+        request_id,
+        session_token: metadata.session_token.as_deref(),
+        csrf_token: metadata.csrf_token.as_deref(),
+        origin: metadata.origin.as_deref(),
+        now,
+    };
+    let request_id = request_id.to_owned();
+    let outcome = match operation {
+        SensitiveOperation::AssignRole => {
+            let response = service::audit::execute(
+                state,
+                metadata,
+                operation,
+                || decode(body),
+                service::iam::assign_role_with_audit,
+            )
+            .await?;
+            PbOutcome::ok(&response, request_id)
+        }
+        SensitiveOperation::SetRolePermissions => {
+            let response = service::audit::execute(
+                state,
+                metadata,
+                operation,
+                || decode(body),
+                service::iam::set_role_permissions_with_audit,
+            )
+            .await?;
+            PbOutcome::ok(&response, request_id)
+        }
+        SensitiveOperation::SetStepUpPolicy => {
+            let response = service::audit::execute(
+                state,
+                metadata,
+                operation,
+                || decode(body),
+                service::audit::write_step_up_policy,
+            )
+            .await?;
+            PbOutcome::ok(&response, request_id)
+        }
+    };
+    Ok(outcome)
 }
 
 /// Resolves the session credential from protected metadata.
@@ -154,15 +200,7 @@ async fn resolve_session(
     metadata: &PbMetadata,
     now: time::OffsetDateTime,
 ) -> Result<crate::store::SessionRecord, ApiError> {
-    let token = metadata
-        .session_token
-        .as_deref()
-        .ok_or_else(|| ApiError::new(BusinessCode::Unauthenticated))?;
-    match state.store.lookup_session(token, now).await? {
-        SessionLookup::Active(session) => Ok(session),
-        SessionLookup::Expired => Err(ApiError::new(BusinessCode::SessionExpired)),
-        SessionLookup::Missing => Err(ApiError::new(BusinessCode::Unauthenticated)),
-    }
+    service::guards::resolve_session(state, metadata.session_token.as_deref(), now).await
 }
 
 /// Verifies the same-origin and CSRF binding for a write.
@@ -171,43 +209,12 @@ fn check_write_binding(
     metadata: &PbMetadata,
     session: &crate::store::SessionRecord,
 ) -> Result<(), ApiError> {
-    check_origin(state, metadata)?;
-    check_csrf(metadata, session)
-}
-
-/// Rejects a missing or mismatched origin, failing closed when none is configured.
-fn check_origin(state: &AppState, metadata: &PbMetadata) -> Result<(), ApiError> {
-    let Some(expected) = state.config.public_origin.as_deref() else {
-        return Err(ApiError::new(BusinessCode::Unauthenticated));
-    };
-    if metadata
-        .origin
-        .as_deref()
-        .is_some_and(|origin| origin == expected)
-    {
-        Ok(())
-    } else {
-        Err(ApiError::new(BusinessCode::Unauthenticated))
-    }
-}
-
-/// Verifies the CSRF token against the session's bound token in constant time.
-fn check_csrf(
-    metadata: &PbMetadata,
-    session: &crate::store::SessionRecord,
-) -> Result<(), ApiError> {
-    let Some(provided) = metadata.csrf_token.as_deref() else {
-        return Err(ApiError::new(BusinessCode::Unauthenticated));
-    };
-    if provided
-        .as_bytes()
-        .ct_eq(session.csrf_token.as_bytes())
-        .into()
-    {
-        Ok(())
-    } else {
-        Err(ApiError::new(BusinessCode::Unauthenticated))
-    }
+    service::guards::check_write_binding(
+        state,
+        metadata.origin.as_deref(),
+        metadata.csrf_token.as_deref(),
+        session,
+    )
 }
 
 /// Resolves the principal for an authenticated session.
@@ -241,7 +248,7 @@ async fn dispatch_inner(
     now: time::OffsetDateTime,
     request_id: String,
 ) -> Result<PbOutcome, ApiError> {
-    check_rate_limit(state, now).await?;
+    service::guards::check_rate_limit(state, now).await?;
 
     match method {
         // ── AuthService ──────────────────────────────────────────────────
@@ -409,19 +416,12 @@ async fn dispatch_inner(
                 service::iam::list_permissions(&principal, request.page_size, &request.page_token)?;
             Ok(PbOutcome::ok(&response, request_id))
         }
-        "SetRolePermissions" => {
-            let request: v1::SetRolePermissionsRequest = decode(body)?;
+        "ListEvents" => {
             let session = resolve_session(state, metadata, now).await?;
-            check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
-            let response = service::iam::set_role_permissions(
-                state,
-                &principal,
-                &session.token,
-                &request,
-                now,
-            )
-            .await?;
+            let request: v1::ListEventsRequest = decode(body)?;
+            let response =
+                service::audit::list_events(state, &principal, &session.token, &request).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "ListStepUpPolicies" => {
@@ -432,16 +432,6 @@ async fn dispatch_inner(
                 service::security::list_step_up_policies(state, &principal, &session.token).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
-        "SetStepUpPolicy" => {
-            let request: v1::SetStepUpPolicyRequest = decode(body)?;
-            let session = resolve_session(state, metadata, now).await?;
-            check_write_binding(state, metadata, &session)?;
-            let principal = principal_for(state, &session).await?;
-            let response =
-                service::security::set_step_up_policy(state, &principal, &session.token, &request)
-                    .await?;
-            Ok(PbOutcome::ok(&response, request_id))
-        }
         "VerifyStepUp" => {
             let request: v1::VerifyStepUpRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
@@ -450,15 +440,6 @@ async fn dispatch_inner(
             let response =
                 service::security::verify_step_up(state, &principal, &session.token, &request)
                     .await?;
-            Ok(PbOutcome::ok(&response, request_id))
-        }
-        "AssignRole" => {
-            let request: v1::AssignRoleRequest = decode(body)?;
-            let session = resolve_session(state, metadata, now).await?;
-            check_write_binding(state, metadata, &session)?;
-            let principal = principal_for(state, &session).await?;
-            let response =
-                service::iam::assign_role(state, &principal, &session.token, &request, now).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
 

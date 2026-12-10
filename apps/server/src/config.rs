@@ -27,6 +27,16 @@ pub(crate) fn from_env(env: &Env) -> Result<AppConfig> {
     if let Some(window) = env.get::<i64>("RATE_WINDOW_SECONDS") {
         config.rate_window = time::Duration::seconds(window.max(1));
     }
+    if let Some(value) = env.get::<String>("AUDIT_RETENTION_DAYS") {
+        let days = value
+            .parse::<i64>()
+            .ok()
+            .filter(|days| (1..=365).contains(days));
+        let Some(days) = days else {
+            anyhow::bail!("AUDIT_RETENTION_DAYS must be an integer from 1 through 365");
+        };
+        config.audit_retention = time::Duration::days(days);
+    }
     if let Some(sensitive) = env.get::<bool>("SENSITIVE_CONFIRMATION") {
         config.sensitive_confirmation = sensitive;
     }

@@ -160,3 +160,49 @@ message AssignRoleResponse {
   int64 revision = 1;
   repeated string role_ids = 2;
 }
+
+service AuditService {
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+}
+
+enum AuditMethod {
+  AUDIT_METHOD_UNSPECIFIED = 0;
+  AUDIT_METHOD_ASSIGN_ROLE = 1;
+  AUDIT_METHOD_SET_ROLE_PERMISSIONS = 2;
+  AUDIT_METHOD_SET_STEP_UP_POLICY = 3;
+}
+
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  AUDIT_OUTCOME_SUCCEEDED = 1;
+  AUDIT_OUTCOME_REJECTED = 2;
+}
+
+message ListEventsRequest {
+  optional string request_id = 1;
+  optional string actor_user_id = 2;
+  AuditMethod method = 3;
+  AuditOutcome outcome = 4;
+  // RFC 3339 range, inclusive start and exclusive end. Retention always applies.
+  optional string from_time = 5;
+  optional string to_time = 6;
+  int32 page_size = 7;
+  // Exclusive cursor, returned by the previous page.
+  optional int64 before_event_id = 8;
+}
+
+message AuditEventItem {
+  int64 event_id = 1;
+  string request_id = 2;
+  // Empty for an attempt without an authenticated session.
+  optional string actor_user_id = 3;
+  AuditMethod method = 4;
+  string occurred_at = 5;
+  AuditOutcome outcome = 6;
+  int32 business_code = 7;
+}
+
+message ListEventsResponse {
+  repeated AuditEventItem items = 1;
+  optional int64 next_before_event_id = 2;
+}

@@ -33,7 +33,12 @@ pub(crate) async fn dispatch_pb(
 ) -> Response {
     let now = app.now();
     // The request id is server-assigned (kernel); never trusted from the client.
-    let request_id = request.id().unwrap_or_default().to_owned();
+    let audited = crate::domain::audit::SensitiveOperation::from_rpc(method).is_some();
+    let request_id = if audited {
+        api::audit_request_id(&request)
+    } else {
+        request.id().unwrap_or_default().to_owned()
+    };
     let body = request
         .content()
         .map_or_else(Vec::new, |bytes| bytes.as_ref().to_vec());
@@ -47,42 +52,48 @@ pub(crate) async fn dispatch_pb(
         origin: request.header("origin").map(str::to_owned),
     };
 
-    match pb_transport::dispatch(&app, method, &body, &metadata, now, &request_id).await {
-        PbOutcome::Ok(ok) => {
-            let mut response =
-                Response::new(ok.message).with_header("content-type", "application/x-protobuf");
-            if let Some(token) = ok.session_token {
-                response =
-                    response.with_cookie(api::session_cookie(&token, app.config.secure_cookies));
+    let response =
+        match pb_transport::dispatch(&app, method, &body, &metadata, now, &request_id).await {
+            PbOutcome::Ok(ok) => {
+                let mut response =
+                    Response::new(ok.message).with_header("content-type", "application/x-protobuf");
+                if let Some(token) = ok.session_token {
+                    response = response
+                        .with_cookie(api::session_cookie(&token, app.config.secure_cookies));
+                }
+                if let Some(csrf) = ok.csrf_token {
+                    response = response.with_cookie(api::csrf_cookie(&csrf));
+                }
+                if let Some(nonce) = ok.browser_nonce {
+                    response = response
+                        .with_cookie(api::login_nonce_cookie(&nonce, app.config.secure_cookies));
+                }
+                if ok.clear_session {
+                    // Match the scope the cookies were issued with so the browser
+                    // actually deletes both the credential and the readable CSRF
+                    // token, rather than leaving them behind for the next request.
+                    response = response
+                        .without_cookie(api::session_removal_cookie(app.config.secure_cookies))
+                        .without_cookie(api::csrf_removal_cookie());
+                }
+                response
             }
-            if let Some(csrf) = ok.csrf_token {
-                response = response.with_cookie(api::csrf_cookie(&csrf));
+            PbOutcome::Err(err) => {
+                let mut response = Response::new(err.status.encode_to_vec())
+                    .with_status(err.http_status)
+                    .with_header("content-type", "application/x-protobuf");
+                // The header and the typed detail are both derived from the one
+                // rate-limit decision; an absent wait value omits both.
+                if let Some(value) = retry_after_header(&err) {
+                    response = response.with_header("retry-after", value);
+                }
+                response
             }
-            if let Some(nonce) = ok.browser_nonce {
-                response = response
-                    .with_cookie(api::login_nonce_cookie(&nonce, app.config.secure_cookies));
-            }
-            if ok.clear_session {
-                // Match the scope the cookies were issued with so the browser
-                // actually deletes both the credential and the readable CSRF
-                // token, rather than leaving them behind for the next request.
-                response = response
-                    .without_cookie(api::session_removal_cookie(app.config.secure_cookies))
-                    .without_cookie(api::csrf_removal_cookie());
-            }
-            response
-        }
-        PbOutcome::Err(err) => {
-            let mut response = Response::new(err.status.encode_to_vec())
-                .with_status(err.http_status)
-                .with_header("content-type", "application/x-protobuf");
-            // The header and the typed detail are both derived from the one
-            // rate-limit decision; an absent wait value omits both.
-            if let Some(value) = retry_after_header(&err) {
-                response = response.with_header("retry-after", value);
-            }
-            response
-        }
+        };
+    if audited {
+        response.with_header("x-request-id", request_id)
+    } else {
+        response
     }
 }
 

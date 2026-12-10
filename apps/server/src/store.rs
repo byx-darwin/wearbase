@@ -16,6 +16,7 @@ use crate::{
     domain::{
         ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
         TotpVerifier, VerifyOutcome,
+        audit::{AuditQuery, AuditRow, AuditWrite},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
@@ -41,6 +42,7 @@ struct State {
     proofs: HashMap<String, ProofRecord>,
     sessions: HashMap<String, SessionRecord>,
     confirmations: ConfirmationService,
+    audit: MemoryAudit,
     step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
 }
 
@@ -289,6 +291,7 @@ pub(crate) struct SensitiveWrite<'a> {
     pub(crate) confirmation: Option<ConfirmationConsume<'a>>,
     pub(crate) step_up_token: &'a str,
     pub(crate) clock: &'a dyn crate::service::Clock,
+    pub(crate) audit: Option<&'a AuditWrite>,
 }
 
 impl fmt::Debug for SensitiveWrite<'_> {
@@ -419,7 +422,7 @@ fn check_role_permissions(
     if role.revision != change.revision {
         return Err(ApiError::new(BusinessCode::RevisionConflict));
     }
-    change.check_policy_management(
+    change.check_restricted_permissions(
         &role.permissions,
         &permissions_inner(state, auth.operator_user_id),
     )
@@ -431,6 +434,31 @@ fn read_step_up_policy(state: &State, operation: StepUpAction) -> Result<StepUpP
         .get(&operation)
         .copied()
         .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))
+}
+
+#[derive(Debug, Default)]
+struct MemoryAudit {
+    rows: Vec<AuditRow>,
+    last_id: i64,
+    pruned_through: Option<i64>,
+}
+
+impl MemoryAudit {
+    fn append(&mut self, audit: &AuditWrite) {
+        if self
+            .pruned_through
+            .is_none_or(|cutoff| audit.retain_from.saturating_sub(cutoff) >= 60)
+        {
+            self.rows
+                .retain(|row| row.event.occurred_at.unix_timestamp() >= audit.retain_from);
+            self.pruned_through = Some(audit.retain_from);
+        }
+        self.last_id = self.last_id.saturating_add(1);
+        self.rows.push(AuditRow {
+            id: self.last_id,
+            event: audit.event.clone(),
+        });
+    }
 }
 
 fn consume_sensitive_write(
@@ -610,6 +638,7 @@ impl MemoryStore {
                 proofs: HashMap::new(),
                 sessions: HashMap::new(),
                 confirmations: ConfirmationService::new(),
+                audit: MemoryAudit::default(),
                 step_up_policies: STEP_UP_OPERATIONS
                     .into_iter()
                     .map(|operation| (operation, StepUpPolicy::initial(operation)))
@@ -869,7 +898,7 @@ impl MemoryStore {
             permissions,
             revision: expected_revision,
         }
-        .check_policy_management(
+        .check_restricted_permissions(
             &role.permissions,
             &permissions_inner(&state, auth.operator_user_id),
         )?;
@@ -1044,6 +1073,7 @@ impl MemoryStore {
     ) -> Result<RoleRecord, ApiError> {
         let mut state = self.lock().await;
         let now = write.clock.now_utc();
+        let audit = write.audit;
         authorize_inner(&state, auth, now)?;
         check_role_permissions(&state, change, auth)?;
         consume_sensitive_write(
@@ -1059,7 +1089,11 @@ impl MemoryStore {
             .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
         role.permissions = change.permissions.to_vec();
         role.revision = role.revision.saturating_add(1);
-        Ok(role.clone())
+        let result = role.clone();
+        if let Some(event) = audit {
+            state.audit.append(event);
+        }
+        Ok(result)
     }
 
     /// Returns the user with the given id.
@@ -1087,6 +1121,7 @@ impl MemoryStore {
     ) -> Result<UserRecord, ApiError> {
         let mut state = self.lock().await;
         let now = write.clock.now_utc();
+        let audit = write.audit;
         authorize_inner(&state, auth, now)?;
         check_role_assignment(&state, assignment, auth)?;
         consume_sensitive_write(
@@ -1104,7 +1139,11 @@ impl MemoryStore {
             user.role_ids.push(assignment.role_id.to_owned());
             user.revision = user.revision.saturating_add(1);
         }
-        Ok(user.clone())
+        let result = user.clone();
+        if let Some(event) = audit {
+            state.audit.append(event);
+        }
+        Ok(result)
     }
 
     async fn list_step_up_policies(
@@ -1125,6 +1164,7 @@ impl MemoryStore {
         mut requested: StepUpPolicy,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
+        audit: Option<&AuditWrite>,
     ) -> Result<StepUpPolicy, ApiError> {
         let mut state = self.lock().await;
         authorize_inner(&state, auth, clock.now_utc())?;
@@ -1133,6 +1173,9 @@ impl MemoryStore {
         state
             .step_up_policies
             .insert(requested.operation, requested);
+        if let Some(event) = audit {
+            state.audit.append(event);
+        }
         Ok(requested)
     }
 
@@ -1845,10 +1888,55 @@ impl Store {
         requested: StepUpPolicy,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
+        audit: Option<&AuditWrite>,
     ) -> Result<StepUpPolicy, ApiError> {
         match self {
-            Self::Memory(store) => store.set_step_up_policy(requested, auth, clock).await,
-            Self::Sql(store) => store.set_step_up_policy(requested, auth, clock).await,
+            Self::Memory(store) => {
+                store
+                    .set_step_up_policy(requested, auth, clock, audit)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .set_step_up_policy(requested, auth, clock, audit)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn append_audit_rejection(&self, event: &AuditWrite) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store.lock().await.audit.append(event);
+                Ok(())
+            }
+            Self::Sql(store) => store.append_audit(&event.event).await,
+        }
+    }
+
+    pub(crate) async fn list_audit_events(
+        &self,
+        query: &AuditQuery<'_>,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<Vec<AuditRow>, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let limit = usize::try_from(query.limit.saturating_add(1))
+                    .map_err(|_| ApiError::new(BusinessCode::InternalError))?;
+                let state = store.lock().await;
+                authorize_inner(&state, auth, clock.now_utc())?;
+                Ok(state
+                    .audit
+                    .rows
+                    .iter()
+                    .rev()
+                    .filter(|row| query.matches(row))
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            Self::Sql(store) => store.list_audit_events(query, auth, clock).await,
         }
     }
 
@@ -2106,5 +2194,41 @@ impl Store {
                     .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use time::{Duration, OffsetDateTime};
+
+    use super::MemoryAudit;
+    use crate::{
+        domain::audit::{AuditEvent, AuditWrite},
+        proto::admin::v1::{AuditMethod, AuditOutcome},
+    };
+
+    #[test]
+    fn test_should_prune_memory_audit_without_reusing_event_ids() {
+        let first = OffsetDateTime::UNIX_EPOCH + Duration::days(1);
+        let mut write = AuditWrite {
+            event: AuditEvent {
+                request_id: "test-audit-request".to_owned(),
+                actor_user_id: "test-admin".to_owned(),
+                method: AuditMethod::SetStepUpPolicy,
+                occurred_at: first,
+                outcome: AuditOutcome::Succeeded,
+                business_code: 200,
+            },
+            retain_from: (first - Duration::days(1)).unix_timestamp(),
+        };
+        let mut audit = MemoryAudit::default();
+        audit.append(&write);
+
+        write.event.occurred_at += Duration::days(1) + Duration::minutes(1);
+        write.retain_from = (write.event.occurred_at - Duration::days(1)).unix_timestamp();
+        audit.append(&write);
+
+        assert_eq!(audit.rows.len(), 1);
+        assert_eq!(audit.rows.last().map(|row| row.id), Some(2));
     }
 }
