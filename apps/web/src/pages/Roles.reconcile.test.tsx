@@ -57,6 +57,36 @@ describe("Roles sensitive write pending reconciliation", () => {
     vi.restoreAllMocks();
   });
 
+  it("should verify the confirmed permission set before writing it", async () => {
+    vi.spyOn(api, "listPermissions").mockResolvedValue({ items: PERMISSIONS, nextPageToken: "" });
+    vi.spyOn(api, "listRoles").mockResolvedValue({ items: [VIEWER_ROLE], nextPageToken: "" });
+    const commit = vi.spyOn(api, "setRolePermissions")
+      .mockRejectedValueOnce(new ApiError(409, 40901, "confirmation_required", {
+        data: {
+          confirmationToken: "initial-preview", expiresAt: "2030-01-01T00:02:00Z",
+          diff: { target: "viewer", before: { permissions: ["user:read"] }, after: { permissions: ["user:read"] } },
+        },
+      }))
+      .mockRejectedValueOnce(new ApiError(403, 40303, "step_up_required"))
+      .mockResolvedValueOnce({ revision: "2", permissions: ["user:read"] });
+    const stepUpToken = "a".repeat(32);
+    const verify = vi.spyOn(api, "verifyStepUp").mockResolvedValue({
+      stepUpToken, expiresAt: "2030-01-01T00:02:00Z",
+    });
+    renderRoles();
+    const editors = await screen.findAllByRole("button", { name: "编辑权限" });
+    fireEvent.click(editors[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "保存" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认修改" }));
+    const code = await screen.findByRole("textbox", { name: "6 位验证码" });
+    fireEvent.change(code, { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "验证并保存" }));
+    await screen.findByText("权限已更新");
+    const change = { roleId: "viewer", permissions: ["user:read"], expectedRevision: "1" };
+    expect(verify).toHaveBeenCalledWith({ code: "123456", setRolePermissions: change });
+    expect(commit).toHaveBeenLastCalledWith({ ...change, confirmationToken: "initial-preview", stepUpToken });
+  });
+
   it("should keep the pending state read-only after a lost response and a failed reconcile, across close/reopen", async () => {
     vi.spyOn(api, "listPermissions").mockResolvedValue({ items: PERMISSIONS, nextPageToken: "" });
     let rolesCalls = 0;

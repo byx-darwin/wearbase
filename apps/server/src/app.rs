@@ -8,13 +8,14 @@ use secrecy::SecretString;
 
 use crate::{
     admin_bootstrap::AdminBootstrap,
+    audit_prune::AuditPrune,
     config, deployment,
     domain::{
-        EnterpriseProvider, IdentityVerifier, MockEnterpriseProvider, NoopIdentityVerifier,
-        RateLimiter, WecomIdentityVerifier,
+        DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerifier,
+        MockEnterpriseProvider, NoopIdentityVerifier, RateLimiter, WecomIdentityVerifier,
     },
     routes,
-    service::{AppConfig, AppState, RateLimitStore, SystemClock},
+    service::{AppConfig, AppState, Clock, RateLimitStore, SystemClock},
     short_term::ShortTermStore,
     store::Store,
 };
@@ -29,6 +30,14 @@ laravel::db::migrations!(fn queue_migrations = "database/queue-migrations");
 ///
 /// Returns an error when the application's environment settings are invalid.
 pub fn configure(env: Env) -> Result<ApplicationBuilder> {
+    configure_with_runtime(env, enterprise_verifier, Arc::new(SystemClock))
+}
+
+pub(crate) fn configure_with_runtime(
+    env: Env,
+    verifier_for: impl FnOnce(&Env, &AppConfig) -> Arc<dyn IdentityVerifier>,
+    clock: Arc<dyn Clock>,
+) -> Result<ApplicationBuilder> {
     let defaults = [
         ("APP_NAME", "wearbase"),
         ("CACHE_STORE", "memory"),
@@ -38,6 +47,7 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
     ];
 
     let app_config = config::from_env(&env)?;
+    let persistent_store = app_config.persistent_store;
     // Short-term authentication state (login states, proofs, challenges) is
     // Redis-bound and namespaced per environment so instances sharing one Redis
     // see the same state without cross-environment collisions.
@@ -46,14 +56,7 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
         env.get::<String>("APP_ENV")
             .unwrap_or_else(|| "production".to_owned())
     );
-    let wecom = configured_wecom(&env, &app_config).map(Arc::new);
-    let verifier: Arc<dyn IdentityVerifier> = if app_config.test_identities {
-        Arc::new(MockEnterpriseProvider)
-    } else if let Some(wecom) = wecom.clone() {
-        wecom
-    } else {
-        Arc::new(NoopIdentityVerifier)
-    };
+    let verifier = verifier_for(&env, &app_config);
 
     Ok(Application::configure()
         .with_envs(
@@ -65,11 +68,17 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
         .with_config(deployment::configure)
         .with_migrations(migrations())
         .with_migrations(queue_migrations())
+        .with_schedule(move |schedule, _| {
+            if persistent_store {
+                schedule.command("audit:prune").daily();
+            }
+        })
         .with_commands(|commands, _| {
             commands.add::<AdminBootstrap>();
+            commands.add::<AuditPrune>();
         })
         .with_services(move |app| {
-            // One Redis connection shared by the single-app rate-limit bucket and
+            // One Redis connection shared by the interface rate-limit counters and
             // the short-term state store. `None` makes both fail closed (`503`).
             let redis_connection = laravel::redis::RedisManager::new(&app.config().redis)
                 .default_connection()
@@ -98,37 +107,53 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
             app.instance(AppState::with_store(
                 app_config.clone(),
                 Arc::clone(&verifier),
-                Arc::new(SystemClock),
+                Arc::clone(&clock),
                 store,
                 limiter,
             ));
-            app.instance(wecom.clone());
         })
         .with_routing(routes::register))
 }
 
-fn configured_wecom(env: &Env, config: &AppConfig) -> Option<WecomIdentityVerifier> {
-    if config.test_identities || config.enterprise != Some(EnterpriseProvider::Wecom) {
-        return None;
+fn enterprise_verifier(env: &Env, config: &AppConfig) -> Arc<dyn IdentityVerifier> {
+    if config.test_identities {
+        return Arc::new(MockEnterpriseProvider);
     }
-    let wecom = || {
-        let corp_id = env.get::<String>("WECOM_CORP_ID")?;
-        let agent_id = env.get::<String>("WECOM_AGENT_ID")?;
-        let secret = env.get::<String>("WECOM_APP_SECRET")?;
-        let origin = config.public_origin.as_deref()?;
-        WecomIdentityVerifier::new(
-            corp_id,
-            agent_id,
-            SecretString::from(secret),
-            &format!("{origin}/login/callback"),
-        )
-    };
-    let verifier = wecom();
-    if verifier.is_none() {
-        tracing::warn!(
-            "enterprise WeCom sign-in is disabled until its HTTPS origin and application \
-             configuration are available"
-        );
+    if let Some(provider) = config.enterprise {
+        if let Some(verifier) =
+            configured_enterprise(env, config.public_origin.as_deref(), provider)
+        {
+            return verifier;
+        }
+        tracing::warn!(%provider, "enterprise sign-in is unavailable; check application configuration");
     }
-    verifier
+    Arc::new(NoopIdentityVerifier)
+}
+
+fn configured_enterprise(
+    env: &Env,
+    origin: Option<&str>,
+    provider: EnterpriseProvider,
+) -> Option<Arc<dyn IdentityVerifier>> {
+    let callback = format!("{}/login/callback", origin?);
+    match provider {
+        EnterpriseProvider::Wecom => Some(Arc::new(WecomIdentityVerifier::new(
+            env.get("WECOM_CORP_ID")?,
+            env.get("WECOM_AGENT_ID")?,
+            SecretString::from(env.get::<String>("WECOM_APP_SECRET")?),
+            &callback,
+        )?)),
+        EnterpriseProvider::Dingtalk => Some(Arc::new(DingtalkIdentityVerifier::new(
+            env.get("DINGTALK_CORP_ID")?,
+            env.get("DINGTALK_CLIENT_ID")?,
+            SecretString::from(env.get::<String>("DINGTALK_CLIENT_SECRET")?),
+            &callback,
+        )?)),
+        EnterpriseProvider::Feishu => Some(Arc::new(FeishuIdentityVerifier::new(
+            env.get("FEISHU_TENANT_KEY")?,
+            env.get("FEISHU_APP_ID")?,
+            SecretString::from(env.get::<String>("FEISHU_APP_SECRET")?),
+            &callback,
+        )?)),
+    }
 }

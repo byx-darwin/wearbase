@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
-import type { PermissionInfo, Role } from "../api/types";
+import type { PermissionInfo, Role, SetRolePermissionsRequest } from "../api/types";
 import { useSessionQueryKey } from "../auth/queryKeys";
 import { useRateLimit } from "../auth/ratelimit";
 import { hasPermission, useSession } from "../auth/session";
@@ -21,6 +21,7 @@ import { Dialog } from "../components/Dialog";
 import { DiffView } from "../components/DiffView";
 import { EmptyState } from "../components/EmptyState";
 import { ListState } from "../components/ListState";
+import { StepUpDialog } from "../components/StepUpDialog";
 import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { ForbiddenPage } from "./errors/ForbiddenPage";
@@ -28,6 +29,11 @@ import { ForbiddenPage } from "./errors/ForbiddenPage";
 interface EditState {
   role: Role;
   permissions: string[];
+}
+
+interface PermissionConfirmation {
+  preview: ConfirmationRequiredData;
+  request: SetRolePermissionsRequest;
 }
 
 interface PendingSave {
@@ -52,6 +58,9 @@ export function Roles() {
   const queryClient = useQueryClient();
   const sessionId = session?.sessionId ?? "";
   const canWrite = hasPermission(session, "role:permission:write");
+  const canManagePolicies = hasPermission(session, "security:policy:manage");
+  const canReadAudit = hasPermission(session, "audit:read");
+  const canManageRateLimits = hasPermission(session, "rate-limit:manage");
   const canReadPermissions = hasPermission(session, "permission:read");
   const { blocked } = useRateLimit();
 
@@ -71,7 +80,9 @@ export function Roles() {
 
   const [editState, setEditState] = useState<EditState | null>(null);
   const [pending, setPending] = useState<PendingSave | null>(null);
-  const [confirmation, setConfirmation] = useState<ConfirmationRequiredData | null>(null);
+  const [confirmation, setConfirmation] = useState<PermissionConfirmation | null>(null);
+  const [stepUp, setStepUp] = useState<SetRolePermissionsRequest | null>(null);
+  const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -88,7 +99,13 @@ export function Roles() {
   const permissionsReady = canReadPermissions && permissionsQuery.isSuccess;
   const readOnly = pending !== null;
 
+  function closeStepUp() {
+    setStepUp(null);
+    setStepUpError(null);
+  }
+
   function openEdit(role: Role) {
+    closeStepUp();
     const frozen = sessionId ? getPendingWrite(sessionId, "permissions", role.roleId) : undefined;
     setConfirmation(null);
     if (frozen && frozen.kind === "permissions") {
@@ -104,6 +121,7 @@ export function Roles() {
 
   // 关闭弹窗不清除待核对意图：重开同一目标仍先核对（只读）。
   function closeEdit() {
+    closeStepUp();
     setEditState(null);
     setConfirmation(null);
     setSaveError(null);
@@ -184,12 +202,13 @@ export function Roles() {
     }
   }
 
-  async function handleWriteError(err: unknown) {
+  async function handleWriteError(err: unknown, request: SetRolePermissionsRequest) {
     if (!(err instanceof ApiError)) {
       setSaveError("保存失败，请重试。");
       return;
     }
     if (err.isPermissionDenied()) {
+      closeStepUp();
       setForbidden(true);
       setEditState(null);
       setConfirmation(null);
@@ -201,13 +220,20 @@ export function Roles() {
       void refresh();
       return;
     }
+    if (err.isStepUpRequired()) {
+      setConfirmation(null);
+      setStepUpError(request.stepUpToken ? "本次验证已失效，请重新输入验证码。" : null);
+      setStepUp({ ...request, stepUpToken: undefined });
+      return;
+    }
     if (err.isConfirmationRequired()) {
-      setConfirmation(err.confirmationData() ?? null);
+      const preview = err.confirmationData();
+      setConfirmation(preview ? { preview, request } : null);
       return;
     }
     if (err.isRevisionConflict() || err.isUncertainOutcome()) {
-      const targetRoleId = editState?.role.roleId ?? "";
-      const intended = editState?.permissions ?? [];
+      const targetRoleId = request.roleId;
+      const intended = request.permissions;
       if (targetRoleId && sessionId) {
         setPendingWrite(sessionId, {
           kind: "permissions",
@@ -223,22 +249,23 @@ export function Roles() {
     setSaveError(err.userMessage());
   }
 
-  async function submitSave(confirmationToken?: string) {
+  async function submitSave(verified?: SetRolePermissionsRequest) {
     if (!editState) {
       return;
     }
+    const request = verified ?? {
+      roleId: editState.role.roleId,
+      permissions: editState.permissions,
+      expectedRevision: editState.role.revision,
+      confirmationToken: undefined,
+      stepUpToken: undefined,
+    };
     setBusy(true);
     setSaveError(null);
     try {
-      await api.setRolePermissions({
-        roleId: editState.role.roleId,
-        permissions: editState.permissions,
-        expectedRevision: editState.role.revision,
-        confirmationToken,
-      });
-      // 写入已成功：冻结为「已保存」待核对态，并立即只读核对权威状态。
-      const targetRoleId = editState.role.roleId;
-      const intended = [...editState.permissions];
+      await api.setRolePermissions(request);
+      const targetRoleId = request.roleId;
+      const intended = [...request.permissions];
       if (sessionId) {
         setPendingWrite(sessionId, {
           kind: "permissions",
@@ -251,7 +278,7 @@ export function Roles() {
       setNotice({ kind: "success", text: "权限已更新" });
       await reconcileSave(targetRoleId, intended, "saved");
     } catch (err) {
-      await handleWriteError(err);
+      await handleWriteError(err, request);
     } finally {
       setBusy(false);
     }
@@ -261,11 +288,35 @@ export function Roles() {
     if (!confirmation) {
       return;
     }
-    if (isConfirmationExpired(confirmation)) {
+    if (isConfirmationExpired(confirmation.preview)) {
       await reconcileSave();
       return;
     }
-    await submitSave(confirmation.confirmationToken);
+    await submitSave({ ...confirmation.request, confirmationToken: confirmation.preview.confirmationToken });
+  }
+
+  async function verifyPermissionChange(code: string) {
+    if (!stepUp || busy) return;
+    const { roleId, permissions, expectedRevision } = stepUp;
+    setStepUpError(null);
+    setBusy(true);
+    try {
+      const grant = await api.verifyStepUp({ code, setRolePermissions: { roleId, permissions, expectedRevision } });
+      closeStepUp();
+      await submitSave({ ...stepUp, stepUpToken: grant.stepUpToken });
+    } catch (err) {
+      if (err instanceof ApiError && err.isStepUpDisabled()) {
+        closeStepUp();
+        setSaveError("此操作已关闭二次验证，请重新确认。");
+      } else if (err instanceof ApiError && (err.isPermissionDenied() || err.isRevisionConflict())) {
+        closeStepUp();
+        await handleWriteError(err, stepUp);
+      } else {
+        setStepUpError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -352,7 +403,7 @@ export function Roles() {
       </ListState>
 
       <Dialog
-        open={editState !== null && confirmation === null}
+        open={editState !== null && confirmation === null && stepUp === null}
         title="编辑角色权限"
         onClose={closeEdit}
         busy={busy || checking}
@@ -422,7 +473,10 @@ export function Roles() {
                     <input
                       type="checkbox"
                       checked={editState.permissions.includes(permission.code)}
-                      disabled={readOnly}
+                      disabled={readOnly ||
+                        (permission.code === "security:policy:manage" && (!canManagePolicies || editState.role.roleId === "admin")) ||
+                        (permission.code === "audit:read" && (!canReadAudit || editState.role.roleId === "admin")) ||
+                        (permission.code === "rate-limit:manage" && (!canManageRateLimits || editState.role.roleId === "admin"))}
                       onChange={() => togglePermission(permission.code)}
                       style={{ width: 18, height: 18 }}
                     />
@@ -443,14 +497,26 @@ export function Roles() {
         confirmLabel="确认修改"
         busy={busy || checking}
         danger={
-          confirmation?.diff.after.permissions !== undefined &&
-          (confirmation.diff.after.permissions as string[]).length === 0
+          confirmation?.preview.diff.after.permissions !== undefined &&
+          (confirmation.preview.diff.after.permissions as string[]).length === 0
         }
         onConfirm={() => void handleConfirm()}
         onCancel={() => setConfirmation(null)}
       >
-        {confirmation ? <DiffView diff={confirmation.diff} /> : null}
+        {confirmation ? <DiffView diff={confirmation.preview.diff} /> : null}
       </ConfirmDialog>
+      {editState && stepUp ? (
+        <StepUpDialog
+          title="验证角色权限变更"
+          confirmLabel="验证并保存"
+          busy={busy}
+          error={stepUpError}
+          onVerify={(code) => void verifyPermissionChange(code)}
+          onCancel={closeStepUp}
+        >
+          <p>确认修改 <strong>{editState.role.name}</strong> 的权限。</p>
+        </StepUpDialog>
+      ) : null}
     </>
   );
 }

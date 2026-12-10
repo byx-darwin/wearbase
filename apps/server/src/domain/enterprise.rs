@@ -1,19 +1,23 @@
 //! Enterprise identity verification.
 //!
-//! v0.1 enables exactly one of Feishu, `DingTalk`, or `WeCom` as the global login
-//! channel. The real OAuth/OIDC exchange is abstracted behind [`EnterpriseProvider`]
-//! so integration can substitute the provider's SDK. The bundled
-//! [`MockEnterpriseProvider`] maps fixture `code` values to deterministic
-//! identities, which keeps the acceptance scenarios runnable without a live
-//! enterprise sandbox.
+//! Each deployment enables one provider. The deterministic fixture keeps the
+//! acceptance scenarios runnable without a live enterprise sandbox.
 
 use std::{fmt, future::Future, pin::Pin};
 
+use reqwest::Response;
+use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
-use super::ApiError;
+use super::{ApiError, BusinessCode};
 
+#[cfg(test)]
+mod acceptance;
+mod dingtalk;
+mod feishu;
 mod wecom;
+pub use dingtalk::DingtalkIdentityVerifier;
+pub use feishu::FeishuIdentityVerifier;
 pub use wecom::WecomIdentityVerifier;
 
 /// The resolved identity of an authenticated enterprise user.
@@ -66,12 +70,72 @@ pub trait IdentityVerifier: Send + Sync + fmt::Debug {
     }
 
     /// Builds the authorization URL for the browser.
-    fn authorize_url(&self, _provider: EnterpriseProvider, _state: &str) -> Option<String> {
+    fn authorize_url(
+        &self,
+        _provider: EnterpriseProvider,
+        _state: &str,
+        _browser_nonce: &str,
+    ) -> Option<String> {
         None
     }
 
-    /// Resolves the identity for a callback code.
-    fn verify<'a>(&'a self, code: &'a str, now: OffsetDateTime) -> IdentityVerification<'a>;
+    /// Builds the tenant-scoped subject for an internal user ID supplied by the
+    /// server operator. Only a configured real verifier supports bootstrap.
+    fn bootstrap_subject(&self, _provider: EnterpriseProvider, _user_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Resolves the identity for a callback code from the validated browser transaction.
+    fn verify<'a>(
+        &'a self,
+        code: &'a str,
+        browser_nonce: &'a str,
+        now: OffsetDateTime,
+    ) -> IdentityVerification<'a>;
+}
+
+fn https_callback(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.path() == "/login/callback"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+fn enterprise_http_client() -> Option<reqwest::Client> {
+    #[allow(deprecated, reason = "use the same Rustls provider as the SQL client")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()
+}
+
+fn ascii_identifier(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 16 * 1024;
+
+async fn read_provider_json<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
+    let mut body = Vec::new();
+    let unavailable = || ApiError::new(BusinessCode::ServiceUnavailable);
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if chunk.len() > MAX_PROVIDER_RESPONSE_BYTES - body.len() {
+            return Err(unavailable());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| unavailable())
 }
 
 /// Deterministic fixture verifier for local development and CI.
@@ -87,11 +151,21 @@ impl IdentityVerifier for MockEnterpriseProvider {
         true
     }
 
-    fn authorize_url(&self, _provider: EnterpriseProvider, state: &str) -> Option<String> {
+    fn authorize_url(
+        &self,
+        _provider: EnterpriseProvider,
+        state: &str,
+        _browser_nonce: &str,
+    ) -> Option<String> {
         Some(format!("https://id.example.test/auth?state={state}"))
     }
 
-    fn verify<'a>(&'a self, code: &'a str, _now: OffsetDateTime) -> IdentityVerification<'a> {
+    fn verify<'a>(
+        &'a self,
+        code: &'a str,
+        _browser_nonce: &'a str,
+        _now: OffsetDateTime,
+    ) -> IdentityVerification<'a> {
         Box::pin(async move {
             Ok(match code {
                 "fixture-code" => Some(EnterpriseIdentity {
@@ -117,7 +191,12 @@ impl IdentityVerifier for MockEnterpriseProvider {
 pub struct NoopIdentityVerifier;
 
 impl IdentityVerifier for NoopIdentityVerifier {
-    fn verify<'a>(&'a self, _code: &'a str, _now: OffsetDateTime) -> IdentityVerification<'a> {
+    fn verify<'a>(
+        &'a self,
+        _code: &'a str,
+        _browser_nonce: &'a str,
+        _now: OffsetDateTime,
+    ) -> IdentityVerification<'a> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -140,7 +219,7 @@ mod tests {
         )
         .expect("valid WeCom configuration");
         let url = verifier
-            .authorize_url(EnterpriseProvider::Wecom, "a+b&c")
+            .authorize_url(EnterpriseProvider::Wecom, "a+b&c", "nonce")
             .unwrap();
         assert!(url.starts_with("https://login.work.weixin.qq.com/wwlogin/sso/login?"));
         assert!(url.contains("login_type=CorpApp"));

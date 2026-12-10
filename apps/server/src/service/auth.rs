@@ -64,7 +64,13 @@ pub async fn start_login(
             }]));
         }
     };
-    let browser_nonce = crate::domain::totp::random_hex(16)?;
+    let nonce_bytes =
+        if provider == crate::domain::EnterpriseProvider::Feishu && !state.config.test_identities {
+            32
+        } else {
+            16
+        };
+    let browser_nonce = crate::domain::totp::random_hex(nonce_bytes)?;
     let state_token = state
         .store
         .create_login_state(
@@ -76,7 +82,7 @@ pub async fn start_login(
 
     let authorize_url = state
         .verifier
-        .authorize_url(provider, &state_token)
+        .authorize_url(provider, &state_token, &browser_nonce)
         .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
     Ok(StartLoginOutcome {
         view: v1::StartLoginResponse {
@@ -118,7 +124,7 @@ pub async fn complete_enterprise_login(
 
     let identity = state
         .verifier
-        .verify(code, now)
+        .verify(code, browser_nonce, now)
         .await?
         .ok_or_else(|| ApiError::new(BusinessCode::Unauthenticated))?;
 

@@ -4,6 +4,12 @@ WearBase is a wearable operations workspace with a Laravel Rust + Volo-HTTP serv
 
 For server startup, routes, authentication, storage, or API contract changes, start with the [architecture and change map](docs/architecture.md). It traces requests from the route registration to the handler, service, and storage, and points to the tests for each layer.
 
+## Agent skills
+
+- For specifications and tickets, use the [GitHub issue tracker](docs/agents/issue-tracker.md) through `rgf`.
+- For issue triage, follow the [triage label mapping](docs/agents/triage-labels.md).
+- For product terminology and design decisions, follow the [domain documentation layout](docs/agents/domain.md).
+
 ## Non-negotiables
 
 - Never enter plan mode automatically.

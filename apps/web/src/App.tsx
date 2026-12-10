@@ -5,12 +5,15 @@ import { RequireAuth, RequirePermission } from "./auth/guards";
 import { AppShell } from "./components/AppShell";
 import { AdminHome } from "./pages/AdminHome";
 import { ApplicationStatus } from "./pages/ApplicationStatus";
+import { AuditEvents } from "./pages/AuditEvents";
 import { Apply } from "./pages/Apply";
 import { EnterpriseCallback } from "./pages/EnterpriseCallback";
 import { Login } from "./pages/Login";
 import { Permissions } from "./pages/Permissions";
 import { Review } from "./pages/Review";
+import { RateLimits } from "./pages/RateLimits";
 import { Roles } from "./pages/Roles";
+import { StepUpPolicies } from "./pages/StepUpPolicies";
 import { TotpSetup } from "./pages/TotpSetup";
 import { TotpVerify } from "./pages/TotpVerify";
 import { Users } from "./pages/Users";
@@ -75,6 +78,30 @@ export default function App() {
           element={
             <RequirePermission permission="permission:read">
               <Permissions />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="security/step-up"
+          element={
+            <RequirePermission permission="security:policy:manage">
+              <StepUpPolicies />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="rate-limits"
+          element={
+            <RequirePermission permission="rate-limit:manage">
+              <RateLimits />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="audit"
+          element={
+            <RequirePermission permission="audit:read">
+              <AuditEvents />
             </RequirePermission>
           }
         />

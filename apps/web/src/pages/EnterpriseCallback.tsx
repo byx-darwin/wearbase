@@ -36,11 +36,18 @@ export function EnterpriseCallback() {
     }
     started.current = true;
 
-    const state = searchParams.get("state") ?? "";
-    const code = searchParams.get("code") ?? "";
+    const [state, ...extraStates] = searchParams.getAll("state");
+    const [code, ...extraCodes] = [
+      ...searchParams.getAll("code"),
+      ...searchParams.getAll("authCode"),
+    ];
 
     // 立即移除地址栏中的回调 code/state，成功与失败均不留在浏览器历史。
     navigate("/login/callback", { replace: true });
+    if (!state || !code || extraStates.length || extraCodes.length || searchParams.has("error")) {
+      setError("企业身份核验失败，请重新发起企业登录。");
+      return;
+    }
 
     api
       .completeEnterpriseLogin(state, code)

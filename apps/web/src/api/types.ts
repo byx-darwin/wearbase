@@ -42,6 +42,8 @@ import type {
   StartLoginRequest,
   StartLoginResponse,
   UserItem,
+  VerifyStepUpRequest,
+  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 } from "../generated";
@@ -81,6 +83,8 @@ export type {
   StartLoginRequest,
   StartLoginResponse,
   UserItem,
+  VerifyStepUpRequest,
+  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 };
@@ -131,3 +135,8 @@ export interface Page<T> {
 
 /** GetApplication 请求参数：applicationId / applicationProof 至少其一，按需省略。 */
 export type GetApplicationParams = Partial<GetApplicationRequest>;
+
+export type { ListStepUpPoliciesResponse, SetStepUpPolicyRequest, StepUpOperation, StepUpPolicyItem } from "../generated";
+
+export type { AuditEventItem, AuditMethod, AuditOutcome, ListEventsRequest, ListEventsResponse } from "../generated";
+export type { GetRateLimitRuleRequest, ListRateLimitRulesResponse, RateLimitRuleItem, SetRateLimitRuleRequest } from "../generated";

@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { setMockScenario } from "../mocks/handlers";
 import { api } from "./index";
+import { request } from "./client";
 
 describe("api client against mock contract", () => {
   it("should complete approved login and verify TOTP once", async () => {
@@ -79,6 +80,48 @@ describe("api client against mock contract", () => {
       throw new Error("expected rejection");
     } catch (error) {
       expect((error as { retryAfterSeconds?: () => number }).retryAfterSeconds?.()).toBe(5);
+    }
+  });
+
+  it("should gate only the endpoint identified by a scoped limit", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({
+        code: 42901, msg: "rate_limited", data: { scope: "ENDPOINT", retryAfterSeconds: 5 },
+      }, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ code: 200, msg: "ok", data: {} }));
+    const event = vi.fn();
+    window.addEventListener("wearbase:ratelimited", event);
+    try {
+      await expect(request("/IamService/ListUsers")).rejects.toMatchObject({ code: 42901 });
+      await expect(request("/IamService/ListUsers")).rejects.toMatchObject({
+        code: 42901, data: { scope: "ENDPOINT" },
+      });
+      await expect(request("/IamService/ListRoles")).resolves.toEqual({});
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(event).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("wearbase:ratelimited", event);
+      fetch.mockRestore();
+    }
+  });
+
+  it("should report a personal limit without establishing a global cooldown", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({
+        code: 42901, msg: "rate_limited", data: { scope: "BOTH", retryAfterSeconds: 5 },
+      }, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ code: 200, msg: "ok", data: {} }));
+    const event = vi.fn();
+    window.addEventListener("wearbase:ratelimited", event);
+    try {
+      await expect(request("/IamService/ListUsers")).rejects.toMatchObject({
+        code: 42901, personalRetryUntil: expect.any(Number),
+      });
+      await expect(request("/AuthService/StartLogin")).resolves.toEqual({});
+      expect(event).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("wearbase:ratelimited", event);
+      fetch.mockRestore();
     }
   });
 

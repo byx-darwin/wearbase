@@ -9,6 +9,7 @@ export type BusinessCode =
   | 40104
   | 40301
   | 40302
+  | 40303
   | 40401
   | 40901
   | 40902
@@ -50,6 +51,7 @@ export type WebErrorKind =
   | "invalid_totp"
   | "application_not_approved"
   | "permission_denied"
+  | "step_up_required"
   | "not_found"
   | "confirmation_required"
   | "revision_conflict"
@@ -72,6 +74,7 @@ const ERROR_ENVELOPES: Record<BusinessCode, { httpStatus: number; msg: string }>
   40104: { httpStatus: 401, msg: "invalid_totp_code" },
   40301: { httpStatus: 403, msg: "application_not_approved" },
   40302: { httpStatus: 403, msg: "permission_denied" },
+  40303: { httpStatus: 403, msg: "step_up_required" },
   40401: { httpStatus: 404, msg: "not_found" },
   40901: { httpStatus: 409, msg: "confirmation_required" },
   40902: { httpStatus: 409, msg: "revision_conflict" },
@@ -99,6 +102,7 @@ const USER_MESSAGES: Partial<Record<BusinessCode, string>> = {
   40104: "验证码不正确或已过期，请输入验证器上的当前验证码。",
   40301: "账号尚未获批，请查询开通申请进度。",
   40302: "无权访问此页面。",
+  40303: "请验证这次角色分配。",
   40401: "找不到你要的内容。",
   40902: "内容已发生变化，请刷新后重新操作。",
   42901: "后台请求过多，请稍后重试。",
@@ -113,12 +117,14 @@ export class ApiError extends Error {
   readonly data?: unknown;
   readonly requestId?: string;
   readonly network: boolean;
+  readonly rateLimitPath?: string;
+  readonly personalRetryUntil?: number;
 
   constructor(
     httpStatus: number,
     code: number,
     msg: string,
-    options: { data?: unknown; requestId?: string; network?: boolean } = {},
+    options: { data?: unknown; requestId?: string; network?: boolean; rateLimitPath?: string } = {},
   ) {
     super(msg);
     this.name = "ApiError";
@@ -128,6 +134,13 @@ export class ApiError extends Error {
     this.data = options.data;
     this.requestId = options.requestId;
     this.network = options.network ?? false;
+    this.rateLimitPath = options.rateLimitPath;
+    const scope = this.rateLimitScope();
+    const seconds = this.retryAfterSeconds();
+    // Personal cooldown belongs to this response and cannot carry over to another session.
+    if ((scope === "PERSONAL" || scope === "BOTH") && seconds !== undefined && Number.isSafeInteger(seconds) && seconds > 0) {
+      this.personalRetryUntil = Date.now() + seconds * 1000;
+    }
   }
 
   /** 错误三元组是否与已批准的错误封套表完全一致。 */
@@ -142,6 +155,9 @@ export class ApiError extends Error {
         ? "服务暂时不可用，请稍后重试。"
         : "请求失败，请稍后重试。";
     }
+    if (this.rateLimitScope() === "ENDPOINT") return "此接口请求过多，请稍后重试。";
+    if (this.rateLimitScope() === "PERSONAL") return "个人请求额度已用完，请稍后重试。";
+    if (this.rateLimitScope() === "BOTH") return "个人与接口请求额度均已用完，请稍后重试。";
     return USER_MESSAGES[this.code as BusinessCode] ?? "请求失败，请稍后重试。";
   }
 
@@ -180,6 +196,10 @@ export class ApiError extends Error {
     return this.code === 40302 && this.hasApprovedEnvelope();
   }
 
+  isStepUpRequired(): boolean {
+    return this.code === 40303 && this.hasApprovedEnvelope();
+  }
+
   isConfirmationRequired(): boolean {
     return this.code === 40901 && this.hasApprovedEnvelope();
   }
@@ -190,6 +210,12 @@ export class ApiError extends Error {
 
   isRateLimited(): boolean {
     return this.code === 42901 && this.hasApprovedEnvelope();
+  }
+
+  rateLimitScope(): "ENDPOINT" | "PERSONAL" | "BOTH" | undefined {
+    if (!this.isRateLimited()) return undefined;
+    const scope = (this.data as { scope?: unknown } | undefined)?.scope;
+    return scope === "ENDPOINT" || scope === "PERSONAL" || scope === "BOTH" ? scope : undefined;
   }
 
   isNotFound(): boolean {
@@ -236,6 +262,11 @@ export class ApiError extends Error {
     return typeof value === "number" ? value : undefined;
   }
 
+  isStepUpDisabled(): boolean {
+    return this.isInvalidField() &&
+      this.fieldErrors().some(({ field, reason }) => field === "operation" && reason === "step_up_disabled");
+  }
+
   fieldErrors(): FieldError[] {
     if (Array.isArray(this.data)) {
       return this.data as FieldError[];
@@ -272,6 +303,9 @@ export class ApiError extends Error {
     }
     if (this.isPermissionDenied()) {
       return "permission_denied";
+    }
+    if (this.isStepUpRequired()) {
+      return "step_up_required";
     }
     if (this.isNotFound()) {
       return "not_found";

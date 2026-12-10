@@ -19,7 +19,7 @@ describe("confirmation expiry", () => {
     ).toBe(false);
   });
 
-  it("should treat an unparseable expiresAt as never expired", () => {
+  it("should treat an invalid expiresAt as never expired", () => {
     expect(
       isConfirmationExpired({ ...base, expiresAt: "not-a-date" }, Date.parse("2030-01-01T00:00:00Z")),
     ).toBe(false);

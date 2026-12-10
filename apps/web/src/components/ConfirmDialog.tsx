@@ -8,6 +8,7 @@ interface ConfirmDialogProps {
   title: string;
   confirmLabel: string;
   busy?: boolean;
+  confirmDisabled?: boolean;
   danger?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -20,6 +21,7 @@ export function ConfirmDialog({
   title,
   confirmLabel,
   busy = false,
+  confirmDisabled = false,
   danger = false,
   onConfirm,
   onCancel,
@@ -33,12 +35,23 @@ export function ConfirmDialog({
       return;
     }
     const previous = document.activeElement as HTMLElement | null;
-    // 高影响操作默认聚焦「取消」，避免误确认。
-    dialogRef.current?.querySelector<HTMLButtonElement>('button[data-dialog-cancel]')?.focus();
     return () => {
       previous?.focus();
     };
   }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) {
+      return;
+    }
+    if (busy) {
+      dialog.focus();
+    } else if (document.activeElement === dialog || !dialog.contains(document.activeElement)) {
+      // 高影响操作默认聚焦「取消」，避免误确认。
+      dialog.querySelector<HTMLButtonElement>('button[data-dialog-cancel]')?.focus();
+    }
+  }, [open, busy]);
 
   if (!open) {
     return null;
@@ -56,14 +69,15 @@ export function ConfirmDialog({
         return;
       }
       const focusables = dialog.querySelectorAll<HTMLElement>(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        ':is(button, [href], input, select, textarea, [tabindex]):not(:disabled):not([tabindex="-1"])',
       );
       if (focusables.length === 0) {
+        event.preventDefault();
         return;
       }
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -86,6 +100,7 @@ export function ConfirmDialog({
         ref={dialogRef}
         className="dialog"
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
         onKeyDown={handleKeyDown}
@@ -110,7 +125,7 @@ export function ConfirmDialog({
             variant={danger ? "danger" : "primary"}
             onClick={onConfirm}
             loading={busy}
-            disabled={blocked}
+            disabled={blocked || confirmDisabled}
           >
             {confirmLabel}
           </Button>

@@ -29,6 +29,10 @@ Environment:
     WEARBASE_TEST_PG_ADMIN_URL  admin connection to an empty maintenance DB
     WEARBASE_BINARY            candidate binary (or pass it as argv[1])
     PSQL                       psql executable (default: psql)
+    WEARBASE_TEST_DINGTALK_FLOW Run DingTalk's Volo/JSON/PB fixture flow when set to 1
+    WEARBASE_TEST_FEISHU_FLOW   Run Feishu's Volo/JSON/PB fixture flow when set to 1
+    WEARBASE_TEST_WECOM_FLOW    Run WeCom's Volo/JSON/PB fixture flow when set to 1
+                               These flows require isolated local Redis in REDIS_URL
 
 ``--preflight-only`` checks the admin target and exits without creating
 anything; it is used by the negative regressions that prove a shared database is
@@ -36,6 +40,7 @@ refused before migration or truncation.
 """
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -49,9 +54,12 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+
+from admin_api import totp_code
 
 BINARY_REQUESTED = bool(
     os.environ.get("WEARBASE_BINARY")
@@ -75,6 +83,9 @@ ADMIN_PERMISSIONS = [
     "access:review",
     "user:role:assign",
     "role:permission:write",
+    "security:policy:manage",
+    "audit:read",
+    "rate-limit:manage",
 ]
 MAINTENANCE_DATABASES = {"postgres", "template1"}
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
@@ -101,6 +112,8 @@ def _split(url):
         raise TargetRefused("the test target must use a postgres:// or postgresql:// URL")
     if not parts.hostname:
         raise TargetRefused("the test target URL must include a host")
+    if parts.query or parts.fragment:
+        raise TargetRefused("the test target URL must not include connection query parameters or a fragment")
     return parts
 
 
@@ -171,7 +184,8 @@ def psql_argv(url):
 def psql_environment(url):
     parts = _split(url)
     environment = {**os.environ}
-    for key in ("PGPASSWORD", "PGHOST", "PGPORT", "PGUSER", "PGDATABASE"):
+    for key in ("PGPASSWORD", "PGHOST", "PGPORT", "PGUSER", "PGDATABASE",
+                "PGHOSTADDR", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE"):
         environment.pop(key, None)
     if parts.password:
         environment["PGPASSWORD"] = unquote(parts.password)
@@ -422,20 +436,25 @@ def migrate(database):
     database.verify_target()
 
 
-def seed(database):
+def seed(database, *, protect_role_permissions=False):
     database.verify_target()
     run_psql(
         database.dsn,
         """
         TRUNCATE access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
-                 admin_sessions, admin_confirmations;
+                 admin_sessions, admin_confirmations, admin_audit_events,
+                 admin_endpoint_limits, admin_personal_limits;
+        UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
+            required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
             ('viewer', 'Viewer', 1), ('admin', 'Admin', 1);
         INSERT INTO permissions (code, name) VALUES
             ('user:read', '查看用户'), ('role:read', '查看角色'),
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
-            ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限');
+            ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
+            ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录'),
+            ('rate-limit:manage', '管理限流规则');
         INSERT INTO role_permissions (role_id, permission_code)
             SELECT 'admin', code FROM permissions;
         INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
@@ -447,18 +466,18 @@ def seed(database):
             (token, public_id, user_id, permissions, csrf_token, expires_at)
             VALUES ('%s', 'pub-admin', 'admin', '%s', '%s', 4102444800);
         """
-        % (ADMIN_TOKEN, ",".join(ADMIN_PERMISSIONS), ADMIN_CSRF),
+        % ("TRUE" if protect_role_permissions else "FALSE", ADMIN_TOKEN, ",".join(ADMIN_PERMISSIONS), ADMIN_CSRF),
     )
 
 
-def start_server(database, directory):
+def start_server(database, directory, **overrides):
     log = Path(directory) / "server.log"
     errors = Path(directory) / "stderr.log"
     with log.open("wb") as output, errors.open("wb") as stderr:
         process = subprocess.Popen(
             [str(BINARY), "serve", "--port", "0"],
             cwd=directory,
-            env=server_environment(database.dsn),
+            env={**server_environment(database.dsn), **overrides},
             stdout=output,
             stderr=stderr,
         )
@@ -557,12 +576,13 @@ def str_fields(fields, number):
     return [value for field, wire, value in fields if field == number and wire == 2]
 
 
-def http_request(method, route, body=None):
-    connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+def http_request(method, route, body=None, session_headers=None, *, address=None):
+    connection = http.client.HTTPConnection(*(address or SERVER_ADDRESS), timeout=20)
     try:
         headers = {"Content-Type": "application/json", "Origin": ORIGIN}
         headers["Cookie"] = f"wb_session={ADMIN_TOKEN}"
         headers["X-CSRF-Token"] = ADMIN_CSRF
+        headers.update(session_headers or {})
         connection.request(method, route, body=json.dumps(body or {}), headers=headers)
         response = connection.getresponse()
         return response, response.read()
@@ -570,8 +590,8 @@ def http_request(method, route, body=None):
         connection.close()
 
 
-def pb_request(route, body=b""):
-    connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+def pb_request(route, body=b"", session_headers=None, *, address=None):
+    connection = http.client.HTTPConnection(*(address or SERVER_ADDRESS), timeout=20)
     try:
         headers = {
             "Origin": ORIGIN,
@@ -579,6 +599,7 @@ def pb_request(route, body=b""):
             "X-CSRF-Token": ADMIN_CSRF,
             "Content-Type": "application/x-protobuf",
         }
+        headers.update(session_headers or {})
         connection.request("POST", route, body=body, headers=headers)
         response = connection.getresponse()
         return response, response.read()
@@ -604,6 +625,35 @@ def pb_set_role_permissions(token=None, permissions=None, revision=1):
     if token:
         fields.append(tag_bytes(4, token.encode()))
     return pb_request("/pb/admin/v1/IamService/SetRolePermissions", message(fields))
+
+
+def assign_role_request(assignment, headers=None, *, pb=False):
+    if not pb:
+        return http_request("POST", "/api/admin/v1/IamService/AssignRole", assignment, headers)
+    fields = [tag_bytes(1, assignment["userId"].encode()), tag_bytes(2, assignment["roleId"].encode()),
+              tag_varint(3, int(assignment["expectedRevision"]))]
+    for field, key in ((4, "confirmationToken"), (5, "stepUpToken")):
+        if assignment.get(key):
+            fields.append(tag_bytes(field, assignment[key].encode()))
+    return pb_request("/pb/admin/v1/IamService/AssignRole", message(fields), headers)
+
+
+def verify_step_up_request(operation, code, headers=None, *, pb=False):
+    if not pb:
+        return http_request("POST", "/api/admin/v1/SecurityService/VerifyStepUp",
+                            {"assignRole": operation, "code": code}, headers)
+    target = message([tag_bytes(1, operation["userId"].encode()), tag_bytes(2, operation["roleId"].encode()),
+                      tag_varint(3, int(operation["expectedRevision"]))])
+    return pb_request("/pb/admin/v1/SecurityService/VerifyStepUp",
+                      message([tag_bytes(1, code.encode()), tag_bytes(2, target)]), headers)
+
+
+def cookies_of(response):
+    jar = SimpleCookie()
+    for header, value in response.getheaders():
+        if header.lower() == "set-cookie":
+            jar.load(value)
+    return {key: morsel.value for key, morsel in jar.items()}
 
 
 def envelope(raw):
@@ -751,6 +801,12 @@ class IsolationGuardTest(unittest.TestCase):
         self.assertIn("user tables", output)
         self._assert_untouched()
 
+    def test_should_refuse_connections_with_query_parameters(self):
+        result = self._entry(WEARBASE_TEST_PG_ADMIN_URL=f"{self.shared_dsn}?application_name=fixture")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("connection query parameters", result.stderr)
+        self._assert_untouched()
+
     def test_should_not_fall_back_to_a_generic_database_url(self):
         environment = clean_environment(DATABASE_URL=self.shared_dsn)
         result = subprocess.run(
@@ -841,6 +897,11 @@ class PgBootstrapTest(unittest.TestCase):
         )
 
     def test_should_bootstrap_one_wecom_admin_without_creating_a_login(self):
+        self.assertEqual(fetch(self.database.dsn,
+            "SELECT operation || ':' || required || ':' || ttl_seconds "
+            "FROM admin_step_up_policies ORDER BY operation;"),
+            "ASSIGN_ROLE:true:120\nSET_ROLE_PERMISSIONS:true:120")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "4")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -886,6 +947,114 @@ class PgBootstrapTest(unittest.TestCase):
         self.assertEqual(fetch(self.database.dsn, "SELECT display_name FROM users;"), "Updated")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM user_roles;"), "0")
 
+    def test_should_bind_only_the_configured_dingtalk_first_admin(self):
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        self.database.verify_target()
+        env = server_environment(self.database.dsn)
+        env.update(
+            ENTERPRISE_PROVIDER="dingtalk",
+            DINGTALK_CORP_ID="ding-tenant",
+            DINGTALK_CLIENT_ID="fixture-client",
+            DINGTALK_CLIENT_SECRET="fixture-secret-for-acceptance",
+        )
+
+        def bootstrap(user_id, option="--dingtalk-user-id", **overrides):
+            return subprocess.run(
+                [str(BINARY), "admin:bootstrap", option, user_id,
+                 "--display-name", "钉钉首位管理员"],
+                env={**env, **overrides}, capture_output=True, text=True, timeout=30,
+            )
+
+        self.assertNotEqual(bootstrap("first-admin", option="--wecom-user-id").returncode, 0)
+        self.assertNotEqual(bootstrap("first-admin", DINGTALK_CLIENT_SECRET="").returncode, 0)
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        result = bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+        self.assertEqual(bootstrap("first-admin").returncode, 0)
+        self.assertNotEqual(bootstrap("another-admin").returncode, 0)
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT subject || ':' || role_id FROM users JOIN user_roles "
+                  "ON users.id = user_roles.user_id;"),
+            "dingtalk:ding-tenant:first-admin:admin",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT count(*) FROM totp_bindings UNION ALL "
+                  "SELECT count(*) FROM admin_sessions;"),
+            "0\n0",
+        )
+
+        self.run_admission_fixture(
+            "DINGTALK", "test_should_run_dingtalk_admission_from_bootstrap_to_logout_over_http_and_pb"
+        )
+
+    def test_should_bind_only_the_configured_feishu_first_admin(self):
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        self.database.verify_target()
+        env = server_environment(self.database.dsn)
+        env.update(
+            ENTERPRISE_PROVIDER="feishu",
+            FEISHU_TENANT_KEY="feishu-tenant",
+            FEISHU_APP_ID="cli_fixture",
+            FEISHU_APP_SECRET="feishu-fixture-credential",
+        )
+
+        def bootstrap(user_id, option="--feishu-user-id", **overrides):
+            return subprocess.run(
+                [str(BINARY), "admin:bootstrap", option, user_id,
+                 "--display-name", "飞书首位管理员"],
+                env={**env, **overrides}, capture_output=True, text=True, timeout=30,
+            )
+
+        self.assertNotEqual(bootstrap("first-admin", option="--wecom-user-id").returncode, 0)
+        self.assertNotEqual(bootstrap("first-admin", option="--dingtalk-user-id").returncode, 0)
+        self.assertNotEqual(bootstrap("first admin").returncode, 0)
+        self.assertNotEqual(bootstrap("first-admin", FEISHU_TENANT_KEY="").returncode, 0)
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        result = bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+        self.assertEqual(bootstrap("first-admin").returncode, 0)
+        self.assertNotEqual(bootstrap("another-admin").returncode, 0)
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT subject || ':' || role_id FROM users JOIN user_roles "
+                  "ON users.id = user_roles.user_id;"),
+            "feishu:feishu-tenant:first-admin:admin",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT count(*) FROM totp_bindings UNION ALL "
+                  "SELECT count(*) FROM admin_sessions;"),
+            "0\n0",
+        )
+        self.run_admission_fixture(
+            "FEISHU", "test_should_run_feishu_admission_and_returning_totp_over_http_and_pb"
+        )
+
+    def test_should_replay_wecom_admission_and_session(self):
+        if os.environ.get("WEARBASE_TEST_WECOM_FLOW") != "1":
+            self.skipTest("enable the WeCom fixture with WEARBASE_TEST_WECOM_FLOW=1")
+        result = self.bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+        self.run_admission_fixture(
+            "WECOM", "test_should_replay_wecom_admission_and_sessions_over_http_and_pb"
+        )
+
+    def run_admission_fixture(self, provider, test):
+        if os.environ.get(f"WEARBASE_TEST_{provider}_FLOW") != "1":
+            return
+        self.database.verify_target()
+        redis = os.environ.get("REDIS_URL", "")
+        self.assertIn(urlsplit(redis).hostname, ("127.0.0.1", "localhost"),
+                      f"{provider} fixtures require an isolated local Redis URL")
+        env = clean_environment(**{
+            f"WEARBASE_{provider}_TEST_DATABASE_URL": self.database.dsn,
+            f"WEARBASE_{provider}_TEST_REDIS_URL": redis,
+            f"WEARBASE_{provider}_TEST_RUN_ID": self.database.run_id,
+        })
+        subprocess.run(
+            ["cargo", "test", "--offline", "--locked", "-p", "wearbase-server", "--lib",
+             test, "--", "--ignored"],
+            cwd=Path(__file__).resolve().parents[3], env=env, check=True, timeout=180,
+        )
+
     def test_should_allow_only_one_concurrent_first_admin(self):
         with ThreadPoolExecutor(max_workers=2) as workers:
             results = list(workers.map(self.bootstrap, ("first-admin", "another-admin")))
@@ -930,6 +1099,538 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def test_should_share_interface_quota_across_redis_instances_and_transports(self):
+        redis_url = os.environ.get("REDIS_URL")
+        if not redis_url:
+            self.skipTest("set REDIS_URL to exercise two processes against local Redis")
+        self.assertIn(urlsplit(redis_url).hostname, ("127.0.0.1", "localhost"))
+        run_psql(self.database.dsn, """
+            INSERT INTO admin_sessions
+            (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES ('sess-reader', 'pub-reader', 'uA', 'user:read', 'reader-csrf', 4102444800);
+        """)
+        viewer = {"Cookie": "wb_session=sess-reader", "X-CSRF-Token": "reader-csrf"}
+        options = {"RATE_LIMIT_STORE": "redis", "RATE_LIMIT_NAMESPACE": self.database.run_id}
+        addresses = []
+        for _ in range(2):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            process, address = start_server(self.database, directory.name, **options)
+            self.addCleanup(self.stop_quota_process, process)
+            addresses.append(address)
+        json_address, pb_address = addresses
+        endpoint = "IamService/ListUsers"
+        set_path = "/api/admin/v1/RateLimitService/SetRule"
+        json_path = "/api/admin/v1/" + endpoint
+        pb_path = "/pb/admin/v1/" + endpoint
+        set_rule = {"endpoint": endpoint, "expectedRevision": "0", "maxRequests": 2, "windowSeconds": 60}
+        response, raw = http_request("POST", set_path, set_rule, address=json_address)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(envelope(raw)["data"]["revision"], "1")
+        response, raw = pb_request("/pb/admin/v1/RateLimitService/GetRule",
+                                   tag_bytes(1, endpoint.encode()), address=pb_address)
+        self.assertEqual(response.status, 200, raw)
+        rule = parse(raw)
+        self.assertEqual((first_varint(rule, 2), first_varint(rule, 3), first_varint(rule, 4)), (2, 60, 1))
+
+        # Leave time for every worker to enter the same Redis-aligned window.
+        remaining = 60 - time.time() % 60
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+
+        def invoke(attempt):
+            if attempt % 2 == 0:
+                return ("json", *http_request("POST", json_path, address=json_address))
+            return ("pb", *pb_request(pb_path, session_headers=viewer, address=pb_address))
+
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            results = list(workers.map(invoke, range(8)))
+        self.assertEqual(sorted(response.status for _, response, _ in results), [200, 200] + [429] * 6)
+        waits = []
+        for transport, response, raw in results:
+            if response.status == 200:
+                continue
+            if transport == "json":
+                error = envelope(raw)
+                code, scope, wait = error["code"], error["data"]["scope"], error["data"]["retryAfterSeconds"]
+            else:
+                status = parse(raw)
+                self.assertEqual(first_varint(status, 1), 8)
+                business = parse(first_bytes(parse(first_bytes(status, 3)), 2))
+                detail = parse(first_bytes(business, 5))
+                code, scope, wait = first_varint(business, 1), first_str(detail, 2), first_varint(detail, 1)
+            self.assertEqual((code, scope), (42901, "ENDPOINT"))
+            self.assertEqual(response.getheader("Retry-After"), str(wait))
+            waits.append(wait)
+        self.assertLessEqual(max(waits) - min(waits), 1)
+        response, raw = http_request("POST", "/api/admin/v1/IamService/ListRoles", address=pb_address)
+        self.assertEqual(response.status, 200, raw)
+
+        # Revisions are checked across processes. A short rule tests real expiry.
+        response, raw = http_request("POST", set_path, set_rule, address=pb_address)
+        self.assertEqual(response.status, 409, raw)
+        response, raw = http_request("POST", set_path, {
+            **set_rule, "expectedRevision": "1", "maxRequests": 1, "windowSeconds": 4,
+        }, address=pb_address)
+        self.assertEqual(response.status, 200, raw)
+        remaining = 4 - time.time() % 4
+        if remaining < 1:
+            time.sleep(remaining + 0.1)
+        self.assertEqual(invoke(0)[1].status, 200)
+        _, denied, raw = invoke(1)
+        self.assertEqual(denied.status, 429, raw)
+        time.sleep(int(denied.getheader("Retry-After")))
+        self.assertEqual(invoke(1)[1].status, 200)
+        response, raw = http_request("POST", set_path, {
+            "endpoint": endpoint, "expectedRevision": "2", "resetToDefault": True,
+        }, address=json_address)
+        self.assertEqual(response.status, 200, raw)
+        restored = envelope(raw)["data"]
+        self.assertEqual((restored["inherited"], restored["maxRequests"], restored["revision"]), (True, 1000, "3"))
+        self.assertEqual(invoke(0)[1].status, 200)
+
+    def test_should_admit_both_quota_layers_atomically_across_processes(self):
+        redis_url = os.environ.get("REDIS_URL")
+        if not redis_url:
+            self.skipTest("set REDIS_URL to exercise two processes against local Redis")
+        self.assertIn(urlsplit(redis_url).hostname, ("127.0.0.1", "localhost"))
+        run_psql(self.database.dsn, """
+            INSERT INTO admin_sessions
+            (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES
+                ('sess-quotas-a', 'pub-quotas-a', 'uA', 'user:read,role:read', 'a-csrf', 4102444800),
+                ('sess-quotas-b', 'pub-quotas-b', 'uA', 'user:read,role:read', 'b-csrf', 4102444800),
+                ('sess-quotas-expired', 'pub-quotas-expired', 'uA', 'user:read', 'old-csrf', 1);
+            INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'role:read');
+        """)
+        a_json = {"Cookie": "wb_session=sess-quotas-a", "X-CSRF-Token": "a-csrf", "X-User-Id": "admin"}
+        a_pb = {"Cookie": "wb_session=sess-quotas-b", "X-CSRF-Token": "b-csrf"}
+        instances = []
+        for _ in range(2):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            process, address = start_server(
+                self.database, directory.name, RATE_LIMIT_STORE="redis",
+                RATE_LIMIT_NAMESPACE=f"{self.database.run_id}-personal",
+            )
+            self.addCleanup(self.stop_quota_process, process)
+            instances.append(address)
+        first, second = instances
+        json_base = "/api/admin/v1/"
+        pb_base = "/pb/admin/v1/"
+        users = "IamService/ListUsers"
+        roles = "IamService/ListRoles"
+        set_path = json_base + "RateLimitService/SetRule"
+        personal = {"userId": "uA", "expectedRevision": "0", "maxRequests": 2, "windowSeconds": 60}
+        response, raw = http_request("POST", set_path, personal, address=first)
+        self.assertEqual(response.status, 200, raw)
+        response, raw = pb_request(pb_base + "RateLimitService/GetRule", tag_bytes(2, b"uA"), address=second)
+        self.assertEqual(response.status, 200, raw)
+        item = parse(raw)
+        self.assertEqual((first_str(item, 6), first_varint(item, 2), first_varint(item, 3)), ("uA", 2, 60))
+
+        cross_site = {**a_pb, "Sec-Fetch-Site": "same-site"}
+        for _ in range(2):
+            response, raw = pb_request(pb_base + roles, session_headers=cross_site, address=second)
+            self.assertEqual(response.status, 403, raw)
+
+        remaining = 60 - time.time() % 60
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+
+        def invoke(number):
+            if number % 2:
+                return pb_request(pb_base + roles, session_headers=a_pb, address=second)[0].status
+            return http_request("POST", json_base + users, {"userId": "admin"}, a_json, address=first)[0].status
+
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            self.assertEqual(sorted(workers.map(invoke, range(8))), [200, 200] + [429] * 6)
+        response, raw = http_request("POST", json_base + users, {"userId": "uA"}, address=first)
+        self.assertEqual(response.status, 200, raw)
+        response, raw = http_request("GET", json_base + "session", session_headers={
+            "Cookie": "wb_session=sess-quotas-expired",
+        }, address=first)
+        self.assertEqual(response.status, 401, raw)
+        self.assertEqual(envelope(raw)["code"], 40102)
+
+        # A PB write and a JSON write are visible to both servers.
+        update = message([tag_bytes(6, b"uA"), tag_varint(2, 1), tag_varint(3, 6), tag_varint(4, 1)])
+        response, raw = pb_request(pb_base + "RateLimitService/SetRule", update, address=second)
+        self.assertEqual(response.status, 200, raw)
+        response, raw = http_request("POST", set_path, {
+            "endpoint": users, "expectedRevision": "0", "maxRequests": 1, "windowSeconds": 2,
+        }, address=first)
+        self.assertEqual(response.status, 200, raw)
+
+        # Start both aligned windows together so the personal wait is longer.
+        elapsed = time.time() % 6
+        if elapsed > 0.65:
+            time.sleep(6 - elapsed + 0.1)
+
+        def get_json(rpc, headers=None):
+            return http_request("POST", json_base + rpc, session_headers=headers, address=first)
+
+        def assert_wait(result, scope):
+            response, raw = result
+            self.assertEqual(response.status, 429, raw)
+            error = envelope(raw)
+            self.assertEqual(error["code"], 42901)
+            self.assertEqual(error["data"]["scope"], scope)
+            wait = error["data"]["retryAfterSeconds"]
+            self.assertEqual(response.getheader("Retry-After"), str(wait))
+            return wait
+
+        self.assertEqual(get_json(users, a_json)[0].status, 200)
+        personal_wait = assert_wait(get_json(roles, a_json), "PERSONAL")
+        endpoint_wait = assert_wait(get_json(users), "ENDPOINT")
+        self.assertGreater(personal_wait, endpoint_wait)
+        response, raw = pb_request(pb_base + users, session_headers=a_pb, address=second)
+        self.assertEqual(response.status, 429, raw)
+        status = parse(raw)
+        self.assertEqual(first_varint(status, 1), 8)
+        business = parse(first_bytes(parse(first_bytes(status, 3)), 2))
+        detail = parse(first_bytes(business, 5))
+        self.assertEqual((first_varint(business, 1), first_str(detail, 2)), (42901, "BOTH"))
+        wait = first_varint(detail, 1)
+        self.assertEqual(response.getheader("Retry-After"), str(wait))
+        self.assertIn(wait, (personal_wait, personal_wait - 1))
+        self.assertGreater(wait, endpoint_wait)
+
+        time.sleep(endpoint_wait)
+        remaining_personal = assert_wait(get_json(users, a_json), "PERSONAL")
+        self.assertEqual(get_json(users)[0].status, 200, "a personal denial consumed a shared slot")
+        time.sleep(remaining_personal)
+        self.assertEqual(pb_request(pb_base + users, session_headers=a_pb, address=second)[0].status, 200)
+
+    @staticmethod
+    def stop_quota_process(process):
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+    def _bind_step_up_admin(self):
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"})
+        self.assertEqual(response.status, 200)
+        nonce = cookies_of(response)["wb_login_nonce"]
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+                                     {"code": "admin-code", "state": envelope(raw)["data"]["state"]},
+                                     {"Cookie": f"wb_login_nonce={nonce}"})
+        self.assertEqual(response.status, 200)
+        challenge = envelope(raw)["data"]["challenge"]
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge})
+        self.assertEqual(response.status, 200)
+        secret = envelope(raw)["data"]["secret"]
+        # Enroll with the previous time step so step-up can consume the current
+        # step. Start away from the boundary because the actual server clock runs.
+        remaining = 30 - time.time() % 30
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+        response, _ = http_request("POST", "/api/admin/v1/AuthService/VerifyTotp",
+                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)})
+        self.assertEqual(response.status, 200)
+        cookies = cookies_of(response)
+        return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"]}, secret
+
+    def _preview_assignment(self, assignment, headers=None):
+        response, raw = assign_role_request(assignment, headers)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(envelope(raw)["code"], 40901)
+        return {**assignment, "confirmationToken": envelope(raw)["data"]["confirmationToken"]}
+
+    def _assigned_roles(self, user_id="uA"):
+        return fetch(self.database.dsn, "SELECT role_id FROM user_roles WHERE user_id = "
+                     f"{sql_literal(user_id)} ORDER BY role_id;")
+
+    def test_should_bind_step_up_to_assignment_and_commit_only_once_across_transports(self):
+        headers, secret = self._bind_step_up_admin()
+        operation = {"userId": "uA", "roleId": "admin", "expectedRevision": "1"}
+        preview = self._preview_assignment(operation, headers)
+        for pb in (False, True):
+            response, raw = assign_role_request(preview, headers, pb=pb)
+            self.assertEqual(response.status, 403)
+            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40303)
+        self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
+        self.assertEqual(self._assigned_roles(), "viewer")
+
+        invalid_csrf = {**headers, "X-CSRF-Token": "different-holder"}
+        for pb in (False, True):
+            response, raw = verify_step_up_request(operation, "000000", invalid_csrf, pb=pb)
+            self.assertEqual(response.status, 401)
+            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40101)
+        response, raw = verify_step_up_request(operation, "invalid", headers)
+        self.assertEqual(response.status, 401)
+        self.assertEqual(envelope(raw)["code"], 40104)
+        self.database.verify_target()
+        run_psql(self.database.dsn, "INSERT INTO admin_confirmations "
+                 "(token, session, method, target, change, revision, expires_at) VALUES "
+                 "('expired-grant-key', 'other-session-key', 'step_up.iam.assign_role', "
+                 "'uA', 'old-change', 1, 0);")
+        code = totp_code(secret, time.time())
+        response, raw = verify_step_up_request(operation, code, headers, pb=True)
+        self.assertEqual(response.status, 200)
+        grant = first_str(parse(raw), 1)
+        self.assertTrue(grant)
+        stored_key = hashlib.sha256(grant.encode()).hexdigest()
+        self.assertEqual(self._confirmation_count(grant), 0)
+        self.assertEqual(self._confirmation_count(stored_key), 1)
+        self.assertEqual(self._confirmation_count("expired-grant-key"), 0)
+        response, raw = verify_step_up_request(operation, code, headers)
+        self.assertEqual(response.status, 401)
+        self.assertEqual(envelope(raw)["code"], 40104)
+
+        # Re-preview each alternative in its own session so the step-up grant,
+        # rather than the business preview, is the rejected prerequisite.
+        alternatives = [
+            ({**operation}, None),
+            ({**operation, "userId": "admin"}, headers),
+            ({**operation, "roleId": "viewer"}, headers),
+        ]
+        for alternative, alternative_headers in alternatives:
+            other_preview = self._preview_assignment(alternative, alternative_headers)
+            response, raw = assign_role_request({**other_preview, "stepUpToken": grant}, alternative_headers)
+            self.assertEqual(response.status, 403)
+            self.assertEqual(envelope(raw)["code"], 40303)
+            self.assertEqual(self._confirmation_count(other_preview["confirmationToken"]), 1)
+        self.assertEqual(self._assigned_roles(), "viewer")
+        self.assertEqual(self._assigned_roles("admin"), "admin")
+
+        valid = {**preview, "stepUpToken": grant}
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(lambda pb: assign_role_request(valid, headers, pb=pb), (False, True)))
+        self.assertEqual(sorted(response.status for response, _ in results), [200, 409])
+        self.assertEqual(self._confirmation_count(stored_key), 0)
+        self.assertEqual(self._assigned_roles(), "admin\nviewer")
+
+    def test_should_reject_a_verified_assignment_after_permission_revocation(self):
+        headers, secret = self._bind_step_up_admin()
+        operation = {"userId": "uA", "roleId": "admin", "expectedRevision": "1"}
+        preview = self._preview_assignment(operation, headers)
+        response, raw = verify_step_up_request(operation, totp_code(secret, time.time()), headers)
+        self.assertEqual(response.status, 200)
+        grant = envelope(raw)["data"]["stepUpToken"]
+        self.database.verify_target()
+        run_psql(self.database.dsn, "DELETE FROM role_permissions WHERE role_id = 'admin' "
+                 "AND permission_code = 'user:role:assign';")
+        response, raw = assign_role_request({**preview, "stepUpToken": grant}, headers, pb=True)
+        self.assertEqual(response.status, 403)
+        self.assertEqual(pb_business(raw)["code"], 40302)
+        self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
+        self.assertEqual(self._assigned_roles(), "viewer")
+
+    def test_should_persist_policy_and_protect_the_exact_role_permission_change(self):
+        seed(self.database, protect_role_permissions=True)
+        headers, secret = self._bind_step_up_admin()
+        route = "/api/admin/v1/SecurityService/"
+        response, raw = http_request("POST", route + "ListStepUpPolicies", {}, headers)
+        self.assertEqual(response.status, 200)
+        self.assertTrue(all(policy["required"] for policy in envelope(raw)["data"]["items"]))
+
+        policy_write = "/pb/admin/v1/SecurityService/SetStepUpPolicy"
+        policy = message([tag_varint(1, 2), tag_varint(2, 1), tag_varint(3, 45), tag_varint(4, 1)])
+        response, raw = pb_request(policy_write, policy, headers)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(first_varint(parse(raw), 4), 2)
+        response, raw = pb_request(policy_write, policy, headers)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(pb_business(raw)["code"], 40902)
+        self.assertEqual(fetch(self.database.dsn,
+            "SELECT required || ':' || ttl_seconds || ':' || revision "
+            "FROM admin_step_up_policies WHERE operation = 'SET_ROLE_PERMISSIONS';"), "true:45:2")
+
+        mutation = "/api/admin/v1/IamService/SetRolePermissions"
+        change = {"roleId": "viewer", "permissions": ["role:read", "user:read"], "expectedRevision": "1"}
+        response, raw = http_request("POST", mutation, change, headers)
+        self.assertEqual(response.status, 409)
+        preview = envelope(raw)["data"]["confirmationToken"]
+        confirmed = {**change, "confirmationToken": preview}
+        response, raw = http_request("POST", mutation, confirmed, headers)
+        self.assertEqual(response.status, 403)
+        self.assertEqual(envelope(raw)["code"], 40303)
+        self.assertEqual(self._confirmation_count(preview), 1)
+
+        otp = totp_code(secret, time.time())
+        verify = {"code": otp, "setRolePermissions": change}
+        response, raw = http_request("POST", route + "VerifyStepUp", verify, headers)
+        self.assertEqual(response.status, 200)
+        grant = envelope(raw)["data"]["stepUpToken"]
+        self.assertEqual(self._role_state(), "1:user:read")
+        fields = [tag_bytes(1, b"viewer"),
+                  tag_bytes(2, b"user:read"), tag_bytes(2, b"role:read"), tag_varint(3, 1),
+                  tag_bytes(4, preview.encode()), tag_bytes(5, grant.encode())]
+        response, raw = pb_request("/pb/admin/v1/IamService/SetRolePermissions", message(fields), headers)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(self._role_state(), "2:role:read,user:read")
+        self.assertEqual(self._confirmation_count(preview), 0)
+
+        disabled = {"operation": "SET_ROLE_PERMISSIONS", "required": False,
+                    "ttlSeconds": 45, "expectedRevision": "2"}
+        response, raw = http_request("POST", route + "SetStepUpPolicy", disabled, headers)
+        self.assertEqual(response.status, 200)
+        self.assertFalse(envelope(raw)["data"]["required"])
+        response, raw = pb_request("/pb/admin/v1/SecurityService/ListStepUpPolicies", b"", headers)
+        self.assertEqual(response.status, 200)
+        items = [parse(item) for item in str_fields(parse(raw), 1)]
+        self.assertEqual(first_varint(items[0], 2), 1)
+        self.assertEqual(first_varint(items[1], 3), 45)
+        self.assertEqual(first_varint(items[1], 4), 3)
+
+    def test_should_correlate_audit_across_transports_and_prune_expired_rows(self):
+        policy_path = "/api/admin/v1/SecurityService/SetStepUpPolicy"
+        audit_path = "/api/admin/v1/AuditService/ListEvents"
+        pb_audit_path = "/pb/admin/v1/AuditService/ListEvents"
+        policy = {"operation": "ASSIGN_ROLE", "required": False,
+                  "ttlSeconds": 45, "expectedRevision": "1"}
+        response, raw = http_request("POST", policy_path, policy, {"X-Request-Id": "client-label"})
+        self.assertEqual(response.status, 200, raw)
+        successful_id = response.getheader("x-request-id")
+        self.assertNotEqual(successful_id, "client-label")
+
+        self.database.verify_target()
+        run_psql(self.database.dsn,
+            "INSERT INTO admin_sessions "
+            "(token, public_id, user_id, permissions, csrf_token, expires_at) VALUES "
+            "('sess-audit-viewer', 'public-audit-viewer', 'uA', 'user:read', 'csrf-audit-viewer', 4102444800);")
+        viewer_headers = {"Cookie": "wb_session=sess-audit-viewer", "X-CSRF-Token": "csrf-audit-viewer"}
+        response, raw = pb_request("/pb/admin/v1/SecurityService/SetStepUpPolicy",
+            message([tag_varint(1, 1), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)]),
+            viewer_headers)
+        self.assertEqual(response.status, 403, raw)
+        denied_id = response.getheader("x-request-id")
+        self.assertEqual(pb_business(raw)["code"], 40302)
+
+        response, raw = pb_request(pb_audit_path, tag_bytes(1, successful_id.encode()))
+        self.assertEqual(response.status, 200, raw)
+        item = parse(str_fields(parse(raw), 1)[0])
+        self.assertEqual((first_str(item, 2), first_str(item, 3)), (successful_id, "admin"))
+        self.assertEqual((first_varint(item, 4), first_varint(item, 6), first_varint(item, 7)), (3, 1, 200))
+        response, raw = http_request("POST", audit_path, {
+            "requestId": denied_id, "actorUserId": "uA", "method": "AUDIT_METHOD_SET_STEP_UP_POLICY",
+            "outcome": "AUDIT_OUTCOME_REJECTED",
+        })
+        self.assertEqual(response.status, 200, raw)
+        events = envelope(raw)["data"]["items"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["businessCode"], 40302)
+        self.assertEqual(events[0]["actorUserId"], "uA")
+        self.assertEqual(set(events[0]), {
+            "eventId", "requestId", "actorUserId", "method", "occurredAt", "outcome", "businessCode",
+        })
+        response, raw = pb_request(pb_audit_path, b"", viewer_headers)
+        self.assertEqual(response.status, 403, raw)
+        self.assertEqual(pb_business(raw)["code"], 40302)
+
+        response, raw = http_request("POST", audit_path, {"pageSize": 1})
+        first_page = envelope(raw)["data"]
+        self.assertEqual(len(first_page["items"]), 1)
+        response, raw = http_request("POST", audit_path, {
+            "beforeEventId": first_page["nextBeforeEventId"], "pageSize": 1,
+        })
+        second_page = envelope(raw)["data"]
+        self.assertEqual(second_page["items"][0]["requestId"], successful_id)
+        self.assertNotIn("nextBeforeEventId", second_page)
+
+        start = "2030-01-01T00:00:00.100Z"
+        end = "2030-01-01T00:00:00.200Z"
+        response, raw = http_request("POST", audit_path, {"fromTime": start, "toTime": end})
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(envelope(raw)["data"]["items"], [])
+        response, raw = pb_request(pb_audit_path,
+            message([tag_bytes(5, start.encode()), tag_bytes(6, end.encode())]))
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(str_fields(parse(raw), 1), [])
+
+        mutations = [
+            ("/api/admin/v1/IamService/AssignRole",
+             {"userId": "admin", "roleId": "viewer", "expectedRevision": "1"},
+             "AUDIT_METHOD_ASSIGN_ROLE"),
+            ("/api/admin/v1/IamService/SetRolePermissions",
+             {"roleId": "viewer", "permissions": ["user:read", "role:read"],
+              "expectedRevision": "1"},
+             "AUDIT_METHOD_SET_ROLE_PERMISSIONS"),
+        ]
+        for path, body, method in mutations:
+            response, raw = http_request("POST", path, body)
+            self.assertEqual(response.status, 409, raw)
+            preview_request_id = response.getheader("x-request-id")
+            preview = envelope(raw)["data"]["confirmationToken"]
+            response, raw = http_request("POST", path,
+                {**body, "confirmationToken": preview}, viewer_headers)
+            self.assertEqual(response.status, 403, raw)
+            unauthorized_id = response.getheader("x-request-id")
+            response, raw = http_request("POST", audit_path, {"requestId": unauthorized_id})
+            unauthorized = envelope(raw)["data"]["items"]
+            self.assertEqual(len(unauthorized), 1)
+            self.assertEqual((unauthorized[0]["method"], unauthorized[0]["businessCode"]), (method, 40302))
+
+            response, raw = http_request("POST", path,
+                {**body, "confirmationToken": "stale-confirmation"})
+            self.assertEqual(response.status, 409, raw)
+            rejected_id = response.getheader("x-request-id")
+            response, raw = http_request("POST", audit_path, {"requestId": rejected_id})
+            stale = envelope(raw)["data"]["items"]
+            self.assertEqual(len(stale), 1)
+            self.assertEqual((stale[0]["method"], stale[0]["businessCode"]), (method, 40901))
+            response, raw = http_request("POST", path, {**body, "confirmationToken": preview})
+            self.assertEqual(response.status, 200, raw)
+            operation_request_id = response.getheader("x-request-id")
+            response, raw = http_request("POST", audit_path, {"requestId": preview_request_id})
+            self.assertEqual(envelope(raw)["data"]["items"], [])
+            response, raw = http_request("POST", audit_path, {"requestId": operation_request_id})
+            recorded = envelope(raw)["data"]["items"]
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual((recorded[0]["method"], recorded[0]["outcome"]),
+                             (method, "AUDIT_OUTCOME_SUCCEEDED"))
+
+        self.database.verify_target()
+        run_psql(self.database.dsn,
+            "INSERT INTO admin_audit_events "
+            "(request_id, actor_user_id, method, occurred_at, outcome, business_code) VALUES "
+            "('older-audit', 'admin', 'AUDIT_METHOD_ASSIGN_ROLE', "
+            "extract(epoch from now() - interval '120 days')::bigint, 'AUDIT_OUTCOME_SUCCEEDED', 200), "
+            "('retained-audit', 'admin', 'AUDIT_METHOD_ASSIGN_ROLE', "
+            "extract(epoch from now() - interval '30 days')::bigint, 'AUDIT_OUTCOME_SUCCEEDED', 200);")
+        response, raw = http_request("POST", audit_path, {"requestId": "older-audit"})
+        self.assertEqual(envelope(raw)["data"]["items"], [])
+        schedule = subprocess.run([str(BINARY), "schedule:list"],
+            env=server_environment(self.database.dsn),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(schedule.returncode, 0, _last_line(schedule.stderr))
+        self.assertIn("audit:prune", schedule.stdout)
+        cutoff = subprocess.run([str(BINARY), "audit:prune"],
+            env={**server_environment(self.database.dsn), "AUDIT_RETENTION_DAYS": "60"},
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(cutoff.returncode, 0, _last_line(cutoff.stderr))
+        self.assertEqual(fetch(self.database.dsn,
+            "SELECT request_id FROM admin_audit_events WHERE request_id IN ('older-audit','retained-audit');"),
+            "retained-audit")
+
+    def test_should_roll_back_policy_when_success_cannot_be_audited(self):
+        self.database.verify_target()
+        run_psql(self.database.dsn, """
+            CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'audit fixture failure'; END;
+            $$;
+            CREATE TRIGGER fail_audit BEFORE INSERT ON admin_audit_events
+            FOR EACH ROW EXECUTE FUNCTION fail_audit_insert();
+        """)
+        try:
+            policy = {"operation": "ASSIGN_ROLE", "required": False,
+                      "ttlSeconds": 45, "expectedRevision": "1"}
+            response, raw = http_request("POST", "/api/admin/v1/SecurityService/SetStepUpPolicy", policy)
+            self.assertEqual(response.status, 503, raw)
+            self.assertEqual(envelope(raw)["code"], 50301)
+            self.assertEqual(fetch(self.database.dsn,
+                "SELECT required || ':' || ttl_seconds || ':' || revision "
+                "FROM admin_step_up_policies WHERE operation = 'ASSIGN_ROLE';"), "true:120:1")
+            self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_audit_events;"), "0")
+        finally:
+            self.database.verify_target()
+            run_psql(self.database.dsn, "DROP TRIGGER fail_audit ON admin_audit_events; "
+                     "DROP FUNCTION fail_audit_insert();")
 
     def _role_state(self):
         return fetch(self.database.dsn, ROLE_STATE_SQL)

@@ -8,7 +8,7 @@ import {
 } from "react";
 import { currentRateLimitState } from "../api/ratelimitGate";
 
-// 全局共享的单 App 限流状态：任何请求收到 429 后经 `wearbase:ratelimited`
+// 兼容旧服务端共享限流：没有作用域的 429 经 `wearbase:ratelimited`
 // 事件汇聚于此。策略（依据 ux.md 5 / contract.md 错误表）：
 // - 有等待值（retryAfterSeconds）：进入共享截止时间窗口，窗口内禁用提交并
 //   倒计时；届满仅恢复手动操作，不自动重放。

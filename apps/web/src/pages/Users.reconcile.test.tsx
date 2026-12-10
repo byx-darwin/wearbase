@@ -75,6 +75,15 @@ function mockListUsers(
   });
 }
 
+function preview(token: string) {
+  return new ApiError(409, 40901, "confirmation_required", {
+    data: {
+      confirmationToken: token, expiresAt: "2030-01-01T00:02:00Z",
+      diff: { target: "uA", before: { roleIds: [] }, after: { roleIds: ["viewer"] } },
+    },
+  });
+}
+
 async function openAssignDialog() {
   await waitFor(() =>
     expect(screen.getAllByRole("button", { name: "分配角色" }).length).toBeGreaterThan(0),
@@ -93,6 +102,109 @@ describe("Users sensitive write pending reconciliation", () => {
     clearAllPendingWrites();
     resetRateLimitGate();
     vi.restoreAllMocks();
+  });
+
+  it("should carry the confirmed assignment through TOTP before writing it", async () => {
+    vi.spyOn(api, "listRoles").mockResolvedValue({ items: ROLES, nextPageToken: "" });
+    mockListUsers(async () => ({ items: [{ ...USER_A, roleIds: ["viewer"], revision: "2" }], nextPageToken: "" }));
+    const assign = vi.spyOn(api, "assignRole")
+      .mockRejectedValueOnce(preview("preview-token"))
+      .mockRejectedValueOnce(new ApiError(403, 40303, "step_up_required"))
+      .mockResolvedValueOnce({ revision: "2", roleIds: ["viewer"] });
+    const stepUpToken = "a".repeat(32);
+    const verify = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+      code: 200, msg: "ok", data: { stepUpToken, expiresAt: "2030-01-01T00:02:00Z" },
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+
+    renderUsers();
+    await openAssignDialog();
+    await selectRoleAndSubmit();
+    fireEvent.click(await screen.findByRole("button", { name: "确认分配" }));
+    await screen.findByRole("dialog", { name: "验证角色分配" });
+    expect(assign).toHaveBeenCalledTimes(2);
+    const cancel = screen.getByRole("button", { name: "取消" });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Tab" });
+    expect(screen.getByRole("textbox", { name: "6 位验证码" })).toHaveFocus();
+    fireEvent.change(screen.getByRole("textbox", { name: "6 位验证码" }), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "验证并分配" }));
+
+    await screen.findByText("角色已分配");
+    expect(verify).toHaveBeenCalledWith("/api/admin/v1/SecurityService/VerifyStepUp", expect.objectContaining({
+      body: JSON.stringify({ code: "123456", assignRole: { userId: "uA", roleId: "viewer", expectedRevision: "1" } }),
+    }));
+    expect(assign).toHaveBeenLastCalledWith({
+      userId: "uA", roleId: "viewer", expectedRevision: "1", confirmationToken: "preview-token", stepUpToken,
+    });
+  });
+
+  it("should keep the unused verification grant while the operator confirms a refreshed preview", async () => {
+    vi.spyOn(api, "listRoles").mockResolvedValue({ items: ROLES, nextPageToken: "" });
+    mockListUsers(async () => ({ items: [{ ...USER_A, roleIds: ["viewer"], revision: "2" }], nextPageToken: "" }));
+    const assign = vi.spyOn(api, "assignRole")
+      .mockRejectedValueOnce(preview("expired-preview"))
+      .mockRejectedValueOnce(new ApiError(403, 40303, "step_up_required"))
+      .mockRejectedValueOnce(preview("fresh-preview"))
+      .mockResolvedValueOnce({ revision: "2", roleIds: ["viewer"] });
+    const stepUpToken = "a".repeat(32);
+    const verify = vi.spyOn(api, "verifyStepUp")
+      .mockResolvedValue({ stepUpToken, expiresAt: "2030-01-01T00:02:00Z" });
+
+    renderUsers();
+    await openAssignDialog();
+    await selectRoleAndSubmit();
+    fireEvent.click(await screen.findByRole("button", { name: "确认分配" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "6 位验证码" }), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "验证并分配" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认分配" }));
+
+    await screen.findByText("角色已分配");
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenLastCalledWith({
+      userId: "uA", roleId: "viewer", expectedRevision: "1", confirmationToken: "fresh-preview", stepUpToken,
+    });
+  });
+
+  it("should refresh the target revision when verification detects a concurrent change", async () => {
+    vi.spyOn(api, "listRoles").mockResolvedValue({ items: ROLES, nextPageToken: "" });
+    mockListUsers(async () => ({ items: [{ ...USER_A, revision: "2" }], nextPageToken: "" }));
+    const assign = vi.spyOn(api, "assignRole").mockRejectedValue(new ApiError(403, 40303, "step_up_required"));
+    vi.spyOn(api, "verifyStepUp").mockRejectedValue(new ApiError(409, 40902, "revision_conflict"));
+
+    renderUsers();
+    await openAssignDialog();
+    await selectRoleAndSubmit();
+    fireEvent.change(await screen.findByRole("textbox", { name: "6 位验证码" }), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "验证并分配" }));
+
+    expect(await screen.findByText(/已按最新信息刷新/)).toBeInTheDocument();
+    expect(assign).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "分配" }));
+    await screen.findByRole("dialog", { name: "验证角色分配" });
+    expect(assign).toHaveBeenLastCalledWith(expect.objectContaining({ expectedRevision: "2" }));
+  });
+
+  it("should let the operator cancel after an invalid OTP without assigning the role", async () => {
+    vi.spyOn(api, "listRoles").mockResolvedValue({ items: ROLES, nextPageToken: "" });
+    mockListUsers(async () => ({ items: [USER_A], nextPageToken: "" }));
+    const assign = vi.spyOn(api, "assignRole")
+      .mockRejectedValue(new ApiError(403, 40303, "step_up_required"));
+    const verify = vi.spyOn(api, "verifyStepUp")
+      .mockRejectedValue(new ApiError(401, 40104, "invalid_totp_code"));
+
+    renderUsers();
+    await openAssignDialog();
+    await selectRoleAndSubmit();
+    await screen.findByRole("dialog", { name: "验证角色分配" });
+    fireEvent.change(screen.getByRole("textbox", { name: "6 位验证码" }), { target: { value: "777777" } });
+    fireEvent.click(screen.getByRole("button", { name: "验证并分配" }));
+    expect(await screen.findByText(/验证码不正确/)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "6 位验证码" })).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(await screen.findByRole("dialog", { name: "分配角色" })).toBeInTheDocument();
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("角色已分配")).not.toBeInTheDocument();
   });
 
   it("should keep the pending state read-only after a lost response and a failed reconcile, across close/reopen", async () => {

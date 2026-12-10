@@ -223,6 +223,7 @@ describe("RPC HTTP method / path / request fields (all 14 interfaces)", () => {
         roleId: "viewer",
         expectedRevision: "1",
         confirmationToken: undefined,
+          stepUpToken: undefined,
       })
       .catch(() => {});
 

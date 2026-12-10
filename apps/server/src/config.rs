@@ -21,11 +21,28 @@ pub(crate) fn from_env(env: &Env) -> Result<AppConfig> {
     config.enterprise = enterprise;
     config.test_identities = test_identities;
 
-    if let Some(limit) = env.get::<u64>("RATE_LIMIT") {
-        config.rate_limit = limit;
+    if let Some(limit) = env.get::<String>("RATE_LIMIT") {
+        config.rate_limit = u64::from(
+            limit
+                .parse::<u32>()
+                .map_err(|_| anyhow::anyhow!("RATE_LIMIT must be a nonnegative 32-bit integer"))?,
+        );
     }
-    if let Some(window) = env.get::<i64>("RATE_WINDOW_SECONDS") {
-        config.rate_window = time::Duration::seconds(window.max(1));
+    if let Some(window) = env.get::<String>("RATE_WINDOW_SECONDS") {
+        let seconds = window.parse::<std::num::NonZeroU32>().map_err(|_| {
+            anyhow::anyhow!("RATE_WINDOW_SECONDS must be an integer from 1 through 4294967295")
+        })?;
+        config.rate_window = time::Duration::seconds(i64::from(seconds.get()));
+    }
+    if let Some(value) = env.get::<String>("AUDIT_RETENTION_DAYS") {
+        let days = value
+            .parse::<i64>()
+            .ok()
+            .filter(|days| (1..=365).contains(days));
+        let Some(days) = days else {
+            anyhow::bail!("AUDIT_RETENTION_DAYS must be an integer from 1 through 365");
+        };
+        config.audit_retention = time::Duration::days(days);
     }
     if let Some(sensitive) = env.get::<bool>("SENSITIVE_CONFIRMATION") {
         config.sensitive_confirmation = sensitive;
@@ -57,7 +74,7 @@ pub(crate) fn from_env(env: &Env) -> Result<AppConfig> {
         }
         None => !is_test_environment(env),
     };
-    // The rate-limit bucket namespace is derived from the trusted deployment
+    // The interface rate-limit namespace is derived from the trusted deployment
     // environment (or an explicit RATE_LIMIT_NAMESPACE), never from request
     // parameters, so environments sharing a Redis never cross-count.
     let app_env = env

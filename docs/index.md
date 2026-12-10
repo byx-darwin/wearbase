@@ -13,9 +13,11 @@
 - [Pre-commit Usage](./pre-commit-usage.md) — how to install and run repository pre-commit hooks.
 - [Release](./release.md) — release checklist, changelog, and distribution packaging.
 - [Deployment](./deployment.md) — PostgreSQL bootstrap, HTTPS routing, and enterprise sign-in acceptance.
+- [WearBase v0.2 安全与运营规格](./specs/wf-2026-12-10-001-spec.md) — 企业登录渠道、操作二次验证、审计与两层限流。
 
 ## Reference
 
 - [AGENTS.md](../AGENTS.md) — agent guide with code style, security, and testing rules.
+- [Issue tracker](./agents/issue-tracker.md) — GitHub workflow, ticket dependencies, and `rgf` commands.
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — how to contribute.
 - [SECURITY.md](../SECURITY.md) — security policy and vulnerability reporting.

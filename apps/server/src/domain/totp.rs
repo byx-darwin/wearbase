@@ -21,7 +21,7 @@ const ALGORITHM: &str = "SHA1";
 /// Number of decimal digits in a TOTP code.
 const DIGITS: u32 = 6;
 /// Time step length in seconds.
-const PERIOD_SECONDS: i64 = 30;
+pub(crate) const PERIOD_SECONDS: i64 = 30;
 /// Number of neighbouring steps accepted on either side of the current step.
 const STEP_TOLERANCE: i64 = 1;
 

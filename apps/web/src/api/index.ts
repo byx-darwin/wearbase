@@ -2,6 +2,8 @@ import { request } from "./client";
 import { ApiError } from "./errors";
 import type {
   Application,
+  ListEventsRequest,
+  ListEventsResponse,
   ApplyRequest,
   ApplyResponse,
   AssignRoleRequest,
@@ -28,12 +30,21 @@ import type {
   SetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
+  ListStepUpPoliciesResponse,
+  GetRateLimitRuleRequest,
+  ListRateLimitRulesResponse,
+  RateLimitRuleItem,
+  SetRateLimitRuleRequest,
+  SetStepUpPolicyRequest,
+  StepUpPolicyItem,
+  VerifyStepUpRequest,
+  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 } from "./types";
 
 // 请求/响应类型由 src/generated/（契约/Rust 唯一写入，生成器 proto/gen-web-types.mjs）
-// 派生，全部 14 个接口的方法参数与返回类型直接消费派生请求/响应消息；可省略字段由
+// 派生，各接口的方法参数与返回类型直接消费派生请求/响应消息；可省略字段由
 // 映射层显式处理。`manual` 逐请求标记用户显式操作（重试/查询/提交/退出），绕过自动
 // 请求的限流门控，绝不共享跨 await 的手动作用域。
 
@@ -43,6 +54,56 @@ interface ManualOptions {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAuditId(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{0,18}$/.test(value);
+}
+
+function isAuditEvent(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  const { eventId, requestId, actorUserId, method, occurredAt, outcome, businessCode } = value;
+  return isAuditId(eventId) && typeof requestId === "string" &&
+    /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
+    (actorUserId === undefined || typeof actorUserId === "string") &&
+    (method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
+      method === "AUDIT_METHOD_SET_STEP_UP_POLICY") &&
+    typeof occurredAt === "string" && Number.isFinite(Date.parse(occurredAt)) &&
+    ((outcome === "AUDIT_OUTCOME_SUCCEEDED" && businessCode === 200) ||
+      (outcome === "AUDIT_OUTCOME_REJECTED" && typeof businessCode === "number" &&
+        Number.isInteger(businessCode) && businessCode >= 40000));
+}
+
+function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
+  return isObject(value) &&
+    (value.operation === "ASSIGN_ROLE" || value.operation === "SET_ROLE_PERMISSIONS") &&
+    typeof value.required === "boolean" && typeof value.ttlSeconds === "number" &&
+    Number.isInteger(value.ttlSeconds) && value.ttlSeconds >= 30 && value.ttlSeconds <= 600 &&
+    typeof value.revision === "string" && /^[1-9]\d{0,18}$/.test(value.revision);
+}
+
+function isRateLimitRule(value: unknown): value is RateLimitRuleItem {
+  if (!isObject(value)) return false;
+  const { endpoint, userId, maxRequests, windowSeconds, revision, inherited } = value;
+  if (typeof inherited !== "boolean" || typeof revision !== "string" || !/^(0|[1-9]\d{0,18})$/.test(revision)) {
+    return false;
+  }
+  const personal = userId !== undefined;
+  if (personal) {
+    if (typeof userId !== "string" || userId.length === 0 || userId.length > 510 ||
+        [...userId].length > 255 || /\p{Cc}/u.test(userId) || endpoint !== "") return false;
+    if (inherited) return maxRequests === 0 && windowSeconds === 0;
+  } else if (typeof endpoint !== "string" || endpoint.length > 128 || !/^[A-Za-z]+Service\/[A-Za-z]+$/.test(endpoint)) {
+    return false;
+  }
+  return Number.isInteger(maxRequests) && typeof maxRequests === "number" && maxRequests >= (inherited ? 0 : 1) &&
+    maxRequests <= (inherited ? 0xffffffff : 1_000_000) &&
+    Number.isInteger(windowSeconds) && typeof windowSeconds === "number" && windowSeconds >= 1 &&
+    windowSeconds <= (inherited ? 0xffffffff : 3600);
+}
+
+function isMatchingRule(value: unknown, target: GetRateLimitRuleRequest): value is RateLimitRuleItem {
+  return isRateLimitRule(value) && value.endpoint === target.endpoint && value.userId === target.userId;
 }
 
 function invalidResponse(): ApiError {
@@ -381,11 +442,101 @@ export const api = {
     });
   },
 
-  setRolePermissions(params: SetRolePermissionsRequest): Promise<SetRolePermissionsResponse> {
+  setRolePermissions(params: Omit<SetRolePermissionsRequest, "stepUpToken"> & { stepUpToken?: string }): Promise<SetRolePermissionsResponse> {
     return request<SetRolePermissionsResponse>("/IamService/SetRolePermissions", {
       body: params,
       manual: true,
       validate: assertSetRolePermissionsResponse,
+    });
+  },
+
+  listAuditEvents(params: ListEventsRequest, options: ManualOptions = {}): Promise<ListEventsResponse> {
+    return request<ListEventsResponse>("/AuditService/ListEvents", {
+      body: params,
+      manual: options.manual === true,
+      validate: (data) => {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length > 100 ||
+            !data.items.every(isAuditEvent) ||
+            (data.nextBeforeEventId !== undefined && !isAuditId(data.nextBeforeEventId))) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  listRateLimitRules(options: ManualOptions = {}): Promise<ListRateLimitRulesResponse> {
+    return request<ListRateLimitRulesResponse>("/RateLimitService/ListRules", {
+      body: {}, manual: options.manual, csrf: false,
+      validate(data) {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length === 0 || data.items.length > 256 ||
+            !data.items.every(isRateLimitRule) || data.items.some((item) => item.userId !== undefined) ||
+            new Set(data.items.map((item) => item.endpoint)).size !== data.items.length) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  getRateLimitRule(params: GetRateLimitRuleRequest, options: ManualOptions = {}): Promise<RateLimitRuleItem> {
+    return request<RateLimitRuleItem>("/RateLimitService/GetRule", {
+      body: params, manual: options.manual, csrf: false,
+      validate(data) {
+        if (!isMatchingRule(data, params)) throw invalidResponse();
+      },
+    });
+  },
+
+  setRateLimitRule(params: Omit<SetRateLimitRuleRequest, "userId"> & { userId?: string }): Promise<RateLimitRuleItem> {
+    return request<RateLimitRuleItem>("/RateLimitService/SetRule", {
+      body: params, manual: true,
+      validate(data) {
+        if (!isMatchingRule(data, { endpoint: params.endpoint, userId: params.userId }) || data.inherited !== params.resetToDefault ||
+            data.revision === params.expectedRevision) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  listStepUpPolicies(options: ManualOptions = {}): Promise<ListStepUpPoliciesResponse> {
+    return request<ListStepUpPoliciesResponse>("/SecurityService/ListStepUpPolicies", {
+      body: {},
+      manual: options.manual === true,
+      validate: (data) => {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length !== 2 ||
+            !data.items.every(isStepUpPolicy) || new Set(data.items.map((item) => item.operation)).size !== 2) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  setStepUpPolicy(params: SetStepUpPolicyRequest): Promise<StepUpPolicyItem> {
+    return request<StepUpPolicyItem>("/SecurityService/SetStepUpPolicy", {
+      body: params,
+      manual: true,
+      validate: (data) => {
+        if (!isStepUpPolicy(data) || data.operation !== params.operation) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  verifyStepUp(params: { code: string } & (
+    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never } |
+    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never }
+  )): Promise<VerifyStepUpResponse> {
+    return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {
+      body: params,
+      manual: true,
+      validate: (data) => {
+        if (!isObject(data) || typeof data.stepUpToken !== "string" ||
+            !/^[\da-f]{32}$/.test(data.stepUpToken) || typeof data.expiresAt !== "string" ||
+            !Number.isFinite(Date.parse(data.expiresAt))) {
+          throw invalidResponse();
+        }
+      },
     });
   },
 

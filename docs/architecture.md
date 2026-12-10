@@ -36,13 +36,35 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 | 应用装配、路由组、启动参数 | [app.rs](../apps/server/src/app.rs)、[routes/mod.rs](../apps/server/src/routes/mod.rs)、[console.rs](../apps/server/src/console.rs) | [application_routes.rs](../apps/server/tests/application_routes.rs)、[smoke.py](../apps/server/tests/smoke.py) |
 | JSON 接口、HTTP 状态、浏览器 Cookie | [routes/api.rs](../apps/server/src/routes/api.rs)、[http/handlers/api.rs](../apps/server/src/http/handlers/api.rs)、[Web API 客户端](../apps/web/src/api/client.ts) | [admin_api.py](../apps/server/tests/admin_api.py) |
 | 二进制 Protobuf 接口、错误和元数据 | [routes/pb.rs](../apps/server/src/routes/pb.rs)、[http/handlers/pb_http.rs](../apps/server/src/http/handlers/pb_http.rs)、[pb_transport.rs](../apps/server/src/pb_transport.rs) | [pb_api.py](../apps/server/tests/pb_api.py)、[pb_replay.rs](../apps/server/tests/pb_replay.rs) |
-| 企业微信登录、准入审批、权限、TOTP | [service](../apps/server/src/service) 下的 `auth.rs`、`access.rs`、`iam.rs` 和 [domain](../apps/server/src/domain) | [access_flow.rs](../apps/server/tests/access_flow.rs)、对应的 HTTP/PB 测试 |
+| 企业登录、准入审批、权限、TOTP | [service](../apps/server/src/service) 下的 `auth.rs`、`access.rs`、`iam.rs`、`security.rs` 和 [domain](../apps/server/src/domain) | [access_flow.rs](../apps/server/tests/access_flow.rs)、对应的 HTTP/PB 测试 |
 | 持久化、事务和短期认证状态 | [store.rs](../apps/server/src/store.rs)、[sql_store.rs](../apps/server/src/sql_store.rs)、[short_term.rs](../apps/server/src/short_term.rs)、[业务迁移](../database/migrations) | [pg_concurrency.py](../apps/server/tests/pg_concurrency.py)、相关 Rust 测试 |
 | 请求或响应字段、共享服务定义 | [Proto 源文件](../proto/wearbase/admin/v1)、[Rust 生成配置](../apps/server/build.rs)、[Web 生成命令](../apps/web/package.json) | 两端契约、生成漂移及调用测试 |
 
 - JSON 路由交给 Laravel 的 `api` 组添加 `/api` 前缀。Protobuf 声明完整的 `/pb` 路径，并通过自身的传输检查进入服务层。`/session` 属于 Laravel 的 `web` 组，演示框架会话。WearBase 后台登录和会话由后台处理函数及共享认证服务负责。
 - 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
 - 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
+
+角色分配和角色权限变更默认要求 TOTP，差异预览由原有的业务确认配置管理。拥有 `security:policy:manage` 的会话可通过 `SecurityService.ListStepUpPolicies` 和 `SetStepUpPolicy` 读取和保存每项策略，默认有效期为 120 秒，可设为 30 至 600 秒。数据库迁移向内置管理员角色授予此权限并推进角色版本。内置管理员保留此权限，以便在分配策略管理角色后仍可管理策略。
+
+`SecurityService.VerifyStepUp` 校验已绑定的验证器，签发绑定会话、目标、变更内容、目标版本和策略版本的单次票据。两项 IAM 写入在同一个事务中复查当前权限和策略，并消费所需的票据及差异确认凭据。更新策略会使该操作的旧票据失效。登录和逐笔验证共用 TOTP 的已使用时间步。
+
+## 敏感操作审计
+
+角色分配、角色权限变更及策略保存使用服务端生成的 `X-Request-Id`。操作成功与审计记录在同一个 PostgreSQL 事务中提交。通过限流检查后的业务拒绝会记录请求 ID、已验证的操作者、操作、时间和业务码，首次差异预览属于确认流程。提交失效确认凭据时，即使接口返回新预览，仍记录本次拒绝。记录只存这些元数据。
+
+`AuditService.ListEvents` 供具备 `audit:read` 的会话查询，支持关联 ID、操作者 ID、操作、结果、RFC 3339 时间范围以及游标分页。时间范围包括开始、不包括结束。迁移授予内置管理员审计读取权限并递增角色版本，授权其他角色需要操作者本身拥有审计权限。
+
+审计默认保留 90 天。可通过 `AUDIT_RETENTION_DAYS` 配置 1 至 365 天。查询按保留期过滤，PostgreSQL 模式的 Laravel 调度器每日运行 `audit:prune` 删除过期记录。部署可由现有调度进程运行 `schedule:run` 或 `schedule:work`，也可用服务器二进制执行 `audit:prune`。升级时先运行数据库迁移。
+
+## 接口和个人限流
+
+拥有 `rate-limit:manage` 的运营管理员可在「限流配置」查看、保存或恢复接口额度。服务端按已注册的 RPC 名称识别接口。JSON 和 Protobuf 共用计数，JSON 的 `GET /api/admin/v1/session` 对应 `AuthService/GetSession`。已登录、未登录和鉴权失败的请求都计入实际调用的接口。
+
+旧配置 `RATE_LIMIT` 和 `RATE_WINDOW_SECONDS` 作为每个接口的部署默认值，未设置时为每 60 秒 100 次。升级前核对取值，`RATE_LIMIT` 接受 0 至 4,294,967,295，`RATE_WINDOW_SECONDS` 接受 1 至 4,294,967,295。无效配置会使启动报错。迁移后，每个接口独立计算。管理员可覆盖为每窗口 1 至 1,000,000 次，窗口为 1 至 3,600 秒。规则写入 PostgreSQL 并校验版本。迁移授予内置管理员管理限流的权限，并推进其角色版本。已有客户端提交角色修改时可以省略这项新增权限，服务端会为内置管理员保留。更新或恢复默认后，该接口从新规则版本的窗口重新计数。
+
+多实例部署须共用 PostgreSQL、Redis、`RATE_LIMIT_NAMESPACE` 及相同的部署默认值。Redis 以自身时钟对齐固定窗口，在同一次原子操作中检查和增加计数。升级时先应用数据库迁移，再统一更新同一部署的服务实例。默认每个用户无个人额度。运营管理员可在「限流配置 → 个人额度」按用户 ID 查询、设置或移除个人额度。个人和接口规则共用 `RateLimitService.GetRule`、`SetRule`，每次选择一个目标。规则配置存入 `admin_personal_limits`，移除后保留版本。个人额度只按未过期且存在的服务端会话关联用户计算，同一用户的多个会话共用跨接口计数。携带会话 Cookie 且被浏览器 Fetch Metadata 明确标为跨源的请求只计接口额度，并在进入会话业务前被拒绝。没有该元数据的旧客户端继续按原会话规则处理。
+
+Redis 在同一次脚本中读取两个窗口，通过两层检查才扣减。任一层不足时不扣减另一层。JSON 和 Protobuf 超限均返回 `42901`、`Retry-After` 和作用域 `ENDPOINT`、`PERSONAL` 或 `BOTH`。两层都超限时返回较长的剩余等待时间。Web 按作用域显示提示，个人等待状态随当前失败请求保留。
 
 ## 本地验证
 

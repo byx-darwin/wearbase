@@ -1,5 +1,7 @@
 import { http, HttpResponse } from "msw";
+import type { AuditMethod, GetRateLimitRuleRequest, ListEventsRequest, RateLimitRuleItem, SetRateLimitRuleRequest } from "../api/types";
 import { ApiError } from "../api/errors";
+import { ADMIN_ENDPOINTS } from "../generated";
 import {
   CSRF_COOKIE,
   CSRF_VALUE,
@@ -14,6 +16,7 @@ import {
   sessionFromCookies,
   type MockApplication,
   type MockState,
+  type MockStepUpOperation,
   type PendingConfirmation,
   type Scenario,
 } from "./state";
@@ -28,6 +31,9 @@ export const PERMISSION_DICTIONARY = [
   { code: "permission:read", name: "查看权限" },
   { code: "role:permission:write", name: "修改角色权限" },
   { code: "user:role:assign", name: "分配角色" },
+  { code: "security:policy:manage", name: "管理二次验证策略" },
+  { code: "audit:read", name: "读取审计记录" },
+  { code: "rate-limit:manage", name: "管理限流配置" },
 ];
 
 export function resetMock(): void {
@@ -48,6 +54,50 @@ export function mockStateSnapshot(): unknown {
     challenges: state.challenges,
     scenario,
   };
+}
+
+function normalizedPermissions(roleId: string, permissions: string[]): string[] {
+  const values = new Set(permissions);
+  if (roleId === "admin") values.add("rate-limit:manage");
+  return [...values].sort();
+}
+
+function canChangeRestrictedPermissions(roleId: string, operator: string[], before: string[], after: string[]): boolean {
+  return ["security:policy:manage", "audit:read", "rate-limit:manage"].every((permission) => {
+    const requested = after.includes(permission);
+    return (roleId !== "admin" || requested) &&
+      (operator.includes(permission) || before.includes(permission) === requested);
+  });
+}
+
+async function auditMutation(method: AuditMethod, request: Request, cookies: Record<string, string>, run: () => Promise<Response>) {
+  const actorUserId = sessionFromCookies(state, cookies)?.userId;
+  const { confirmationToken } = await readBody<{ confirmationToken?: string }>(request.clone());
+  const response = await run();
+  const requestId = response.headers.get("X-Request-Id");
+  if (!requestId || response.status >= 500 || response.status === 429) return response;
+  const { code } = await response.clone().json() as { code: number };
+  if (code !== 40901 || confirmationToken) {
+    state.auditEvents.push({
+      eventId: String(state.auditEvents.length + 1),
+      requestId, actorUserId, method, occurredAt: new Date().toISOString(),
+      outcome: response.ok ? "AUDIT_OUTCOME_SUCCEEDED" : "AUDIT_OUTCOME_REJECTED",
+      businessCode: code,
+    });
+  }
+  return response;
+}
+
+function consumeStepUp(operation: MockStepUpOperation, sessionId: string, change: string, token?: string): boolean {
+  const policy = state.stepUpPolicies[operation];
+  if (!policy.required) return true;
+  const grant = token ? state.stepUps[token] : undefined;
+  if (!token || !grant || grant.sessionId !== sessionId || grant.operation !== operation ||
+      grant.change !== change || grant.policyRevision !== policy.revision || grant.expiresAt <= Date.now()) {
+    return false;
+  }
+  delete state.stepUps[token];
+  return true;
 }
 
 function nextRequestId(): string {
@@ -105,6 +155,7 @@ function scenarioGuard(): Response | null {
 }
 
 interface AuthedContext {
+  sessionId: string;
   userId: string;
   permissions: string[];
 }
@@ -121,7 +172,7 @@ function requireSession(
   if (permission && !permissions.includes(permission)) {
     return errorJson(403, 40302, "permission_denied");
   }
-  return { userId: session.userId, permissions };
+  return { sessionId: session.sessionId, userId: session.userId, permissions };
 }
 
 function sessionData(userId: string): {
@@ -183,7 +234,99 @@ function paginate<T>(
   return { items: page, nextPageToken: next };
 }
 
+function quotaKey(endpoint: string, userId?: string): string {
+  return userId === undefined ? `endpoint:${endpoint}` : `user:${userId}`;
+}
+
+function readQuota(endpoint: string, userId?: string): RateLimitRuleItem {
+  return state.rateLimitRules.get(quotaKey(endpoint, userId)) ?? {
+    endpoint, userId, maxRequests: userId === undefined ? 100 : 0,
+    windowSeconds: userId === undefined ? 60 : 0, revision: "0", inherited: true,
+  };
+}
+
+function checkQuota(bucketKey: string, now: number) {
+  const rule = state.rateLimitRules.get(bucketKey);
+  if (!rule || rule.inherited) return null;
+  const elapsed = now % rule.windowSeconds;
+  const window = now - elapsed;
+  const previous = state.rateLimitCounts.get(bucketKey);
+  const count = previous?.window === window ? previous.count : 0;
+  const wait = count >= rule.maxRequests ? rule.windowSeconds - elapsed : 0;
+  return { bucketKey, window, count, wait };
+}
+
+function validateQuotaTarget(endpoint: string, userId?: string): Response | null {
+  const valid = userId === undefined
+    ? ADMIN_ENDPOINTS.some((name) => name === endpoint)
+    : !endpoint && typeof userId === "string" && userId.length > 0 && userId.length <= 510;
+  if (!valid) return errorJson(400, 40001, "invalid_field");
+  return userId === undefined || Object.prototype.hasOwnProperty.call(state.users, userId) ? null : errorJson(404, 40401, "not_found");
+}
+
 export const handlers = [
+  http.all("/api/admin/v1/*", ({ request, cookies }) => {
+    const path = new URL(request.url).pathname.slice("/api/admin/v1/".length);
+    const endpoint = path === "session" ? "AuthService/GetSession" : path;
+    const session = sessionFromCookies(state, cookies);
+    const now = Math.floor(Date.now() / 1000);
+    const shared = checkQuota(quotaKey(endpoint), now);
+    const personal = session ? checkQuota(quotaKey("", session.userId), now) : null;
+    const retryAfterSeconds = Math.max(shared?.wait ?? 0, personal?.wait ?? 0);
+    if (retryAfterSeconds > 0) {
+      const scope = shared?.wait ? (personal?.wait ? "BOTH" : "ENDPOINT") : "PERSONAL";
+      return errorJson(429, 42901, "rate_limited", { retryAfterSeconds, scope }, {
+        "Retry-After": String(retryAfterSeconds),
+      });
+    }
+    for (const bucket of [shared, personal]) {
+      if (bucket) state.rateLimitCounts.set(bucket.bucketKey, { window: bucket.window, count: bucket.count + 1 });
+    }
+  }),
+
+  http.post("/api/admin/v1/RateLimitService/ListRules", ({ cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "rate-limit:manage");
+    return auth instanceof HttpResponse ? auth : okJson({ items: ADMIN_ENDPOINTS.map((endpoint) => readQuota(endpoint)) });
+  }),
+
+  http.post("/api/admin/v1/RateLimitService/GetRule", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "rate-limit:manage");
+    if (!("sessionId" in auth)) return auth;
+    const { endpoint = "", userId } = await readBody<GetRateLimitRuleRequest>(request);
+    return validateQuotaTarget(endpoint, userId) ?? okJson(readQuota(endpoint, userId));
+  }),
+
+  http.post("/api/admin/v1/RateLimitService/SetRule", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "rate-limit:manage");
+    if (!("sessionId" in auth)) return auth;
+    const { endpoint = "", userId, maxRequests = 0, windowSeconds = 0, expectedRevision, resetToDefault } =
+      await readBody<SetRateLimitRuleRequest>(request);
+    const invalid = validateQuotaTarget(endpoint, userId);
+    if (invalid) return invalid;
+    const customValid = Number.isInteger(maxRequests) && maxRequests >= 1 && maxRequests <= 1_000_000 &&
+      Number.isInteger(windowSeconds) && windowSeconds >= 1 && windowSeconds <= 3600;
+    if (resetToDefault ? maxRequests !== 0 || windowSeconds !== 0 : !customValid) {
+      return errorJson(400, 40001, "invalid_field");
+    }
+    const current = readQuota(endpoint, userId);
+    if (expectedRevision !== current.revision) return errorJson(409, 40902, "revision_conflict");
+    const updated: RateLimitRuleItem = {
+      endpoint, userId, maxRequests: resetToDefault ? (userId === undefined ? 100 : 0) : maxRequests,
+      windowSeconds: resetToDefault ? (userId === undefined ? 60 : 0) : windowSeconds,
+      inherited: resetToDefault === true, revision: String(Number(current.revision) + 1),
+    };
+    const key = quotaKey(endpoint, userId);
+    state.rateLimitRules.set(key, updated);
+    state.rateLimitCounts.delete(key);
+    return okJson(updated);
+  }),
+
   http.post("/api/admin/v1/AuthService/StartLogin", async ({ request }) => {
     const guard = scenarioGuard();
     if (guard) {
@@ -530,108 +673,202 @@ export const handlers = [
     return okJson(paginate(PERMISSION_DICTIONARY, body.pageSize, body.pageToken));
   }),
 
-  http.post("/api/admin/v1/IamService/SetRolePermissions", async ({ request, cookies }) => {
-    const guard = scenarioGuard();
-    if (guard) {
-      return guard;
-    }
-    const body = await readBody<{
-      roleId?: string;
-      permissions?: string[];
-      expectedRevision?: string;
-      confirmationToken?: string;
-    }>(request);
-    const auth = requireSession(cookies, "role:permission:write");
-    if (auth instanceof HttpResponse) {
-      return auth;
-    }
-    const role = state.roles[body.roleId ?? ""];
-    if (!role) {
-      return errorJson(404, 40401, "not_found");
-    }
-    if (body.expectedRevision && body.expectedRevision !== String(role.revision)) {
-      return errorJson(409, 40902, "revision_conflict");
-    }
-    const nextPermissions = [...(body.permissions ?? [])].sort();
-    if (body.confirmationToken) {
-      const pending = state.pendingConfirmations[body.confirmationToken];
-      if (!pending || pending.method !== "SetRolePermissions" || pending.target !== role.roleId) {
+  http.post("/api/admin/v1/IamService/SetRolePermissions", ({ request, cookies }) =>
+    auditMutation("AUDIT_METHOD_SET_ROLE_PERMISSIONS", request, cookies, async () => {
+      const guard = scenarioGuard();
+      if (guard) return guard;
+      const body = await readBody<{
+        roleId?: string; permissions?: string[]; expectedRevision?: string;
+        confirmationToken?: string; stepUpToken?: string;
+      }>(request);
+      const auth = requireSession(cookies, "role:permission:write");
+      if (!("sessionId" in auth)) return auth;
+      const role = state.roles[body.roleId ?? ""];
+      if (!role) return errorJson(404, 40401, "not_found");
+      if (body.expectedRevision !== String(role.revision)) return errorJson(409, 40902, "revision_conflict");
+      const nextPermissions = normalizedPermissions(role.roleId, body.permissions ?? []);
+      if (!canChangeRestrictedPermissions(role.roleId, auth.permissions, role.permissions, nextPermissions)) {
+        return errorJson(403, 40302, "permission_denied");
+      }
+      const pending = state.pendingConfirmations[body.confirmationToken ?? ""];
+      if (!pending || pending.method !== "SetRolePermissions" || pending.target !== role.roleId ||
+          pending.revision !== role.revision || Date.parse(pending.expiresAt) <= Date.now() ||
+          JSON.stringify(pending.payload.permissions) !== JSON.stringify(nextPermissions)) {
         return confirmation(
-          "SetRolePermissions",
-          role.roleId,
-          role.revision,
-          { permissions: nextPermissions },
-          { permissions: [...role.permissions] },
-          { permissions: nextPermissions },
+          "SetRolePermissions", role.roleId, role.revision, { permissions: nextPermissions },
+          { permissions: [...role.permissions] }, { permissions: nextPermissions },
         );
       }
-      delete state.pendingConfirmations[body.confirmationToken];
-    } else {
-      return confirmation(
-        "SetRolePermissions",
-        role.roleId,
-        role.revision,
-        { permissions: nextPermissions },
-        { permissions: [...role.permissions] },
-        { permissions: nextPermissions },
-      );
-    }
-    role.permissions = nextPermissions;
-    role.revision += 1;
-    return okJson({ revision: String(role.revision), permissions: [...role.permissions] });
+      const change = JSON.stringify([role.roleId, role.revision, nextPermissions]);
+      if (!consumeStepUp("SET_ROLE_PERMISSIONS", auth.sessionId, change, body.stepUpToken)) {
+        return errorJson(403, 40303, "step_up_required");
+      }
+      delete state.pendingConfirmations[pending.token];
+      role.permissions = nextPermissions;
+      role.revision += 1;
+      return okJson({ revision: String(role.revision), permissions: [...role.permissions] });
+    })),
+
+  http.post("/api/admin/v1/AuditService/ListEvents", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "audit:read");
+    if (!("sessionId" in auth)) return auth;
+    const filters = await readBody<Partial<ListEventsRequest>>(request);
+    const limit = filters.pageSize || 30;
+    const events = state.auditEvents.filter((event) =>
+      (!filters.requestId || filters.requestId === event.requestId) &&
+      (filters.actorUserId === undefined || filters.actorUserId === (event.actorUserId ?? "")) &&
+      (!filters.method || filters.method === "AUDIT_METHOD_UNSPECIFIED" || filters.method === event.method) &&
+      (!filters.outcome || filters.outcome === "AUDIT_OUTCOME_UNSPECIFIED" || filters.outcome === event.outcome) &&
+      (!filters.fromTime || Date.parse(event.occurredAt) >= Date.parse(filters.fromTime)) &&
+      (!filters.toTime || Date.parse(event.occurredAt) < Date.parse(filters.toTime)) &&
+      (!filters.beforeEventId || Number(event.eventId) < Number(filters.beforeEventId))
+    ).reverse();
+    const items = events.slice(0, limit);
+    return okJson({ items, nextBeforeEventId: events.length > limit ? items.at(-1)?.eventId : undefined });
   }),
 
-  http.post("/api/admin/v1/IamService/AssignRole", async ({ request, cookies }) => {
+  http.post("/api/admin/v1/SecurityService/ListStepUpPolicies", ({ cookies }) => {
     const guard = scenarioGuard();
-    if (guard) {
-      return guard;
-    }
-    const body = await readBody<{
-      userId?: string;
-      roleId?: string;
-      expectedRevision?: string;
-      confirmationToken?: string;
-    }>(request);
-    const auth = requireSession(cookies, "user:role:assign");
-    if (auth instanceof HttpResponse) {
-      return auth;
-    }
-    const user = state.users[body.userId ?? ""];
-    const role = state.roles[body.roleId ?? ""];
-    if (!user || !role) {
-      return errorJson(404, 40401, "not_found");
-    }
-    if (body.expectedRevision && body.expectedRevision !== String(user.revision)) {
-      return errorJson(409, 40902, "revision_conflict");
-    }
-    const before = [...user.roleIds];
-    const after = before.includes(role.roleId) ? before : [...before, role.roleId];
-    if (!body.confirmationToken) {
-      return confirmation(
-        "AssignRole",
-        user.userId,
-        user.revision,
-        { roleId: role.roleId },
-        { roleIds: before },
-        { roleIds: after },
-      );
-    }
-    const pending = state.pendingConfirmations[body.confirmationToken];
-    if (!pending || pending.method !== "AssignRole" || pending.target !== user.userId) {
-      return confirmation(
-        "AssignRole",
-        user.userId,
-        user.revision,
-        { roleId: role.roleId },
-        { roleIds: before },
-        { roleIds: after },
-      );
-    }
-    delete state.pendingConfirmations[body.confirmationToken];
-    user.roleIds = after;
-    user.revision += 1;
-    return okJson({ revision: String(user.revision), roleIds: [...user.roleIds] });
+    if (guard) return guard;
+    const auth = requireSession(cookies, "security:policy:manage");
+    return auth instanceof HttpResponse ? auth : okJson({ items: Object.values(state.stepUpPolicies) });
   }),
+
+  http.post("/api/admin/v1/SecurityService/SetStepUpPolicy", ({ request, cookies }) =>
+    auditMutation("AUDIT_METHOD_SET_STEP_UP_POLICY", request, cookies, async () => {
+      const guard = scenarioGuard();
+      if (guard) return guard;
+      const auth = requireSession(cookies, "security:policy:manage");
+      if (!("sessionId" in auth)) return auth;
+      const body = await readBody<{
+        operation?: string; required?: boolean; ttlSeconds?: number; expectedRevision?: string;
+      }>(request);
+      const { operation, required, ttlSeconds, expectedRevision } = body;
+      if ((operation !== "ASSIGN_ROLE" && operation !== "SET_ROLE_PERMISSIONS") ||
+          typeof required !== "boolean" || typeof ttlSeconds !== "number" ||
+          !Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > 600) {
+        return errorJson(400, 40001, "invalid_field");
+      }
+      const current = state.stepUpPolicies[operation];
+      if (expectedRevision !== current.revision) return errorJson(409, 40902, "revision_conflict");
+      const updated: MockState["stepUpPolicies"][MockStepUpOperation] = { operation, required, ttlSeconds, revision: String(Number(current.revision) + 1) };
+      state.stepUpPolicies[operation] = updated;
+      return okJson(updated);
+    })),
+
+  http.post("/api/admin/v1/SecurityService/VerifyStepUp", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const body = await readBody<{
+      code?: string;
+      assignRole?: { userId: string; roleId: string; expectedRevision: string };
+      setRolePermissions?: { roleId: string; permissions: string[]; expectedRevision: string };
+    }>(request);
+    const { assignRole, setRolePermissions } = body;
+    if (!!assignRole === !!setRolePermissions) return errorJson(400, 40001, "invalid_field");
+    const operation = assignRole ? "ASSIGN_ROLE" : "SET_ROLE_PERMISSIONS";
+    const auth = requireSession(cookies, assignRole ? "user:role:assign" : "role:permission:write");
+    if (!("sessionId" in auth)) return auth;
+    const role = state.roles[assignRole?.roleId ?? setRolePermissions?.roleId ?? ""];
+    if (!role) return errorJson(404, 40401, "not_found");
+    let change: string;
+    if (assignRole) {
+      const user = state.users[assignRole.userId];
+      if (!user) return errorJson(404, 40401, "not_found");
+      if (assignRole.expectedRevision !== String(user.revision)) return errorJson(409, 40902, "revision_conflict");
+      if (!role.permissions.every((permission) => auth.permissions.includes(permission))) {
+        return errorJson(403, 40302, "permission_denied");
+      }
+      change = JSON.stringify([user.userId, role.roleId, user.revision]);
+    } else if (setRolePermissions) {
+      if (setRolePermissions.expectedRevision !== String(role.revision)) return errorJson(409, 40902, "revision_conflict");
+      const permissions = normalizedPermissions(role.roleId, setRolePermissions.permissions);
+      if (!canChangeRestrictedPermissions(role.roleId, auth.permissions, role.permissions, permissions)) {
+        return errorJson(403, 40302, "permission_denied");
+      }
+      change = JSON.stringify([role.roleId, role.revision, permissions]);
+    } else {
+      return errorJson(400, 40001, "invalid_field");
+    }
+    const policy = state.stepUpPolicies[operation];
+    if (!policy.required) return errorJson(400, 40001, "invalid_field", {
+      fields: [{ field: "operation", reason: "step_up_disabled" }],
+    });
+    if (body.code !== VALID_TOTP_CODE || !state.users[auth.userId]?.totpBound) {
+      return errorJson(401, 40104, "invalid_totp_code");
+    }
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const expiresAt = Date.now() + policy.ttlSeconds * 1000;
+    state.stepUps[token] = {
+      sessionId: auth.sessionId, operation, change, expiresAt, policyRevision: policy.revision,
+    };
+    return okJson({ stepUpToken: token, expiresAt: new Date(expiresAt).toISOString() });
+  }),
+
+  http.post("/api/admin/v1/IamService/AssignRole", ({ request, cookies }) =>
+    auditMutation("AUDIT_METHOD_ASSIGN_ROLE", request, cookies, async () => {
+      const guard = scenarioGuard();
+      if (guard) {
+        return guard;
+      }
+      const body = await readBody<{
+        userId?: string;
+        roleId?: string;
+        expectedRevision?: string;
+        confirmationToken?: string;
+        stepUpToken?: string;
+      }>(request);
+      const auth = requireSession(cookies, "user:role:assign");
+      if (!("sessionId" in auth)) {
+        return auth;
+      }
+      const user = state.users[body.userId ?? ""];
+      const role = state.roles[body.roleId ?? ""];
+      if (!user || !role) {
+        return errorJson(404, 40401, "not_found");
+      }
+      if (body.expectedRevision && body.expectedRevision !== String(user.revision)) {
+        return errorJson(409, 40902, "revision_conflict");
+      }
+      if (!role.permissions.every((permission) => auth.permissions.includes(permission))) {
+        return errorJson(403, 40302, "permission_denied");
+      }
+      const before = [...user.roleIds];
+      const after = before.includes(role.roleId) ? before : [...before, role.roleId];
+      if (!body.confirmationToken) {
+        return confirmation(
+          "AssignRole",
+          user.userId,
+          user.revision,
+          { roleId: role.roleId },
+          { roleIds: before },
+          { roleIds: after },
+        );
+      }
+      const pending = state.pendingConfirmations[body.confirmationToken];
+      if (!pending || pending.method !== "AssignRole" || pending.target !== user.userId ||
+          pending.revision !== user.revision || pending.payload.roleId !== role.roleId) {
+        return confirmation(
+          "AssignRole",
+          user.userId,
+          user.revision,
+          { roleId: role.roleId },
+          { roleIds: before },
+          { roleIds: after },
+        );
+      }
+      const change = JSON.stringify([user.userId, role.roleId, user.revision]);
+      if (!consumeStepUp("ASSIGN_ROLE", auth.sessionId, change, body.stepUpToken)) {
+        return errorJson(403, 40303, "step_up_required");
+      }
+      delete state.pendingConfirmations[body.confirmationToken];
+      user.roleIds = after;
+      user.revision += 1;
+      return okJson({ revision: String(user.revision), roleIds: [...user.roleIds] });
+    })),
 ];
 
 // 便于浏览器（dev）通过 console 或 evaluate 脚本切换场景。

@@ -1,15 +1,34 @@
+import { useEffect, useState } from "react";
+import type { ApiError } from "../api/errors";
+import { currentRateLimitState } from "../api/ratelimitGate";
 import { useRateLimit } from "../auth/ratelimit";
 import { Alert } from "./Alert";
 import { Button } from "./Button";
 
-/** 429 限流提示（由全局 RateLimitProvider 驱动：共享截止时间与手动重试策略）。 */
-export function RateLimitNotice({ onRetry }: { onRetry?: () => void }) {
-  const { blocked, retryAfterSeconds, remaining } = useRateLimit();
-  const hasWait = retryAfterSeconds !== undefined;
+/** 429 提示使用发包门控所持的截止时间。 */
+export function RateLimitNotice({ onRetry, error }: { onRetry?: () => void; error?: ApiError }) {
+  const global = useRateLimit();
+  const [now, setNow] = useState(Date.now);
+  const path = error?.rateLimitPath;
+  const scoped = path === undefined ? null : currentRateLimitState(now, path);
+  const targetDeadline = scoped?.retryUntil ?? error?.personalRetryUntil;
+  const deadline = targetDeadline !== undefined && targetDeadline > now ? targetDeadline : undefined;
+
+  useEffect(() => {
+    if (deadline === undefined) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(1000, Math.max(0, deadline - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [deadline, now]);
+
+  const scope = error?.rateLimitScope();
+  const scopedWait = deadline === undefined ? 0 : Math.max(0, Math.ceil((deadline - now) / 1000));
+  const remaining = Math.max(global.remaining, scopedWait);
+  const blocked = global.blocked || scopedWait > 0;
+  const hasWait = global.retryAfterSeconds !== undefined || (scope !== undefined && error?.retryAfterSeconds() !== undefined);
 
   return (
     <div className="state" role="alert">
-      <p className="state__title">后台请求过多，请稍后重试</p>
+      <p className="state__title">{scope ? error?.userMessage() : "后台请求过多，请稍后重试"}</p>
       {hasWait ? (
         <p aria-live="off">{blocked ? `${remaining} 秒后可重试` : "可以重试了"}</p>
       ) : (

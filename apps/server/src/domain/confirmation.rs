@@ -5,14 +5,31 @@
 //! it authorizes, so a captured or replayed token cannot authorize a different
 //! change.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, fmt};
 
+use data_encoding::HEXLOWER;
+use rustls::{SupportedCipherSuite, crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256};
+use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
 use crate::domain::{ApiError, BusinessCode};
 
+// Step-up credentials are indexed by digest. A stored key cannot be submitted
+// as a credential, and an existing confirmation keeps its original format.
+pub(crate) fn confirmation_key<'a>(method: &str, value: &'a str) -> Result<Cow<'a, str>, ApiError> {
+    if !method.starts_with("step_up.") {
+        return Ok(Cow::Borrowed(value));
+    }
+    let SupportedCipherSuite::Tls13(suite) = TLS13_AES_128_GCM_SHA256 else {
+        return Err(ApiError::new(BusinessCode::InternalError));
+    };
+    Ok(Cow::Owned(HEXLOWER.encode(
+        suite.common.hash_provider.hash(value.as_bytes()).as_ref(),
+    )))
+}
+
 /// A pending confirmation awaiting explicit user approval.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Confirmation {
     /// Opaque single-use token returned to the client.
     pub token: String,
@@ -30,10 +47,31 @@ pub struct Confirmation {
     pub revision: i64,
 }
 
+impl fmt::Debug for Confirmation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Confirmation")
+            .field("expires_at", &self.expires_at)
+            .field("method", &self.method)
+            .field("target", &self.target)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Stores and consumes confirmation tokens in memory.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ConfirmationService {
     pending: HashMap<String, Confirmation>,
+}
+
+impl fmt::Debug for ConfirmationService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConfirmationService")
+            .field("pending_count", &self.pending.len())
+            .finish()
+    }
 }
 
 impl ConfirmationService {
@@ -68,7 +106,13 @@ impl ConfirmationService {
             change: change.to_owned(),
             revision,
         };
-        self.pending.insert(token, confirmation.clone());
+        let key = confirmation_key(method, &token)?.into_owned();
+        let stored = Confirmation {
+            token: key.clone(),
+            session: confirmation_key(method, session)?.into_owned(),
+            ..confirmation.clone()
+        };
+        self.pending.insert(key, stored);
         Ok(confirmation)
     }
 
@@ -94,14 +138,45 @@ impl ConfirmationService {
         revision: i64,
         now: OffsetDateTime,
     ) -> Result<(), ApiError> {
-        let Some(pending) = self.pending.get(token) else {
-            return Err(ApiError::new(BusinessCode::ConfirmationRequired));
-        };
-        if pending.expires_at <= now {
-            self.pending.remove(token);
-            return Err(ApiError::new(BusinessCode::ConfirmationRequired));
+        let result = self.check(token, session, method, target, change, revision, now);
+        let key = confirmation_key(method, token)?;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|error| error.code() == BusinessCode::RevisionConflict)
+            || self
+                .pending
+                .get(key.as_ref())
+                .is_some_and(|pending| pending.expires_at <= now)
+        {
+            self.pending.remove(key.as_ref());
         }
-        if pending.session != session
+        result
+    }
+
+    /// Checks a token without consuming it, for a write with multiple prerequisites.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "all operation bindings must agree"
+    )]
+    pub(crate) fn check(
+        &self,
+        token: &str,
+        session: &str,
+        method: &str,
+        target: &str,
+        change: &str,
+        revision: i64,
+        now: OffsetDateTime,
+    ) -> Result<(), ApiError> {
+        let key = confirmation_key(method, token)?;
+        let session = confirmation_key(method, session)?;
+        let pending = self
+            .pending
+            .get(key.as_ref())
+            .ok_or_else(|| ApiError::new(BusinessCode::ConfirmationRequired))?;
+        if pending.expires_at <= now
+            || !bool::from(pending.session.as_bytes().ct_eq(session.as_bytes()))
             || pending.method != method
             || pending.target != target
             || pending.change != change
@@ -109,10 +184,8 @@ impl ConfirmationService {
             return Err(ApiError::new(BusinessCode::ConfirmationRequired));
         }
         if pending.revision != revision {
-            self.pending.remove(token);
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
-        self.pending.remove(token);
         Ok(())
     }
 

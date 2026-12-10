@@ -35,6 +35,13 @@ impl Service<ServerContext, Request> for LaravelService {
             request.extensions_mut().insert(ConnectInfo(peer));
         }
 
+        let path = request.uri().path();
+        if path.starts_with("/api/admin/v1/") || path.starts_with("/pb/admin/v1/") {
+            // The framework otherwise trusts a syntactically valid incoming ID.
+            // Audited writes must use the server ID in logs and in the event.
+            request.headers_mut().remove("x-request-id");
+        }
+
         let response = self.0.clone().oneshot(request.map(AxumBody::new)).await?;
         Ok(response.map(|body| VoloBody::from_body(SyncBody(Mutex::new(body)))))
     }

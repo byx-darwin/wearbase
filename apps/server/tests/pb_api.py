@@ -342,6 +342,25 @@ class PbApiTest(unittest.TestCase):
                      "X-CSRF-Token": admin_cookies["XSRF-TOKEN"],
                      "Origin": "https://admin.example.test"},
         )
+        self.assertEqual(response.status, 403, raw)
+        status = parse(raw)
+        self.assertEqual(first_varint(status, 1), 9)
+        business = parse(str_fields(parse(str_fields(status, 3)[0]), 2)[0])
+        self.assertEqual(first_varint(business, 1), 40303)
+        admin_headers = {"Cookie": f"wb_session={admin_cookies['wb_session']}",
+                         "X-CSRF-Token": admin_cookies["XSRF-TOKEN"],
+                         "Origin": "https://admin.example.test"}
+        response, raw = self.request(
+            "POST", "/pb/admin/v1/SecurityService/ListStepUpPolicies", b"", headers=admin_headers)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(len(str_fields(parse(raw), 1)), 2)
+        policy = message([tag_varint(1, 2), tag_varint(2, 0), tag_varint(3, 120), tag_varint(4, 1)])
+        response, raw = self.request(
+            "POST", "/pb/admin/v1/SecurityService/SetStepUpPolicy", policy, headers=admin_headers)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(first_varint(parse(raw), 4), 2)
+        response, raw = self.request(
+            "POST", "/pb/admin/v1/IamService/SetRolePermissions", request, headers=admin_headers)
         self.assertEqual(response.status, 200, raw)
         self.assertEqual(first_varint(parse(raw), 1), 2)  # revision
 
@@ -457,7 +476,7 @@ class PbApiTest(unittest.TestCase):
     def test_pb_rate_limit(self):
         self.start_server(rate_limit=2)
 
-        # Two allowed requests exhaust the single-app bucket.
+        # Two allowed requests exhaust the inherited interface bucket.
         for _ in range(2):
             self.start_login(1)  # APPLY
 
@@ -474,6 +493,7 @@ class PbApiTest(unittest.TestCase):
         self.assertEqual(first_varint(business, 1), 42901)
         self.assertEqual(first_str(business, 2), "rate_limited")
         rate_limit = parse(str_fields(business, 5)[0])
+        self.assertEqual(first_str(rate_limit, 2), "ENDPOINT")
         retry_after = first_varint(rate_limit, 1)
         self.assertIsNotNone(retry_after, "retry window must be present")
         # The header and the typed detail must come from the same decision.

@@ -80,16 +80,18 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   // 自动请求在共享限流窗口内被直接拦截；手动请求仅在「有明确等待窗口」内同样拦截，
   // 无等待 429 保留手动单次重试（界面由同一截止时间禁用/放行按钮）。
   // 手动标记只来自本次请求的显式选项，不使用跨 await 的共享作用域。
-  const gated = isRateLimitedNow() && (!manual || currentRetryAfterSeconds() !== undefined);
-  if (gated) {
-    const retryAfterSeconds = currentRetryAfterSeconds();
-    throw new ApiError(429, 42901, "rate_limited", {
-      data: retryAfterSeconds === undefined ? undefined : { retryAfterSeconds },
-    });
+  const now = Date.now();
+  for (const scope of [undefined, path]) {
+    const seconds = currentRetryAfterSeconds(now, scope);
+    if (isRateLimitedNow(now, scope) && (!manual || seconds !== undefined)) {
+      const data = scope === undefined ? (seconds === undefined ? undefined : { retryAfterSeconds: seconds })
+        : { retryAfterSeconds: seconds, scope: "ENDPOINT" };
+      throw new ApiError(429, 42901, "rate_limited", { data, rateLimitPath: scope });
+    }
   }
 
-  // 手动请求发请求前快照限流代际：成功时仅当期间没有更新的 429 才解除门控。
   const manualVersion = manual ? currentRateLimitVersion() : 0;
+  const endpointVersion = manual ? currentRateLimitVersion(path) : 0;
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -154,6 +156,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       // 手动请求成功且期间没有更新的 429 时解除门控；旧成功不得清除并行新窗口。
       if (manual) {
         clearRateLimitedIf(manualVersion);
+        clearRateLimitedIf(endpointVersion, path);
       }
       return data as T;
     }
@@ -181,26 +184,29 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     errorBody.code,
     errorBody.msg,
   );
+  let rateLimitPath: string | undefined;
   if (typeof window !== "undefined" && approvedEnvelope) {
     if (!options.usesApplicationProof && (errorBody.code === 40101 || errorBody.code === 40102)) {
       window.dispatchEvent(new Event("wearbase:unauthorized"));
     }
     if (errorBody.code === 42901) {
-      const retryAfterSeconds = (
-        errorBody.data as { retryAfterSeconds?: unknown } | undefined
-      )?.retryAfterSeconds;
-      const seconds = typeof retryAfterSeconds === "number" ? retryAfterSeconds : undefined;
-      recordRateLimited(seconds);
-      window.dispatchEvent(
-        new CustomEvent("wearbase:ratelimited", {
+      const detail = isRecord(errorBody.data) ? errorBody.data : {};
+      const seconds = typeof detail.retryAfterSeconds === "number" ? detail.retryAfterSeconds : undefined;
+      if (detail.scope === "ENDPOINT") {
+        rateLimitPath = path;
+        recordRateLimited(seconds, path);
+      } else if (detail.scope !== "PERSONAL" && detail.scope !== "BOTH") {
+        recordRateLimited(seconds);
+        window.dispatchEvent(new CustomEvent("wearbase:ratelimited", {
           detail: { retryAfterSeconds: seconds },
-        }),
-      );
+        }));
+      }
     }
   }
   throw new ApiError(response.status, errorBody.code, errorBody.msg, {
     data: errorBody.data,
     requestId,
+    rateLimitPath,
   });
 }
 

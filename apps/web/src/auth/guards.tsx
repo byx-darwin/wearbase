@@ -65,7 +65,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
       <main className="centered centered--narrow">
         <div className="card">
           <div className="card__body">
-            <RateLimitNotice onRetry={() => void refresh({ manual: true })} />
+            <RateLimitNotice error={bootError} onRetry={() => void refresh({ manual: true })} />
           </div>
         </div>
       </main>
@@ -100,7 +100,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
         <div className="guard-region__veil">
           {reverifyError ? (
             reverifyError.isRateLimited() ? (
-              <RateLimitNotice onRetry={() => void retryReverify()} />
+              <RateLimitNotice error={reverifyError} onRetry={() => void retryReverify()} />
             ) : (
               <div className="state" role="alert">
                 <p className="state__title">登录状态校验失败</p>

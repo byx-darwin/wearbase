@@ -29,4 +29,5 @@ export interface DiffDetail {
 
 export interface RateLimitDetail {
   retryAfterSeconds: string | undefined;
+  scope: string | undefined;
 }
