@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protos = [
         "wearbase/admin/v1/identity.proto",
         "wearbase/admin/v1/iam.proto",
+        "wearbase/admin/v1/integrations.proto",
         "google/rpc/status.proto",
     ]
     .iter()

@@ -626,6 +626,60 @@ pub(crate) async fn set_step_up_policy(app: Inject<AppState>, request: Request) 
     .await
 }
 
+pub(crate) async fn dispatch_integration(
+    app: Inject<AppState>,
+    request: Request,
+    method: &str,
+) -> Response {
+    use crate::domain::audit::SensitiveOperation;
+    match SensitiveOperation::from_rpc(method) {
+        Some(SensitiveOperation::SetStorageConfig) => {
+            return audited_write(
+                &app,
+                &request,
+                SensitiveOperation::SetStorageConfig,
+                service::integration::set_storage_config,
+                |response| json!(response),
+            )
+            .await;
+        }
+        Some(SensitiveOperation::SetNotificationConfig) => {
+            return audited_write(
+                &app,
+                &request,
+                SensitiveOperation::SetNotificationConfig,
+                service::integration::set_notification_config,
+                |response| json!(response),
+            )
+            .await;
+        }
+        _ => {}
+    }
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let result = async {
+        let session = resolve_session(&app, &request).await?;
+        let principal = service::resolve_principal(&app, &session).await?;
+        macro_rules! invoke {
+            ($operation:ident, $input:ident, $write:literal $(, $family:ident)?) => {{
+                if $write {
+                    check_write_binding(&app, &request, &session)?;
+                }
+                let input: v1::$input = parse_body(&request)?;
+                let response = service::integration::$operation(&app, &principal, &session.token, &input
+                    $(, crate::domain::integration::IntegrationFamily::$family)?).await?;
+                serde_json::to_value(response).map_err(|_| ApiError::internal())
+            }};
+        }
+        service::integration::dispatch_integration!(method, invoke)
+    }.await;
+    match result {
+        Ok(value) => success(value),
+        Err(err) => error(err),
+    }
+}
+
 pub(crate) async fn list_audit_events(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app, &request).await {
         return response;

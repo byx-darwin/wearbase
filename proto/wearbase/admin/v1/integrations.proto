@@ -1,0 +1,125 @@
+syntax = "proto3";
+
+package wearbase.admin.v1;
+
+service StorageService {
+  rpc GetProviderConfig(GetIntegrationConfigRequest) returns (IntegrationConfig);
+  rpc SetProviderConfig(SetIntegrationConfigRequest) returns (IntegrationConfig);
+  rpc PutTestObject(PutTestObjectRequest) returns (TestObjectResponse);
+  rpc GetTestObject(GetTestObjectRequest) returns (TestObjectResponse);
+  rpc GetResult(GetIntegrationResultRequest) returns (IntegrationResult);
+}
+
+service NotificationService {
+  rpc GetChannelConfig(GetIntegrationConfigRequest) returns (IntegrationConfig);
+  rpc SetChannelConfig(SetIntegrationConfigRequest) returns (IntegrationConfig);
+  rpc ListTemplates(ListNotificationTemplatesRequest) returns (ListNotificationTemplatesResponse);
+  rpc SaveTemplate(SaveNotificationTemplateRequest) returns (IntegrationTemplate);
+  rpc PreviewTemplate(PreviewNotificationRequest) returns (NotificationPreview);
+  rpc SendTest(SendTestNotificationRequest) returns (IntegrationResult);
+  rpc GetResult(GetIntegrationResultRequest) returns (IntegrationResult);
+}
+
+enum IntegrationProvider {
+  INTEGRATION_PROVIDER_UNSPECIFIED = 0;
+  OSS = 1;
+  COS = 2;
+  AWS_SMS = 3;
+  AMAZON_SES = 4;
+}
+
+message GetIntegrationConfigRequest {
+  IntegrationProvider provider = 1;
+}
+
+message IntegrationConfig {
+  IntegrationProvider provider = 1;
+  optional string credential_ref = 2;
+  optional int64 revision = 3;
+  repeated string credential_refs = 4;
+}
+
+message IntegrationConfigChange {
+  IntegrationProvider provider = 1;
+  string credential_ref = 2;
+  int64 expected_revision = 3;
+}
+
+message SetIntegrationConfigRequest {
+  IntegrationProvider provider = 1;
+  string credential_ref = 2;
+  int64 expected_revision = 3;
+  optional string step_up_token = 4;
+}
+
+message PutTestObjectRequest {
+  IntegrationProvider provider = 1;
+  string object_key = 2;
+  bytes content = 3;
+}
+
+message GetTestObjectRequest {
+  IntegrationProvider provider = 1;
+  string object_key = 2;
+}
+
+message TestObjectResponse {
+  IntegrationResult result = 1;
+  optional bytes content = 2;
+}
+
+message GetIntegrationResultRequest {
+  string record_id = 1;
+}
+
+message IntegrationResult {
+  string record_id = 1;
+  IntegrationProvider provider = 2;
+  string operation = 3;
+  string status = 4;
+  optional string target = 5;
+  optional string failure_reason = 6;
+  string occurred_at = 7;
+}
+
+message IntegrationTemplate {
+  IntegrationProvider provider = 1;
+  string template_id = 2;
+  optional string subject = 3;
+  optional string text = 4;
+  optional string html = 5;
+  repeated string variables = 6;
+  optional int64 revision = 7;
+}
+
+message ListNotificationTemplatesRequest {
+  IntegrationProvider provider = 1;
+}
+
+message ListNotificationTemplatesResponse {
+  repeated IntegrationTemplate items = 1;
+}
+
+message SaveNotificationTemplateRequest {
+  IntegrationTemplate template = 1;
+  int64 expected_revision = 2;
+}
+
+message PreviewNotificationRequest {
+  IntegrationProvider provider = 1;
+  string template_id = 2;
+  map<string, string> variables = 3;
+}
+
+message NotificationPreview {
+  optional string subject = 1;
+  optional string text = 2;
+  optional string html = 3;
+}
+
+message SendTestNotificationRequest {
+  IntegrationProvider provider = 1;
+  string template_id = 2;
+  string target = 3;
+  map<string, string> variables = 4;
+}

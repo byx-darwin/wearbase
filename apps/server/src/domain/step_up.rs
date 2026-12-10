@@ -1,7 +1,7 @@
 //! Operation policy and the exact change covered by a verification grant.
 
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, Permission},
+    domain::{ApiError, BusinessCode, FieldError, Permission, integration::IntegrationChange},
     proto::admin::v1::StepUpOperation,
 };
 
@@ -9,16 +9,30 @@ use crate::{
 pub(crate) enum StepUpAction {
     AssignRole,
     SetRolePermissions,
+    SetOssConfig,
+    SetCosConfig,
+    SetAwsSmsConfig,
+    SetAmazonSesConfig,
 }
 
-pub(crate) const STEP_UP_OPERATIONS: [StepUpAction; 2] =
-    [StepUpAction::AssignRole, StepUpAction::SetRolePermissions];
+pub(crate) const STEP_UP_OPERATIONS: [StepUpAction; 6] = [
+    StepUpAction::AssignRole,
+    StepUpAction::SetRolePermissions,
+    StepUpAction::SetOssConfig,
+    StepUpAction::SetCosConfig,
+    StepUpAction::SetAwsSmsConfig,
+    StepUpAction::SetAmazonSesConfig,
+];
 
 impl StepUpAction {
     pub(crate) fn from_wire(operation: i32) -> Option<Self> {
         match StepUpOperation::try_from(operation).ok()? {
             StepUpOperation::AssignRole => Some(Self::AssignRole),
             StepUpOperation::SetRolePermissions => Some(Self::SetRolePermissions),
+            StepUpOperation::SetOssConfig => Some(Self::SetOssConfig),
+            StepUpOperation::SetCosConfig => Some(Self::SetCosConfig),
+            StepUpOperation::SetAwsSmsConfig => Some(Self::SetAwsSmsConfig),
+            StepUpOperation::SetAmazonSesConfig => Some(Self::SetAmazonSesConfig),
             StepUpOperation::Unspecified => None,
         }
     }
@@ -27,6 +41,10 @@ impl StepUpAction {
         match self {
             Self::AssignRole => StepUpOperation::AssignRole,
             Self::SetRolePermissions => StepUpOperation::SetRolePermissions,
+            Self::SetOssConfig => StepUpOperation::SetOssConfig,
+            Self::SetCosConfig => StepUpOperation::SetCosConfig,
+            Self::SetAwsSmsConfig => StepUpOperation::SetAwsSmsConfig,
+            Self::SetAmazonSesConfig => StepUpOperation::SetAmazonSesConfig,
         }
     }
 
@@ -34,6 +52,8 @@ impl StepUpAction {
         match self {
             Self::AssignRole => Permission::UserRoleAssign,
             Self::SetRolePermissions => Permission::RolePermissionWrite,
+            Self::SetOssConfig | Self::SetCosConfig => Permission::StorageConfigure,
+            Self::SetAwsSmsConfig | Self::SetAmazonSesConfig => Permission::NotificationConfigure,
         }
     }
 
@@ -41,6 +61,10 @@ impl StepUpAction {
         match self {
             Self::AssignRole => "step_up.iam.assign_role",
             Self::SetRolePermissions => "step_up.iam.set_role_permissions",
+            Self::SetOssConfig => "step_up.storage.oss.config",
+            Self::SetCosConfig => "step_up.storage.cos.config",
+            Self::SetAwsSmsConfig => "step_up.notification.aws_sms.config",
+            Self::SetAmazonSesConfig => "step_up.notification.amazon_ses.config",
         }
     }
 }
@@ -133,7 +157,10 @@ impl RolePermissionsChange<'_> {
             Permission::SecurityPolicyManage,
             Permission::AuditRead,
             Permission::RateLimitManage,
-        ] {
+        ]
+        .into_iter()
+        .chain(Permission::INTEGRATION)
+        {
             let requested = self.permissions.contains(&permission);
             if (self.role_id == "admin" && !requested)
                 || (!operator.contains(&permission) && before.contains(&permission) != requested)
@@ -149,6 +176,7 @@ impl RolePermissionsChange<'_> {
 pub(crate) enum StepUpTarget<'a> {
     AssignRole(RoleAssignment<'a>),
     SetRolePermissions(RolePermissionsChange<'a>),
+    IntegrationConfig(IntegrationChange<'a>),
 }
 
 impl<'a> StepUpTarget<'a> {
@@ -156,6 +184,7 @@ impl<'a> StepUpTarget<'a> {
         match self {
             Self::AssignRole(_) => StepUpAction::AssignRole,
             Self::SetRolePermissions(_) => StepUpAction::SetRolePermissions,
+            Self::IntegrationConfig(change) => change.action,
         }
     }
 
@@ -163,6 +192,7 @@ impl<'a> StepUpTarget<'a> {
         match self {
             Self::AssignRole(change) => change.user_id,
             Self::SetRolePermissions(change) => change.role_id,
+            Self::IntegrationConfig(change) => change.provider.as_str_name(),
         }
     }
 
@@ -170,6 +200,7 @@ impl<'a> StepUpTarget<'a> {
         match self {
             Self::AssignRole(change) => change.revision,
             Self::SetRolePermissions(change) => change.revision,
+            Self::IntegrationConfig(change) => change.revision,
         }
     }
 
@@ -177,6 +208,12 @@ impl<'a> StepUpTarget<'a> {
         let change = match self {
             Self::AssignRole(assignment) => assignment.change(),
             Self::SetRolePermissions(edit) => edit.change(),
+            Self::IntegrationConfig(edit) => format!(
+                "{}:{}:{}",
+                edit.provider.as_str_name(),
+                edit.credential_ref,
+                edit.revision
+            ),
         };
         format!("{}:{change}", policy.revision)
     }

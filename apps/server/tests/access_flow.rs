@@ -1775,6 +1775,7 @@ fn verification_request(
             expected_revision: assignment.expected_revision,
         }),
         set_role_permissions: None,
+        integration_config: None,
     }
 }
 
@@ -1849,6 +1850,7 @@ fn permissions_operation(
             permissions: request.permissions.clone(),
             expected_revision: request.expected_revision,
         }),
+        integration_config: None,
     }
 }
 

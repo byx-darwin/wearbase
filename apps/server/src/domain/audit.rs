@@ -9,6 +9,8 @@ pub(crate) enum SensitiveOperation {
     AssignRole,
     SetRolePermissions,
     SetStepUpPolicy,
+    SetStorageConfig,
+    SetNotificationConfig,
 }
 
 impl SensitiveOperation {
@@ -17,6 +19,8 @@ impl SensitiveOperation {
             "IamService/AssignRole" => Some(Self::AssignRole),
             "IamService/SetRolePermissions" => Some(Self::SetRolePermissions),
             "SecurityService/SetStepUpPolicy" => Some(Self::SetStepUpPolicy),
+            "StorageService/SetProviderConfig" => Some(Self::SetStorageConfig),
+            "NotificationService/SetChannelConfig" => Some(Self::SetNotificationConfig),
             _ => None,
         }
     }
@@ -26,6 +30,8 @@ impl SensitiveOperation {
             Self::AssignRole => AuditMethod::AssignRole,
             Self::SetRolePermissions => AuditMethod::SetRolePermissions,
             Self::SetStepUpPolicy => AuditMethod::SetStepUpPolicy,
+            Self::SetStorageConfig => AuditMethod::SetStorageConfig,
+            Self::SetNotificationConfig => AuditMethod::SetNotificationConfig,
         }
     }
 }

@@ -86,6 +86,13 @@ ADMIN_PERMISSIONS = [
     "security:policy:manage",
     "audit:read",
     "rate-limit:manage",
+    "storage:configure",
+    "storage:test",
+    "storage:read",
+    "notification:configure",
+    "notification:template",
+    "notification:test",
+    "notification:read",
 ]
 MAINTENANCE_DATABASES = {"postgres", "template1"}
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
@@ -444,7 +451,8 @@ def seed(database, *, protect_role_permissions=False):
         TRUNCATE access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
                  admin_sessions, admin_confirmations, admin_audit_events,
-                 admin_endpoint_limits, admin_personal_limits;
+                 admin_endpoint_limits, admin_personal_limits, admin_integration_configs,
+                 admin_notification_templates, admin_integration_results;
         UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
             required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
@@ -454,7 +462,10 @@ def seed(database, *, protect_role_permissions=False):
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
             ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
             ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录'),
-            ('rate-limit:manage', '管理限流规则');
+            ('rate-limit:manage', '管理限流规则'), ('storage:configure', '配置测试对象存储'),
+            ('storage:test', '执行对象存储测试'), ('storage:read', '查看对象存储测试结果'),
+            ('notification:configure', '配置通知沙箱'), ('notification:template', '管理通知模板'),
+            ('notification:test', '执行通知沙箱测试'), ('notification:read', '查看通知测试结果');
         INSERT INTO role_permissions (role_id, permission_code)
             SELECT 'admin', code FROM permissions;
         INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
@@ -900,8 +911,9 @@ class PgBootstrapTest(unittest.TestCase):
         self.assertEqual(fetch(self.database.dsn,
             "SELECT operation || ':' || required || ':' || ttl_seconds "
             "FROM admin_step_up_policies ORDER BY operation;"),
-            "ASSIGN_ROLE:true:120\nSET_ROLE_PERMISSIONS:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "4")
+            "ASSIGN_ROLE:true:120\nSET_AMAZON_SES_CONFIG:true:120\nSET_AWS_SMS_CONFIG:true:120\n"
+            "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "5")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -1099,6 +1111,106 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def test_should_store_and_prune_integration_results_independently(self):
+        overrides = {
+            "WEARBASE_INTEGRATION_FIXTURES": "true",
+            "STORAGE_RESULT_RETENTION_DAYS": "1",
+        }
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.terminate)
+
+        def rpc(method, payload, expected=200):
+            response, raw = http_request("POST", f"/api/admin/v1/{method}", payload, address=address)
+            self.assertEqual(response.status, expected, raw)
+            return response, envelope(raw).get("data")
+
+        run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true WHERE operation = 'SET_OSS_CONFIG';")
+        oss = {"provider": "OSS", "credentialRef": "fixture", "expectedRevision": "0"}
+        rpc("StorageService/SetProviderConfig", oss, 403)
+        headers, secret = self._bind_step_up_admin(address)
+        response, raw = http_request("POST", "/api/admin/v1/SecurityService/VerifyStepUp", {
+            "integrationConfig": oss, "code": totp_code(secret, time.time()),
+        }, headers, address=address)
+        self.assertEqual(response.status, 200, raw)
+        token = envelope(raw)["data"]["stepUpToken"]
+        response, raw = pb_request("/pb/admin/v1/StorageService/SetProviderConfig", message([
+            tag_varint(1, 1), tag_bytes(2, b"fixture"), tag_bytes(4, token.encode()),
+        ]), headers, address=address)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(first_varint(parse(raw), 3), 1)
+        _, audited = rpc("AuditService/ListEvents", {"requestId": response.getheader("X-Request-Id")})
+        self.assertEqual(audited["items"][0]["method"], "AUDIT_METHOD_SET_STORAGE_CONFIG")
+        _, config = rpc("StorageService/SetProviderConfig", {
+            "provider": "COS", "credentialRef": "fixture", "expectedRevision": "0",
+        })
+        self.assertEqual(config["revision"], "1")
+        _, config = rpc("NotificationService/SetChannelConfig", {
+            "provider": "AWS_SMS", "credentialRef": "fixture", "expectedRevision": "0",
+        })
+        self.assertEqual(config["revision"], "1")
+        _, template = rpc("NotificationService/SaveTemplate", {
+            "expectedRevision": "0", "template": {"provider": "AWS_SMS", "templateId": "expiry",
+                "text": "Hello {{name}}", "variables": ["name"]},
+        })
+        self.assertEqual(template["revision"], "1")
+
+        content = base64.b64encode(b"wearbase-integration-fixture").decode()
+        storage_results = []
+        for provider in ("OSS", "COS"):
+            payload = {"provider": provider, "objectKey": "retention-item"}
+            _, written = rpc("StorageService/PutTestObject", {**payload, "content": content})
+            _, read = rpc("StorageService/GetTestObject", payload)
+            self.assertEqual((written["result"]["status"], read["result"]["status"]), ("SUCCEEDED", "SUCCEEDED"))
+            self.assertEqual(read["content"], content)
+            storage_results.append(read["result"]["recordId"])
+
+        _, rejection = rpc("StorageService/PutTestObject", {
+            "provider": "OSS", "objectKey": "reject-write", "content": content,
+        })
+        self.assertEqual(rejection["result"]["status"], "FAILED")
+        rpc("StorageService/GetTestObject", {"provider": "OSS", "objectKey": "../escape"}, 400)
+
+        notification_results = []
+        for target, final in (("+14254147755", "SUCCEEDED"), ("+14254147167", "FAILED")):
+            _, submitted = rpc("NotificationService/SendTest", {
+                "provider": "AWS_SMS", "templateId": "expiry", "target": target,
+                "variables": {"name": "fixture"},
+            })
+            self.assertEqual(submitted["status"], "PENDING")
+            _, resolved = rpc("NotificationService/GetResult", {"recordId": submitted["recordId"]})
+            self.assertEqual(resolved["status"], final)
+            self.assertNotIn(target, json.dumps(resolved))
+            notification_results.append(resolved["recordId"])
+
+        old_storage, fresh_storage = storage_results
+        old_notification, fresh_notification = notification_results
+        adjustments = ((old_storage, 2), (old_notification, 91), (fresh_notification, 2))
+        for record, age_days in adjustments:
+            run_psql(self.database.dsn, "UPDATE admin_integration_results SET occurred_at = "
+                     f"EXTRACT(EPOCH FROM NOW())::bigint - {age_days} * 86400 WHERE id = {sql_literal(record)};")
+
+        for _ in range(2):
+            pruned = subprocess.run([str(BINARY), "integration-results:prune"],
+                env={**server_environment(self.database.dsn), **overrides},
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(pruned.returncode, 0, _last_line(pruned.stderr))
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_integration_results WHERE id IN "
+            f"({sql_literal(old_storage)}, {sql_literal(old_notification)});"), "0")
+
+        for service, old, fresh in (("StorageService", old_storage, fresh_storage),
+                                    ("NotificationService", old_notification, fresh_notification)):
+            rpc(f"{service}/GetResult", {"recordId": old}, 404)
+            _, data = rpc(f"{service}/GetResult", {"recordId": fresh})
+            self.assertEqual(data["recordId"], fresh)
+            response, raw = pb_request(f"/pb/admin/v1/{service}/GetResult", tag_bytes(1, old.encode()), address=address)
+            self.assertEqual(response.status, 404, raw)
+            response, raw = pb_request(f"/pb/admin/v1/{service}/GetResult", tag_bytes(1, fresh.encode()), address=address)
+            self.assertEqual(response.status, 200, raw)
+            self.assertEqual(first_str(parse(raw), 1), fresh)
 
     def test_should_share_interface_quota_across_redis_instances_and_transports(self):
         redis_url = os.environ.get("REDIS_URL")
@@ -1312,16 +1424,16 @@ class PgAcceptanceTest(unittest.TestCase):
             process.kill()
             process.wait()
 
-    def _bind_step_up_admin(self):
-        response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"})
+    def _bind_step_up_admin(self, address=None):
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"}, address=address)
         self.assertEqual(response.status, 200)
         nonce = cookies_of(response)["wb_login_nonce"]
         response, raw = http_request("POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
                                      {"code": "admin-code", "state": envelope(raw)["data"]["state"]},
-                                     {"Cookie": f"wb_login_nonce={nonce}"})
+                                     {"Cookie": f"wb_login_nonce={nonce}"}, address=address)
         self.assertEqual(response.status, 200)
         challenge = envelope(raw)["data"]["challenge"]
-        response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge})
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge}, address=address)
         self.assertEqual(response.status, 200)
         secret = envelope(raw)["data"]["secret"]
         # Enroll with the previous time step so step-up can consume the current
@@ -1330,7 +1442,7 @@ class PgAcceptanceTest(unittest.TestCase):
         if remaining < 3:
             time.sleep(remaining + 0.1)
         response, _ = http_request("POST", "/api/admin/v1/AuthService/VerifyTotp",
-                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)})
+                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)}, address=address)
         self.assertEqual(response.status, 200)
         cookies = cookies_of(response)
         return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"]}, secret

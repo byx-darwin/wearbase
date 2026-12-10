@@ -780,3 +780,62 @@ p {
 .audit-entry__request {
   grid-column: 1 / -1;
 }
+
+.integrations-page {
+  max-width: 800px;
+}
+
+.integrations-page > .card {
+  margin-bottom: 16px;
+}
+
+.integrations-page h2,
+.integrations-page h3 {
+  margin-bottom: 12px;
+}
+
+.integrations-page form > h3,
+.integration-preview {
+  margin-top: 16px;
+}
+
+.integrations-page .page-actions {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.integration-result {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.integration-result > div {
+  display: grid;
+  grid-template-columns: minmax(64px, 100px) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.integration-result dt {
+  color: var(--muted);
+}
+
+.integration-result dd,
+.integration-payload {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.integration-payload,
+.integration-preview__frame {
+  margin-top: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.integration-preview__frame {
+  width: 100%;
+  height: 200px;
+  background: #fff;
+}

@@ -48,6 +48,12 @@ impl AuditedInput for v1::SetStepUpPolicyRequest {
     }
 }
 
+impl AuditedInput for v1::SetIntegrationConfigRequest {
+    fn submitted_confirmation(&self) -> bool {
+        false
+    }
+}
+
 pub(crate) async fn execute<Req: AuditedInput, Output>(
     state: &AppState,
     metadata: MutationMetadata<'_>,

@@ -68,6 +68,35 @@ async fn test_should_mount_operations_and_both_admin_transports() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+async fn integration_routes_require_authentication_in_both_transports() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let application = app::configure(feishu_env(&directory, "fixture-tenant"))?.try_create()?;
+    for method in [
+        "StorageService/GetProviderConfig",
+        "StorageService/PutTestObject",
+        "StorageService/GetResult",
+        "NotificationService/GetChannelConfig",
+        "NotificationService/SendTest",
+        "NotificationService/GetResult",
+    ] {
+        application
+            .post(format!("/api/admin/v1/{method}"))
+            .json(json!({}))
+            .await
+            .assert_unauthorized()
+            .assert_json_path("code", 40101);
+        application
+            .post(format!("/pb/admin/v1/{method}"))
+            .header("content-type", "application/x-protobuf")
+            .body(Vec::new())
+            .await
+            .assert_unauthorized()
+            .assert_header("content-type", "application/x-protobuf");
+    }
+    Ok(())
+}
+
 fn dingtalk_env(directory: &tempfile::TempDir, secret: &str) -> anyhow::Result<Env> {
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     Ok(Env::from_iter([

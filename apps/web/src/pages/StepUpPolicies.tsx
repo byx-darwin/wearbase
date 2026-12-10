@@ -17,6 +17,10 @@ import { ForbiddenPage } from "./errors/ForbiddenPage";
 const names: Record<Exclude<StepUpOperation, "STEP_UP_OPERATION_UNSPECIFIED">, string> = {
   ASSIGN_ROLE: "分配用户角色",
   SET_ROLE_PERMISSIONS: "修改角色权限",
+  SET_OSS_CONFIG: "保存 OSS 配置",
+  SET_COS_CONFIG: "保存 COS 配置",
+  SET_AWS_SMS_CONFIG: "保存 AWS 短信配置",
+  SET_AMAZON_SES_CONFIG: "保存 Amazon SES 邮件配置",
 };
 
 interface PolicyDraft {

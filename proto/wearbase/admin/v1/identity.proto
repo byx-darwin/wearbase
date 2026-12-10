@@ -59,6 +59,7 @@ message BusinessError {
   ConfirmationDetail confirmation = 4;
   // Present for 42901 `rate_limited`: the retry window, when known.
   RateLimitDetail rate_limit = 5;
+  optional string integration_record_id = 6;
 }
 
 // A single field validation failure.

@@ -153,7 +153,7 @@ jobs:
           WEARBASE_TEST_PG_ADMIN_URL: postgresql://postgres:wearbase-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
           make check-agent-sync
-          for suite in smoke bounded_file admin_api pb_api pg_concurrency; do
+          for suite in smoke bounded_file admin_api pb_api integrations_api pg_concurrency; do
             python3 "apps/server/tests/$suite.py" target/debug/wearbase-server
           done
 

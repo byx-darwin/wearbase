@@ -1,0 +1,562 @@
+//! Authorized object storage and notification sandbox operations.
+
+use std::collections::HashMap;
+
+use super::{AppState, Principal, rfc3339, security::write_auth};
+use crate::{
+    domain::{
+        ApiError, BusinessCode, Permission,
+        audit::AuditWrite,
+        integration::{
+            ChannelConfig, IntegrationChange, IntegrationFamily, ResultStatus, TestResult, invalid,
+            is_identifier, render_template, validate_template,
+        },
+        totp::random_hex,
+    },
+    integrations::{
+        aws_sandbox::{Rendered, SandboxError, SandboxOutcome},
+        object_storage::{MAX_OBJECT_BYTES, ObjectError},
+    },
+    proto::admin::v1::{self, IntegrationProvider},
+    store::{SensitiveWrite, WriteAuth},
+};
+
+pub(crate) fn authorize(
+    principal: &Principal,
+    permission: Permission,
+) -> Result<[Permission; 1], ApiError> {
+    if principal.can(permission) {
+        Ok([permission])
+    } else {
+        Err(ApiError::new(BusinessCode::PermissionDenied))
+    }
+}
+
+fn config_view(
+    state: &AppState,
+    provider: IntegrationProvider,
+    config: ChannelConfig,
+) -> v1::IntegrationConfig {
+    v1::IntegrationConfig {
+        provider: provider.into(),
+        credential_ref: (config.revision > 0).then_some(config.credential_ref),
+        revision: Some(config.revision),
+        credential_refs: state.integrations.references(provider),
+    }
+}
+
+pub(crate) async fn get_config(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::GetIntegrationConfigRequest,
+    family: IntegrationFamily,
+) -> Result<v1::IntegrationConfig, ApiError> {
+    let required = authorize(principal, family.config_permission())?;
+    let provider = family.provider(request.provider)?;
+    let auth = write_auth(principal, session, &required);
+    let config = state
+        .store
+        .integration_config(provider, &auth, state.clock.as_ref())
+        .await?;
+    Ok(config_view(state, provider, config))
+}
+
+async fn set_config(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::SetIntegrationConfigRequest,
+    audit: Option<&AuditWrite>,
+    family: IntegrationFamily,
+) -> Result<v1::IntegrationConfig, ApiError> {
+    let required = authorize(principal, family.config_permission())?;
+    let provider = family.provider(request.provider)?;
+    let change = IntegrationChange::new(
+        request.provider,
+        &request.credential_ref,
+        request.expected_revision,
+    )?;
+    state
+        .integrations
+        .require_profile(provider, change.credential_ref)?;
+    let auth = write_auth(principal, session, &required);
+    let write = SensitiveWrite {
+        confirmation: None,
+        step_up_token: super::iam::step_up_token(request.step_up_token.as_deref()),
+        clock: state.clock.as_ref(),
+        audit,
+    };
+    let config = state
+        .store
+        .set_integration_config(change, &auth, write)
+        .await?;
+    Ok(config_view(state, provider, config))
+}
+
+pub(crate) async fn set_storage_config(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::SetIntegrationConfigRequest,
+    _now: time::OffsetDateTime,
+    audit: Option<&AuditWrite>,
+) -> Result<v1::IntegrationConfig, ApiError> {
+    set_config(
+        state,
+        principal,
+        session,
+        request,
+        audit,
+        IntegrationFamily::Storage,
+    )
+    .await
+}
+
+pub(crate) async fn set_notification_config(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::SetIntegrationConfigRequest,
+    _now: time::OffsetDateTime,
+    audit: Option<&AuditWrite>,
+) -> Result<v1::IntegrationConfig, ApiError> {
+    set_config(
+        state,
+        principal,
+        session,
+        request,
+        audit,
+        IntegrationFamily::Notification,
+    )
+    .await
+}
+
+fn result_view(record: TestResult) -> Result<v1::IntegrationResult, ApiError> {
+    let occurred_at = time::OffsetDateTime::from_unix_timestamp(record.occurred_at)
+        .map_err(|_| ApiError::internal())?;
+    Ok(v1::IntegrationResult {
+        record_id: record.id,
+        provider: record.provider.into(),
+        operation: record.operation,
+        status: record.status.code().to_owned(),
+        target: Some(record.target),
+        failure_reason: record.reason,
+        occurred_at: rfc3339(occurred_at),
+    })
+}
+
+fn new_result(
+    state: &AppState,
+    provider: IntegrationProvider,
+    operation: &str,
+    target: String,
+    config: &ChannelConfig,
+) -> Result<TestResult, ApiError> {
+    Ok(TestResult {
+        id: random_hex(16)?,
+        provider,
+        operation: operation.to_owned(),
+        status: ResultStatus::Pending,
+        target,
+        reason: None,
+        occurred_at: state.now().unix_timestamp(),
+        credential_ref: config.credential_ref.clone(),
+        message_id: None,
+    })
+}
+
+fn recorded_unavailable(id: &str) -> ApiError {
+    ApiError::new(BusinessCode::ServiceUnavailable)
+        .with_data(serde_json::json!({"integrationRecordId": id}))
+}
+
+pub(crate) async fn get_result(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::GetIntegrationResultRequest,
+    family: IntegrationFamily,
+) -> Result<v1::IntegrationResult, ApiError> {
+    let required = authorize(principal, family.read_permission())?;
+    if request.record_id.len() != 32
+        || !request
+            .record_id
+            .bytes()
+            .all(|value| value.is_ascii_hexdigit())
+    {
+        return Err(invalid("recordId", "invalid"));
+    }
+    let auth = write_auth(principal, session, &required);
+    let cutoff = state.integrations.cutoff(family, state.now());
+    let get = || {
+        state.store.integration_result(
+            family,
+            &request.record_id,
+            cutoff,
+            &auth,
+            state.clock.as_ref(),
+        )
+    };
+    let mut record = get().await?;
+    if family == IntegrationFamily::Notification
+        && record.status == ResultStatus::Pending
+        && record.message_id.is_some()
+    {
+        reconcile_notification(state, record.provider, &record.credential_ref)
+            .await
+            .map_err(|_| recorded_unavailable(&record.id))?;
+        record = get().await?;
+    }
+    result_view(record)
+}
+
+pub(crate) async fn put_object(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::PutTestObjectRequest,
+) -> Result<v1::TestObjectResponse, ApiError> {
+    storage_test(
+        state,
+        principal,
+        session,
+        request.provider,
+        &request.object_key,
+        Some(&request.content),
+    )
+    .await
+}
+
+pub(crate) async fn get_object(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::GetTestObjectRequest,
+) -> Result<v1::TestObjectResponse, ApiError> {
+    storage_test(
+        state,
+        principal,
+        session,
+        request.provider,
+        &request.object_key,
+        None,
+    )
+    .await
+}
+
+async fn storage_test(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    raw_provider: i32,
+    key: &str,
+    content: Option<&[u8]>,
+) -> Result<v1::TestObjectResponse, ApiError> {
+    let required = authorize(principal, IntegrationFamily::Storage.test_permission())?;
+    let provider = IntegrationFamily::Storage.provider(raw_provider)?;
+    if content.is_some_and(|bytes| bytes.len() > MAX_OBJECT_BYTES) {
+        return Err(invalid("content", "too_large"));
+    }
+    let auth = write_auth(principal, session, &required);
+    let config = state
+        .store
+        .integration_config(provider, &auth, state.clock.as_ref())
+        .await?;
+    let profile = state
+        .integrations
+        .require_profile(provider, &config.credential_ref)?;
+    state
+        .integrations
+        .validate_key(profile, key)
+        .map_err(|_| invalid("objectKey", "outside_test_space"))?;
+    let operation = if content.is_some() { "PUT" } else { "GET" };
+    let mut record = new_result(state, provider, operation, "测试对象".to_owned(), &config)?;
+    state
+        .store
+        .start_integration_result(&record, config.revision, &auth, state.clock.as_ref())
+        .await?;
+    let result = if let Some(bytes) = content {
+        state
+            .integrations
+            .put(profile, key, bytes, state.now())
+            .await
+            .map(|()| None)
+    } else {
+        state
+            .integrations
+            .get(profile, key, state.now())
+            .await
+            .map(Some)
+    };
+    let (content, unavailable) = match result {
+        Ok(content) => {
+            record.status = ResultStatus::Succeeded;
+            (content, false)
+        }
+        Err(error) => {
+            let reason = match error {
+                ObjectError::InvalidTarget => "outside_test_space",
+                ObjectError::Rejected => "provider_rejected",
+                ObjectError::Unavailable => "provider_unavailable",
+                ObjectError::TooLarge => "object_too_large",
+            };
+            let unavailable = matches!(error, ObjectError::Unavailable);
+            if !unavailable || operation == "GET" {
+                record.status = ResultStatus::Failed;
+            }
+            record.reason = Some(reason.to_owned());
+            (None, unavailable)
+        }
+    };
+    state
+        .store
+        .finish_integration_result(&record)
+        .await
+        .map_err(|_| recorded_unavailable(&record.id))?;
+    if unavailable {
+        return Err(recorded_unavailable(&record.id));
+    }
+    Ok(v1::TestObjectResponse {
+        result: Some(result_view(record)?),
+        content,
+    })
+}
+
+fn template_access(principal: &Principal) -> Result<[Permission; 1], ApiError> {
+    if principal.can(Permission::NotificationTemplate) {
+        Ok([Permission::NotificationTemplate])
+    } else {
+        authorize(principal, Permission::NotificationTest)
+    }
+}
+
+pub(crate) async fn list_templates(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::ListNotificationTemplatesRequest,
+) -> Result<v1::ListNotificationTemplatesResponse, ApiError> {
+    let required = template_access(principal)?;
+    IntegrationFamily::Notification.provider(request.provider)?;
+    let auth = write_auth(principal, session, &required);
+    Ok(v1::ListNotificationTemplatesResponse {
+        items: state
+            .store
+            .notification_templates(request.provider, &auth, state.clock.as_ref())
+            .await?,
+    })
+}
+
+pub(crate) async fn save_template(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::SaveNotificationTemplateRequest,
+) -> Result<v1::IntegrationTemplate, ApiError> {
+    let required = authorize(principal, Permission::NotificationTemplate)?;
+    let template = request
+        .template
+        .as_ref()
+        .ok_or_else(|| invalid("template", "required"))?;
+    validate_template(template)?;
+    if request.expected_revision < 0 {
+        return Err(invalid("expectedRevision", "invalid"));
+    }
+    let auth = write_auth(principal, session, &required);
+    state
+        .store
+        .save_notification_template(
+            template.clone(),
+            request.expected_revision,
+            &auth,
+            state.clock.as_ref(),
+        )
+        .await
+}
+
+async fn render(
+    state: &AppState,
+    provider: i32,
+    id: &str,
+    variables: &HashMap<String, String>,
+    auth: &WriteAuth<'_>,
+) -> Result<v1::NotificationPreview, ApiError> {
+    IntegrationFamily::Notification.provider(provider)?;
+    if !is_identifier(id, 64) {
+        return Err(invalid("templateId", "invalid"));
+    }
+    let template = state
+        .store
+        .notification_templates(provider, auth, state.clock.as_ref())
+        .await?
+        .into_iter()
+        .find(|item| item.template_id == id)
+        .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+    render_template(&template, variables)
+}
+
+pub(crate) async fn preview_template(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::PreviewNotificationRequest,
+) -> Result<v1::NotificationPreview, ApiError> {
+    let required = template_access(principal)?;
+    let auth = write_auth(principal, session, &required);
+    render(
+        state,
+        request.provider,
+        &request.template_id,
+        &request.variables,
+        &auth,
+    )
+    .await
+}
+
+pub(crate) async fn send_test(
+    state: &AppState,
+    principal: &Principal,
+    session: &str,
+    request: &v1::SendTestNotificationRequest,
+) -> Result<v1::IntegrationResult, ApiError> {
+    let required = authorize(principal, Permission::NotificationTest)?;
+    let provider = IntegrationFamily::Notification.provider(request.provider)?;
+    let auth = write_auth(principal, session, &required);
+    let config = state
+        .store
+        .integration_config(provider, &auth, state.clock.as_ref())
+        .await?;
+    let profile = state
+        .integrations
+        .require_profile(provider, &config.credential_ref)?;
+    state
+        .integrations
+        .validate_target(profile, &request.target)
+        .map_err(|_| invalid("target", "simulator_required"))?;
+    let preview = render(
+        state,
+        request.provider,
+        &request.template_id,
+        &request.variables,
+        &auth,
+    )
+    .await?;
+    let message = Rendered {
+        subject: preview.subject.as_deref(),
+        text: preview.text.as_deref(),
+        html: preview.html.as_deref(),
+    };
+    let target = match provider {
+        IntegrationProvider::AwsSms => "*** 模拟号码",
+        _ => "***@simulator.amazonses.com",
+    };
+    let mut record = new_result(state, provider, "SEND", target.to_owned(), &config)?;
+    state
+        .store
+        .start_integration_result(&record, config.revision, &auth, state.clock.as_ref())
+        .await?;
+    let unavailable = match state
+        .integrations
+        .send(profile, &request.target, &message, state.now())
+        .await
+    {
+        Ok(message_id) => {
+            record.message_id = Some(message_id);
+            false
+        }
+        Err(SandboxError::Unavailable) => {
+            record.reason = Some("provider_unavailable".to_owned());
+            true
+        }
+        Err(SandboxError::Rejected | SandboxError::InvalidTarget) => {
+            record.status = ResultStatus::Failed;
+            record.reason = Some("provider_rejected".to_owned());
+            false
+        }
+    };
+    state
+        .store
+        .finish_integration_result(&record)
+        .await
+        .map_err(|_| recorded_unavailable(&record.id))?;
+    if unavailable {
+        return Err(recorded_unavailable(&record.id));
+    }
+    result_view(record)
+}
+
+pub(crate) async fn reconcile_notification(
+    state: &AppState,
+    provider: IntegrationProvider,
+    credential_ref: &str,
+) -> Result<(), ApiError> {
+    let profile = state
+        .integrations
+        .require_profile(provider, credential_ref)?;
+    let events = state
+        .integrations
+        .receive(profile, state.now())
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+    for event in events {
+        let mut acknowledge = true;
+        if let (Some(message), Some(outcome)) = (&event.message_id, event.outcome) {
+            let (status, reason) = match outcome {
+                SandboxOutcome::Succeeded => (ResultStatus::Succeeded, None),
+                SandboxOutcome::Failed => (ResultStatus::Failed, Some("simulated_delivery_failed")),
+            };
+            // Another process may be between receiving the provider ID and attaching it to the
+            // record.
+            acknowledge = state
+                .store
+                .apply_integration_event(provider, credential_ref, message, status, reason)
+                .await?;
+        }
+        if acknowledge {
+            state
+                .integrations
+                .acknowledge(profile, &event.receipt_handle, state.now())
+                .await
+                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        }
+    }
+    Ok(())
+}
+
+// The two transports dispatch to the same concrete request, operation, and CSRF policy.
+macro_rules! dispatch_integration {
+    ($method:expr, $invoke:ident) => {
+        match $method {
+            "StorageService/GetProviderConfig" => {
+                $invoke!(get_config, GetIntegrationConfigRequest, false, Storage)
+            }
+            "StorageService/PutTestObject" => $invoke!(put_object, PutTestObjectRequest, true),
+            "StorageService/GetTestObject" => $invoke!(get_object, GetTestObjectRequest, true),
+            "StorageService/GetResult" => {
+                $invoke!(get_result, GetIntegrationResultRequest, false, Storage)
+            }
+            "NotificationService/GetChannelConfig" => {
+                $invoke!(get_config, GetIntegrationConfigRequest, false, Notification)
+            }
+            "NotificationService/ListTemplates" => {
+                $invoke!(list_templates, ListNotificationTemplatesRequest, false)
+            }
+            "NotificationService/SaveTemplate" => {
+                $invoke!(save_template, SaveNotificationTemplateRequest, true)
+            }
+            "NotificationService/PreviewTemplate" => {
+                $invoke!(preview_template, PreviewNotificationRequest, false)
+            }
+            "NotificationService/SendTest" => {
+                $invoke!(send_test, SendTestNotificationRequest, true)
+            }
+            "NotificationService/GetResult" => {
+                $invoke!(get_result, GetIntegrationResultRequest, false, Notification)
+            }
+            _ => Err(ApiError::new(BusinessCode::NotFound)),
+        }
+    };
+}
+
+pub(crate) use dispatch_integration;

@@ -67,7 +67,8 @@ function isAuditEvent(value: unknown): boolean {
     /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
     (actorUserId === undefined || typeof actorUserId === "string") &&
     (method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
-      method === "AUDIT_METHOD_SET_STEP_UP_POLICY") &&
+      method === "AUDIT_METHOD_SET_STEP_UP_POLICY" || method === "AUDIT_METHOD_SET_STORAGE_CONFIG" ||
+      method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG") &&
     typeof occurredAt === "string" && Number.isFinite(Date.parse(occurredAt)) &&
     ((outcome === "AUDIT_OUTCOME_SUCCEEDED" && businessCode === 200) ||
       (outcome === "AUDIT_OUTCOME_REJECTED" && typeof businessCode === "number" &&
@@ -76,7 +77,9 @@ function isAuditEvent(value: unknown): boolean {
 
 function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
   return isObject(value) &&
-    (value.operation === "ASSIGN_ROLE" || value.operation === "SET_ROLE_PERMISSIONS") &&
+    (value.operation === "ASSIGN_ROLE" || value.operation === "SET_ROLE_PERMISSIONS" ||
+      value.operation === "SET_OSS_CONFIG" || value.operation === "SET_COS_CONFIG" ||
+      value.operation === "SET_AWS_SMS_CONFIG" || value.operation === "SET_AMAZON_SES_CONFIG") &&
     typeof value.required === "boolean" && typeof value.ttlSeconds === "number" &&
     Number.isInteger(value.ttlSeconds) && value.ttlSeconds >= 30 && value.ttlSeconds <= 600 &&
     typeof value.revision === "string" && /^[1-9]\d{0,18}$/.test(value.revision);
@@ -524,8 +527,9 @@ export const api = {
   },
 
   verifyStepUp(params: { code: string } & (
-    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never } |
-    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never }
+    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never; integrationConfig?: never } |
+    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never; integrationConfig?: never } |
+    { integrationConfig: NonNullable<VerifyStepUpRequest["integrationConfig"]>; assignRole?: never; setRolePermissions?: never }
   )): Promise<VerifyStepUpResponse> {
     return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {
       body: params,

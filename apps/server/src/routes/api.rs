@@ -1,12 +1,17 @@
 //! Admin JSON routes within Laravel's API group.
 
-use laravel::routing::Router;
+use laravel::{http::Request, prelude::Inject, routing::Router};
 
-use crate::http::handlers::api::{
-    apply, assign_role, begin_totp_binding, complete_enterprise_login, get_application,
-    get_rate_limit_rule, get_session, list_audit_events, list_permissions, list_rate_limit_rules,
-    list_roles, list_step_up_policies, list_users, logout, review, set_rate_limit_rule,
-    set_role_permissions, set_step_up_policy, start_login, verify_step_up, verify_totp,
+use crate::{
+    domain::quota::ENDPOINTS,
+    http::handlers::api::{
+        apply, assign_role, begin_totp_binding, complete_enterprise_login, get_application,
+        get_rate_limit_rule, get_session, list_audit_events, list_permissions,
+        list_rate_limit_rules, list_roles, list_step_up_policies, list_users, logout, review,
+        set_rate_limit_rule, set_role_permissions, set_step_up_policy, start_login, verify_step_up,
+        verify_totp,
+    },
+    service::AppState,
 };
 
 /// Registers the admin API routes under the `/api` prefix.
@@ -47,4 +52,15 @@ pub fn register(routes: &mut Router) {
     routes.post("/admin/v1/RateLimitService/GetRule", get_rate_limit_rule);
     routes.post("/admin/v1/RateLimitService/SetRule", set_rate_limit_rule);
     routes.get("/admin/v1/session", get_session);
+    for endpoint in ENDPOINTS {
+        let method = endpoint.name();
+        if method.starts_with("StorageService/") || method.starts_with("NotificationService/") {
+            routes.post(
+                &format!("/admin/v1/{method}"),
+                move |app: Inject<AppState>, request: Request| async move {
+                    crate::http::handlers::api::dispatch_integration(app, request, method).await
+                },
+            );
+        }
+    }
 }

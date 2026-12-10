@@ -44,6 +44,10 @@ pub fn status_for(error: &ApiError) -> Status {
         fields: field_violations(data),
         confirmation: confirmation_detail(error.code(), data),
         rate_limit: rate_limit_detail(error.code(), error),
+        integration_record_id: data
+            .and_then(|value| value.get("integrationRecordId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     };
     Status {
         code: error.code().rpc_code(),

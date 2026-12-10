@@ -1,0 +1,267 @@
+import { useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiError } from "../../api/errors";
+import { integrationApi, type NotificationProvider } from "../../api/integrations";
+import { useSessionQueryKey } from "../../auth/queryKeys";
+import { useRateLimit } from "../../auth/ratelimit";
+import { Alert } from "../../components/Alert";
+import { Button } from "../../components/Button";
+import { Field } from "../../components/Field";
+import { ListState } from "../../components/ListState";
+import type { IntegrationResult, IntegrationTemplate, NotificationPreview } from "../../generated";
+import { IntegrationError, ResultSummary } from "./ResultLookup";
+
+const previewElements = new Set([
+  "a", "b", "blockquote", "br", "caption", "code", "dd", "div", "dl", "dt", "em", "h1", "h2",
+  "h3", "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre", "small", "span", "strong",
+  "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
+]);
+
+function previewDocument(html: string): string {
+  // The template is inert while parsing. Removing navigation and active HTML before insertion
+  // prevents a link or a meta refresh from navigating the isolated frame.
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  for (const element of template.content.querySelectorAll("*")) {
+    if (element.namespaceURI !== "http://www.w3.org/1999/xhtml" || !previewElements.has(element.localName)) {
+      element.remove();
+    } else {
+      for (const attribute of [...element.attributes]) {
+        if (!["style", "colspan", "rowspan", "dir", "lang"].includes(attribute.name)) {
+          element.removeAttributeNode(attribute);
+        }
+      }
+    }
+  }
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">${template.innerHTML}`;
+}
+
+function TemplateEditor({ provider, template, onSaved }: {
+  provider: NotificationProvider;
+  template?: IntegrationTemplate;
+  onSaved: (template: IntegrationTemplate) => Promise<void>;
+}) {
+  const { blocked } = useRateLimit();
+  const [templateId, setTemplateId] = useState(template?.templateId ?? "");
+  const [subject, setSubject] = useState(template?.subject ?? "");
+  const [text, setText] = useState(template?.text ?? "");
+  const [html, setHtml] = useState(template?.html ?? "");
+  const [declarations, setDeclarations] = useState((template?.variables ?? []).join(", "));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const email = provider === "AMAZON_SES";
+  const ready = templateId.trim() && (email ? subject.trim() && (text.trim() || html.trim()) : text.trim());
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!ready || blocked || busy || needsRefresh) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const value = await integrationApi.saveTemplate(provider, {
+        expectedRevision: template?.revision ?? "0",
+        template: {
+          provider,
+          templateId: templateId.trim(),
+          subject: email ? subject : undefined,
+          text: text || undefined,
+          html: email && html ? html : undefined,
+          variables: declarations.split(",").map((name) => name.trim()).filter(Boolean),
+          revision: undefined,
+        },
+      });
+      await onSaved(value);
+    } catch (failure) {
+      setError(failure);
+      if (failure instanceof ApiError && (failure.isUncertainOutcome() || failure.isRevisionConflict())) setNeedsRefresh(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form aria-label="编辑通知模板" onSubmit={(event) => void save(event)}>
+      <h3>{template ? "修改模板" : "新增模板"}</h3>
+      <IntegrationError error={error} />
+      {needsRefresh ? <Alert kind="warning">请重新读取模板并核对当前内容后再保存。</Alert> : null}
+      <Field label="模板 ID" htmlFor="notification-template-id" required>
+        <input id="notification-template-id" className="input" disabled={busy || Boolean(template)}
+          required maxLength={64} value={templateId} onChange={(event) => setTemplateId(event.target.value)} />
+      </Field>
+      {email ? (
+        <Field label="邮件主题" htmlFor="notification-template-subject" required>
+          <input id="notification-template-subject" className="input" disabled={busy}
+            required maxLength={255} value={subject} onChange={(event) => setSubject(event.target.value)} />
+        </Field>
+      ) : null}
+      <Field label="纯文本正文" htmlFor="notification-template-text" required={!email}>
+        <textarea id="notification-template-text" className="textarea" disabled={busy}
+          required={!email} rows={4} maxLength={16384} value={text} onChange={(event) => setText(event.target.value)} />
+      </Field>
+      {email ? (
+        <Field label="HTML 正文" htmlFor="notification-template-html">
+          <textarea id="notification-template-html" className="textarea" disabled={busy}
+            rows={5} maxLength={32768} value={html} onChange={(event) => setHtml(event.target.value)} />
+        </Field>
+      ) : null}
+      <Field label="变量名称" htmlFor="notification-template-variables" hint="用逗号分隔，例如 name, orderId。">
+        <input id="notification-template-variables" className="input" disabled={busy}
+          maxLength={1024} value={declarations} onChange={(event) => setDeclarations(event.target.value)} />
+      </Field>
+      <Button type="submit" loading={busy} disabled={blocked || !ready || needsRefresh}>保存模板</Button>
+    </form>
+  );
+}
+
+function TemplateTest({ template, canSend, onRecord }: {
+  template: IntegrationTemplate;
+  canSend: boolean;
+  onRecord?: (id: string) => void;
+}) {
+  const { blocked } = useRateLimit();
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [target, setTarget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<NotificationPreview | null>(null);
+  const [result, setResult] = useState<IntegrationResult | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const names = template.variables ?? [];
+  const valuesReady = names.every((name) => Object.prototype.hasOwnProperty.call(values, name));
+  const email = template.provider === "AMAZON_SES";
+  const request = { provider: template.provider, templateId: template.templateId, variables: values };
+
+  async function previewTemplate() {
+    if (!valuesReady || blocked || busy) return;
+    setBusy(true);
+    setError(null);
+    setPreview(null);
+    try {
+      setPreview(await integrationApi.preview(request));
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendTest(event: FormEvent) {
+    event.preventDefault();
+    if (!canSend || !valuesReady || !target.trim() || blocked || busy) return;
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const reply = await integrationApi.send({ ...request, target: target.trim() });
+      setResult(reply);
+      onRecord?.(reply.recordId);
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form aria-label="通知沙箱测试" onSubmit={(event) => void sendTest(event)}>
+      <h3>模板预览与沙箱测试</h3>
+      {names.map((name, index) => (
+        <Field key={name} label={name} htmlFor={`notification-variable-${index}`}>
+          <input id={`notification-variable-${index}`} className="input" disabled={busy} maxLength={1024}
+            value={Object.prototype.hasOwnProperty.call(values, name) ? values[name] : ""}
+            onChange={(event) => { setValues({ ...values, [name]: event.target.value }); setPreview(null); }} />
+        </Field>
+      ))}
+      <Button variant="secondary" disabled={!valuesReady || blocked || busy} onClick={() => void previewTemplate()}>预览模板</Button>
+      {preview ? (
+        <div className="integration-preview">
+          {preview.subject ? <p><strong>主题</strong> {preview.subject}</p> : null}
+          {preview.text ? <pre className="integration-payload" aria-label="纯文本预览">{preview.text}</pre> : null}
+          {preview.html ? <iframe className="integration-preview__frame" title="邮件 HTML 预览" sandbox=""
+            referrerPolicy="no-referrer" srcDoc={previewDocument(preview.html)} /> : null}
+        </div>
+      ) : null}
+      {canSend ? (
+        <>
+          <Field label={email ? "模拟邮箱地址" : "模拟收件号码"} htmlFor="notification-test-target"
+            hint={email ? "使用 SES 邮箱模拟器提供的地址。" : "使用 AWS 短信模拟器提供的测试号码。"} required>
+            <input id="notification-test-target" className="input" type={email ? "email" : "tel"} required
+              disabled={busy} maxLength={email ? 254 : 16} value={target} onChange={(event) => setTarget(event.target.value)} />
+          </Field>
+          <Button type="submit" loading={busy} disabled={!valuesReady || !target.trim() || blocked}>发起沙箱测试</Button>
+        </>
+      ) : null}
+      <IntegrationError error={error} onRecord={onRecord} />
+      {result ? <ResultSummary result={result} /> : null}
+    </form>
+  );
+}
+
+export function NotificationTest({ provider, canManage, canSend, onRecord }: {
+  provider: NotificationProvider;
+  canManage: boolean;
+  canSend: boolean;
+  onRecord?: (id: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const { blocked } = useRateLimit();
+  const queryKey = useSessionQueryKey(["notification-templates", provider]);
+  const query = useQuery({ queryKey, queryFn: () => integrationApi.listTemplates(provider), retry: false });
+  const [selected, setSelected] = useState<string>();
+  const [notice, setNotice] = useState("");
+  const [readError, setReadError] = useState<unknown>(null);
+  const [editorVersion, setEditorVersion] = useState(0);
+  const templates = query.data?.items ?? [];
+  const current = templates.find((template) => template.templateId === (selected ?? templates[0]?.templateId));
+
+  async function refresh() {
+    setReadError(null);
+    try {
+      await queryClient.fetchQuery({
+        queryKey, queryFn: () => integrationApi.listTemplates(provider, true), staleTime: 0,
+      });
+      setEditorVersion((version) => version + 1);
+    } catch (failure) {
+      setReadError(failure);
+    }
+  }
+
+  async function saved(value: IntegrationTemplate) {
+    await queryClient.cancelQueries({ queryKey, exact: true });
+    queryClient.setQueryData(queryKey, {
+      items: [...templates.filter((template) => template.templateId !== value.templateId), value],
+    });
+    setSelected(value.templateId);
+    setNotice("模板已保存。");
+  }
+
+  return (
+    <ListState loading={query.isLoading} error={query.error} onRetry={() => void refresh()}>
+      <section className="card" aria-label="通知模板">
+        <div className="card__body">
+          <h2>通知模板</h2>
+          {notice ? <Alert kind="success">{notice}</Alert> : null}
+          <IntegrationError error={readError} />
+          {templates.length > 0 || canManage ? (
+            <Field label="选择模板" htmlFor="notification-template-select">
+              <select id="notification-template-select" className="select" value={current?.templateId ?? ""}
+                onChange={(event) => { setSelected(event.target.value); setNotice(""); }}>
+                <option value="" disabled={!canManage}>{canManage ? "新增模板" : "请选择模板"}</option>
+                {templates.map(({ templateId }) => <option key={templateId} value={templateId}>{templateId}</option>)}
+              </select>
+            </Field>
+          ) : <p>当前渠道暂无可用模板。</p>}
+          {canManage ? (
+            <>
+              <Button variant="secondary" disabled={blocked} loading={query.isFetching} onClick={() => void refresh()}>重新读取模板</Button>
+              <TemplateEditor key={`${current?.templateId ?? ""}:${current?.revision ?? ""}:${editorVersion}`}
+                provider={provider} template={current} onSaved={saved} />
+            </>
+          ) : null}
+          {current ? <TemplateTest key={`${current.templateId}:${current.revision ?? ""}`} template={current}
+            canSend={canSend} onRecord={onRecord} /> : null}
+        </div>
+      </section>
+    </ListState>
+  );
+}

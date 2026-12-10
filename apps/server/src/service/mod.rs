@@ -10,6 +10,7 @@ pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod guards;
 pub mod iam;
+pub(crate) mod integration;
 pub(crate) mod quota;
 pub mod security;
 
@@ -206,6 +207,7 @@ pub struct AppState {
     pub verifier: Arc<dyn crate::domain::IdentityVerifier>,
     /// Clock.
     pub clock: Arc<dyn Clock>,
+    pub(crate) integrations: Arc<crate::integrations::IntegrationRuntime>,
 }
 
 impl AppState {
@@ -224,6 +226,7 @@ impl AppState {
             ratelimiter,
             verifier,
             clock,
+            integrations: Arc::default(),
         }
     }
 
@@ -243,6 +246,7 @@ impl AppState {
             ratelimiter,
             verifier,
             clock,
+            integrations: Arc::default(),
         }
     }
 

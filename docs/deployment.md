@@ -66,3 +66,30 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 1. 通过 HTTPS 直接打开 `/login` 和 `/login/callback`，确认浏览器加载 Web 页面。访问 `/api/version`，核对返回的服务端版本与发布包一致。
 2. 用配置的企微测试应用扫码，确认回到同一 HTTPS 域名。首位管理员完成 TOTP 绑定后进入后台，下次扫码进入日常验证码校验。
 3. 用另一企微成员发起申请，管理员按编号批准并授予只读角色。确认普通用户可完成首次绑定、访问已授权页面并正常退出。
+
+## v0.3 存储与通知测试环境
+
+在隔离测试部署中设置 `APP_ENV=staging`、`STORE_DRIVER=sql`，并先运行数据库迁移。`WEARBASE_INTEGRATION_PROFILES` 接受 JSON 数组，其中只放测试资源的非密钥配置。每项的 `credentialRef` 以小写字母或数字开头，其余字符可用小写字母、数字和下划线，最长 48 字符。后台选择配置时使用这个引用。
+
+| `provider` | 该项需要的字段 |
+| --- | --- |
+| `OSS` | `credentialRef`、`region`、`bucket`、`objectPrefix` |
+| `COS` | `credentialRef`、`region`、`bucket`（含 APPID 后缀）、`objectPrefix` |
+| `AWS_SMS` | `credentialRef`、`region`、`sender`（模拟发送号码的资源 ID 或 ARN）、`configurationSet`、`queueUrl` |
+| `AMAZON_SES` | `credentialRef`、`region`、`sender`（已验证的测试发件地址）、`configurationSet`、`queueUrl` |
+
+例如 OSS 项使用 `credentialRef` 值 `oss_test`，部署时通过服务的受限运行环境注入 `WEARBASE_INTEGRATION_OSS_TEST_ACCESS_KEY_ID`、`WEARBASE_INTEGRATION_OSS_TEST_SECRET_ACCESS_KEY`，临时凭据还需 `WEARBASE_INTEGRATION_OSS_TEST_SESSION_TOKEN`。其他通道将变量名中的 `OSS_TEST` 替换成对应引用的大写形式。为测试部署单独准备凭据与资源，凭据只通过运行环境注入。集成配置可用于 `staging`、`testing`、`local` 或 `development` 环境。自动化夹具通过 `APP_ENV=testing` 和 `WEARBASE_INTEGRATION_FIXTURES=true` 启用，夹具与真云配置互斥。
+
+### OSS 与 COS
+
+1. 分别登记测试负责人、区域及私有 Bucket 内的非空 `objectPrefix`。给 WearBase 凭据授予该前缀的对象读取和写入权限，并在测试资源上设置前缀范围的生命周期清理。测试对象上限为 64 KiB。对象键相对于该前缀填写，使用英文、数字、点、下划线、连字符及分隔路径段的斜线。 [OSS 前缀权限](https://www.alibabacloud.com/help/zh/oss/user-guide/access-control-base-on-ram-policy) · [COS 最小权限](https://cloud.tencent.com/document/product/436/38618)
+2. 用有权限的后台账号选择各自的凭据引用，保存时完成逐笔 TOTP。为每次验收使用新的测试对象键，防止覆盖先前的验收对象。每家分别写入与读回同一份测试内容，对照内容并记录两项操作的记录 ID。
+
+### AWS 短信与 Amazon SES
+
+1. 为 AWS 短信申请美国模拟发送号码，配置 `sender` 为该号码的 `phone-…` 资源 ID 或完整 ARN。WearBase 通过 `DescribePhoneNumbers` 确认号码为 `SIMULATOR` 且已激活，再调用 `SendTextMessage`。短信模拟成功使用 `+14254147755`，失败使用 `+14254147167`。将短信配置集的 `TEXT_ALL` 事件发送到该渠道的 SNS 主题。 [AWS 短信模拟号码](https://docs.aws.amazon.com/sms-voice/latest/userguide/test-phone-numbers.html) · [短信 SNS 事件目的地](https://docs.aws.amazon.com/sms-voice/latest/userguide/configuration-sets-sns-add.html)
+2. 为 Amazon SES 使用同一测试区域内已验证的独立发件地址，禁用该身份的邮件反馈转发。启用 SES 配置集的 SNS 事件目的地，选择 `Delivery`、`Bounce` 和 `Complaint`，使退信和投诉通过该目的地发送。WearBase 调用 `GetEmailIdentity` 和 `GetConfigurationSetEventDestinations` 确认后再调用 `SendEmail`。正常与退信分别使用 `success@simulator.amazonses.com` 和 `bounce@simulator.amazonses.com`。 [邮件反馈和 SNS 配置](https://docs.aws.amazon.com/ses/latest/dg/configure-sns-notifications.html) · [SES 邮箱模拟器](https://docs.aws.amazon.com/ses/latest/dg/send-an-email-from-console.html)
+3. 每个通知配置使用独立的标准 SQS 队列，为对应主题创建队列订阅。队列策略只允许对应的 SNS 主题投递，使用其完整 `aws:SourceArn` 限制来源。`queueUrl` 使用同区域的 `https://sqs.<region>.amazonaws.com/<account>/<queue>` 形式。为 WearBase 测试凭据授予该队列的 `ReceiveMessage` 和 `DeleteMessage` 权限。 [SNS 到 SQS 的订阅权限](https://docs.aws.amazon.com/sns/latest/dg/subscribe-sqs-queue-to-sns-topic.html)
+4. 在后台用两种模拟目标分别发起短信和邮件测试，复制各自的记录 ID，通过查询刷新状态。受理后等到模拟成功或失败事件抵达队列，核对对应终态及脱敏失败原因。验收证据只保留测试记录 ID、终态和脱敏信息。
+
+PostgreSQL 测试部署应运行 Laravel 的 `schedule:work` 或每分钟执行 `schedule:run`。调度任务每分钟读取通知沙箱回执、持久化终态，再确认队列消息。也可用 `./wearbase-server integration-notifications:reconcile` 单独检查回执。存储结果和通知结果默认各保留 90 天，可分别设置 `STORAGE_RESULT_RETENTION_DAYS` 和 `NOTIFICATION_RESULT_RETENTION_DAYS`，取值为 1 至 365。调度任务每天清理过期结果，也可单独执行 `./wearbase-server integration-results:prune`。对象数据的清理由测试 Bucket 的前缀生命周期规则处理。

@@ -14,6 +14,8 @@ use crate::{
         DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerifier,
         MockEnterpriseProvider, NoopIdentityVerifier, RateLimiter, WecomIdentityVerifier,
     },
+    integration_prune::{IntegrationPrune, IntegrationReconcile},
+    integrations::IntegrationRuntime,
     routes,
     service::{AppConfig, AppState, Clock, RateLimitStore, SystemClock},
     short_term::ShortTermStore,
@@ -48,6 +50,7 @@ pub(crate) fn configure_with_runtime(
 
     let app_config = config::from_env(&env)?;
     let persistent_store = app_config.persistent_store;
+    let integrations = Arc::new(IntegrationRuntime::from_env(&env)?);
     // Short-term authentication state (login states, proofs, challenges) is
     // Redis-bound and namespaced per environment so instances sharing one Redis
     // see the same state without cross-environment collisions.
@@ -71,11 +74,17 @@ pub(crate) fn configure_with_runtime(
         .with_schedule(move |schedule, _| {
             if persistent_store {
                 schedule.command("audit:prune").daily();
+                schedule.command("integration-results:prune").daily();
+                schedule
+                    .command("integration-notifications:reconcile")
+                    .every_minute();
             }
         })
         .with_commands(|commands, _| {
             commands.add::<AdminBootstrap>();
             commands.add::<AuditPrune>();
+            commands.add::<IntegrationPrune>();
+            commands.add::<IntegrationReconcile>();
         })
         .with_services(move |app| {
             // One Redis connection shared by the interface rate-limit counters and
@@ -104,13 +113,15 @@ pub(crate) fn configure_with_runtime(
             } else {
                 Store::memory()
             };
-            app.instance(AppState::with_store(
+            let mut state = AppState::with_store(
                 app_config.clone(),
                 Arc::clone(&verifier),
                 Arc::clone(&clock),
                 store,
                 limiter,
-            ));
+            );
+            state.integrations = Arc::clone(&integrations);
+            app.instance(state);
         })
         .with_routing(routes::register))
 }
