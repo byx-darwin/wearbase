@@ -1,0 +1,248 @@
+// WearBase admin v0.1 — identity and authentication contract.
+//
+// This file is the single source of truth for the `wearbase.admin.v1` identity
+// surface. Both the Rust backend and the Web frontend derive their types from
+// this IDL. The HTTP transport uses ProtoJSON (lowerCamelCase); the PB
+// transport uses the snake_case field names declared below. Field numbers are
+// stable: new fields are appended with compatible defaults, and removed fields
+// keep their number and name via `reserved`.
+
+syntax = "proto3";
+
+package wearbase.admin.v1;
+
+// The single enterprise identity provider enabled for a deployment. Exactly one
+// of FEISHU, DINGTALK, or WECOM is active; the server refuses to serve
+// authentication when the configuration is missing or ambiguous.
+enum EnterpriseProvider {
+  ENTERPRISE_PROVIDER_UNSPECIFIED = 0;
+  FEISHU = 1;
+  DINGTALK = 2;
+  WECOM = 3;
+}
+
+// Why the user started an enterprise login.
+enum LoginPurpose {
+  LOGIN_PURPOSE_UNSPECIFIED = 0;
+  APPLY = 1;
+  LOGIN = 2;
+}
+
+// Lifecycle state of an access application.
+enum ApplicationStatus {
+  APPLICATION_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  APPROVED = 2;
+  REJECTED = 3;
+}
+
+// The reviewer's decision on an access application.
+enum ReviewDecision {
+  REVIEW_DECISION_UNSPECIFIED = 0;
+  APPROVE = 1;
+  REJECT = 2;
+}
+
+// Machine-readable business error carried in `google.rpc.Status.details` for
+// the PB transport. The HTTP transport maps `code` and `msg` onto the unified
+// `{"code":..,"msg":..,"data":..}` envelope and mirrors the same structured
+// information in `data`. The typed sub-messages below carry that structured
+// detail over PB so both transports stay machine-readable and consistent.
+message BusinessError {
+  // Fixed numeric business code, e.g. 40101 for `unauthenticated`.
+  int32 code = 1;
+  // Stable snake_case reason identifier, e.g. `permission_denied`.
+  string msg = 2;
+  // Present for 40001 `invalid_field`: per-field reasons.
+  repeated FieldViolation fields = 3;
+  // Present for 40901 `confirmation_required`: confirmation token and diff.
+  ConfirmationDetail confirmation = 4;
+  // Present for 42901 `rate_limited`: the retry window, when known.
+  RateLimitDetail rate_limit = 5;
+}
+
+// A single field validation failure.
+message FieldViolation {
+  // The offending field name in ProtoJSON (camelCase).
+  string field = 1;
+  // A stable reason identifier, e.g. `required` or `invalid`.
+  string reason = 2;
+}
+
+// The structured detail of a `confirmation_required` (40901) error.
+message ConfirmationDetail {
+  // Short-lived, single-use token the client echoes back to confirm.
+  string confirmation_token = 1;
+  // UTC RFC3339 expiry of the confirmation token.
+  string expires_at = 2;
+  // The authorized-visible before/after diff.
+  DiffDetail diff = 3;
+}
+
+// The before/after view of a change shown in a confirmation prompt.
+message DiffDetail {
+  // The target object's opaque identifier (role or user id).
+  string target = 1;
+  // The authorized-visible state before the change, as a ProtoJSON object
+  // string (the same object the HTTP transport returns in `data.diff.before`).
+  string before = 2;
+  // The authorized-visible state after the change, as a ProtoJSON object
+  // string (the same object the HTTP transport returns in `data.diff.after`).
+  string after = 3;
+}
+
+// The structured detail of a `rate_limited` (42901) error.
+message RateLimitDetail {
+  // Whole seconds until the window resets. Absent when the server has no wait
+  // information; when present it equals the HTTP `Retry-After` header.
+  optional int64 retry_after_seconds = 1;
+}
+
+// ── AccessService: application and review ────────────────────────────────
+
+service AccessService {
+  rpc Apply(ApplyRequest) returns (ApplyResponse);
+  rpc GetApplication(GetApplicationRequest) returns (GetApplicationResponse);
+  rpc Review(ReviewRequest) returns (ReviewResponse);
+}
+
+message ApplyRequest {
+  // Short-lived proof issued by `CompleteEnterpriseLogin` for the `APPLY`
+  // purpose. The server derives the subject from this proof, never from the
+  // request body.
+  string application_proof = 1;
+  // Display name the applicant provides for themselves.
+  string display_name = 2;
+}
+
+message ApplyResponse {
+  string application_id = 1;
+  ApplicationStatus status = 2;
+}
+
+message GetApplicationRequest {
+  // Optional. When present, the caller must be the applicant (via proof) or a
+  // reviewer with `access:review`.
+  string application_id = 1;
+  // Optional. Re-verification proof for the caller's own application.
+  string application_proof = 2;
+}
+
+message GetApplicationResponse {
+  string application_id = 1;
+  ApplicationStatus status = 2;
+  // Applicant display name; only returned to the applicant or a reviewer.
+  optional string display_name = 3;
+  // Role granted on approval, if any.
+  optional string role_id = 4;
+  // Monotonic revision for optimistic concurrency.
+  int64 revision = 5;
+}
+
+message ReviewRequest {
+  string application_id = 1;
+  ReviewDecision decision = 2;
+  // Optional initial role granted on approval. Forbidden on REJECT.
+  optional string role_id = 3;
+  // Optional internal note. Never returned to the applicant.
+  optional string note = 4;
+  // Expected revision; conflicts return `revision_conflict`.
+  int64 expected_revision = 5;
+  // Optional confirmation token when Review confirmation is enabled.
+  optional string confirmation_token = 6;
+}
+
+message ReviewResponse {
+  ApplicationStatus status = 1;
+  // Whether a role was granted in the same operation.
+  bool role_assigned = 2;
+  int64 revision = 3;
+}
+
+// ── AuthService: login, TOTP, and session ────────────────────────────────
+
+service AuthService {
+  rpc StartLogin(StartLoginRequest) returns (StartLoginResponse);
+  rpc CompleteEnterpriseLogin(CompleteEnterpriseLoginRequest)
+      returns (CompleteEnterpriseLoginResponse);
+  rpc BeginTotpBinding(BeginTotpBindingRequest) returns (BeginTotpBindingResponse);
+  rpc VerifyTotp(VerifyTotpRequest) returns (VerifyTotpResponse);
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
+}
+
+message StartLoginRequest {
+  LoginPurpose purpose = 1;
+}
+
+message StartLoginResponse {
+  // Authorization URL for the enabled enterprise provider.
+  string authorize_url = 1;
+  // One-time state bound to the browser and purpose.
+  string state = 2;
+  EnterpriseProvider provider = 3;
+}
+
+message CompleteEnterpriseLoginRequest {
+  string state = 1;
+  string code = 2;
+}
+
+message CompleteEnterpriseLoginResponse {
+  // Present for the APPLY purpose: proof required by `Apply`.
+  optional string application_proof = 1;
+  // Display name resolved from the enterprise identity.
+  string display_name = 2;
+  // Present for the LOGIN purpose when the application is approved. A login
+  // challenge is only usable by `BeginTotpBinding` and `VerifyTotp`.
+  optional string challenge = 3;
+  // Present for the LOGIN purpose: whether the user must bind TOTP first.
+  optional bool totp_binding_required = 4;
+}
+
+message BeginTotpBindingRequest {
+  string challenge = 1;
+}
+
+message BeginTotpBindingResponse {
+  // Temporary base32 secret. The same challenge returns the same value; it is
+  // discarded when the challenge is consumed or the page is left.
+  string secret = 1;
+  string otpauth_uri = 2;
+}
+
+message VerifyTotpRequest {
+  string challenge = 1;
+  // Six-digit RFC 6238 code.
+  string code = 2;
+}
+
+// Public session view returned by VerifyTotp and GetSession. The session_id is
+// a public identifier and must never be accepted as a credential.
+message SessionView {
+  string session_id = 1;
+  string user_id = 2;
+  repeated string permissions = 3;
+  // UTC RFC3339 expiry.
+  string expires_at = 4;
+}
+
+message VerifyTotpResponse {
+  string session_id = 1;
+  string user_id = 2;
+  repeated string permissions = 3;
+  string expires_at = 4;
+}
+
+message LogoutRequest {}
+
+message LogoutResponse {}
+
+message GetSessionRequest {}
+
+message GetSessionResponse {
+  string session_id = 1;
+  string user_id = 2;
+  repeated string permissions = 3;
+  string expires_at = 4;
+}

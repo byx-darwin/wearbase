@@ -1,0 +1,102 @@
+// WearBase admin v0.1 — IAM contract (users, roles, permissions).
+//
+// Single source of truth for the `wearbase.admin.v1` IAM surface. The backend
+// derives its Rust types from this IDL; the Web frontend derives its client
+// from the same file. HTTP uses ProtoJSON (lowerCamelCase), PB uses the
+// snake_case field names below.
+
+syntax = "proto3";
+
+package wearbase.admin.v1;
+
+service IamService {
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+  rpc ListRoles(ListRolesRequest) returns (ListRolesResponse);
+  rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
+  rpc SetRolePermissions(SetRolePermissionsRequest)
+      returns (SetRolePermissionsResponse);
+  rpc AssignRole(AssignRoleRequest) returns (AssignRoleResponse);
+}
+
+message UserItem {
+  string user_id = 1;
+  string display_name = 2;
+  string status = 3;
+  repeated string role_ids = 4;
+  // Monotonic revision for optimistic concurrency on role assignment.
+  int64 revision = 5;
+}
+
+message ListUsersRequest {
+  // Optional page size; default and upper bound are server policy.
+  int32 page_size = 1;
+  // Optional opaque cursor. An empty token requests the first page.
+  string page_token = 2;
+}
+
+message ListUsersResponse {
+  // Always present; empty when the page has no items.
+  repeated UserItem items = 1;
+  // Empty string on the last page.
+  string next_page_token = 2;
+}
+
+message RoleItem {
+  string role_id = 1;
+  string name = 2;
+  repeated string permissions = 3;
+  int64 revision = 4;
+}
+
+message ListRolesRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListRolesResponse {
+  repeated RoleItem items = 1;
+  string next_page_token = 2;
+}
+
+message PermissionItem {
+  string code = 1;
+  string name = 2;
+}
+
+message ListPermissionsRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListPermissionsResponse {
+  repeated PermissionItem items = 1;
+  string next_page_token = 2;
+}
+
+message SetRolePermissionsRequest {
+  string role_id = 1;
+  // Complete replacement set. An empty set must be confirmed explicitly.
+  repeated string permissions = 2;
+  int64 expected_revision = 3;
+  // Optional confirmation token when the change requires confirmation.
+  optional string confirmation_token = 4;
+}
+
+message SetRolePermissionsResponse {
+  int64 revision = 1;
+  repeated string permissions = 2;
+}
+
+message AssignRoleRequest {
+  string user_id = 1;
+  // Role to add; existing roles are preserved.
+  string role_id = 2;
+  int64 expected_revision = 3;
+  // Optional confirmation token when the change requires confirmation.
+  optional string confirmation_token = 4;
+}
+
+message AssignRoleResponse {
+  int64 revision = 1;
+  repeated string role_ids = 2;
+}

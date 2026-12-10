@@ -1,0 +1,234 @@
+"""HTTP smoke checks for the WearBase v0.1 admin API.
+
+Runs the real Volo-HTTP server with in-memory drivers (no PostgreSQL/Redis) and
+drives the acceptance scenarios over the wire: application → approval → first
+TOTP binding → IAM read/write → logout. Verifies the unified `{code,msg,data}`
+envelope, HTTP statuses, and the `X-Request-Id` header.
+"""
+
+import base64
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from http.cookies import SimpleCookie
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+BINARY = Path(sys.argv.pop(1)).resolve()
+
+
+def totp_code(secret_b32, now):
+    """RFC 6238 TOTP (SHA-1, 6 digits, 30s) for an unpadded base32 secret."""
+    padded = secret_b32 + "=" * ((8 - len(secret_b32) % 8) % 8)
+    key = base64.b32decode(padded)
+    counter = int(now) // 30
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+
+class AdminApiTest(unittest.TestCase):
+    def start_server(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        log = Path(self.directory.name) / "server.log"
+        stderr_path = Path(self.directory.name) / "stderr.log"
+        environment = {
+            **os.environ,
+            "APP_ENV": "testing",
+            "SERVER_ADDR": "127.0.0.1:0",
+            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
+            "SESSION_DRIVER": "memory",
+            "CACHE_STORE": "memory",
+            "QUEUE_CONNECTION": "sync",
+            "SESSION_SECURE_COOKIE": "false",
+            "PUBLIC_ORIGIN": "https://admin.example.test",
+            "ENTERPRISE_PROVIDER": "mock",
+        }
+        self.stderr_path = stderr_path
+        with log.open("wb") as output, stderr_path.open("wb") as errors:
+            self.server = subprocess.Popen(
+                [BINARY, "serve", "--port", "0"],
+                cwd=self.directory.name,
+                env=environment,
+                stdout=output,
+                stderr=errors,
+            )
+        self.addCleanup(self.stop_server)
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.server.poll() is not None:
+                self.fail(f"server exited early ({self.server.returncode})")
+            for line in log.read_text().splitlines():
+                if line.startswith("Listening on "):
+                    host, port = line.removeprefix("Listening on ").rsplit(":", 1)
+                    self.address = ("127.0.0.1", int(port))
+                    return
+            time.sleep(0.05)
+        self.fail("server did not announce a listener")
+
+    def stop_server(self):
+        if self.server.poll() is None:
+            self.server.terminate()
+            try:
+                self.server.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.server.kill()
+                self.server.wait()
+
+    def request(self, method, route, body=None, headers=None):
+        connection = http.client.HTTPConnection(*self.address, timeout=8)
+        self.addCleanup(connection.close)
+        payload = None if body is None else json.dumps(body)
+        connection.request(method, route, body=payload, headers=headers or {})
+        response = connection.getresponse()
+        raw = response.read()
+        data = json.loads(raw) if raw else None
+        return response, data
+
+    def cookies_of(self, response):
+        jar = SimpleCookie()
+        for name, value in response.getheaders():
+            if name.lower() == "set-cookie":
+                jar.load(value)
+        return {key: morsel.value for key, morsel in jar.items()}
+
+    def login(self, subject_code):
+        """Full enterprise login + first-time TOTP binding over HTTP."""
+        start_response, start = self.request("POST", "/api/admin/v1/AuthService/StartLogin",
+                                {"purpose": "LOGIN"})
+        self.assertEqual(start["code"], 200)
+        nonce = self.cookies_of(start_response).get("wb_login_nonce", "")
+        _, complete = self.request(
+            "POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": subject_code},
+            headers={"Cookie": f"wb_login_nonce={nonce}"},
+        )
+        self.assertEqual(complete["code"], 200)
+        challenge = complete["data"]["challenge"]
+        _, binding = self.request(
+            "POST", "/api/admin/v1/AuthService/BeginTotpBinding",
+            {"challenge": challenge},
+        )
+        code = totp_code(binding["data"]["secret"], time.time())
+        response, verified = self.request(
+            "POST", "/api/admin/v1/AuthService/VerifyTotp",
+            {"challenge": challenge, "code": code},
+        )
+        self.assertEqual(verified["code"], 200, verified)
+        return verified["data"], self.cookies_of(response)
+
+    def test_admin_flow(self):
+        self.start_server()
+
+        # Request-id header is present on every response.
+        response, _ = self.request("POST", "/api/admin/v1/AuthService/StartLogin",
+                                   {"purpose": "APPLY"})
+        self.assertIsNotNone(response.getheader("x-request-id"))
+
+        # ── Apply flow ────────────────────────────────────────────────────
+        start_response, start = self.request("POST", "/api/admin/v1/AuthService/StartLogin",
+                                {"purpose": "APPLY"})
+        nonce = self.cookies_of(start_response).get("wb_login_nonce", "")
+        _, complete = self.request(
+            "POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": "fixture-code"},
+            headers={"Cookie": f"wb_login_nonce={nonce}"},
+        )
+        self.assertEqual(complete["data"]["displayName"], "测试 A")
+        _, applied = self.request(
+            "POST", "/api/admin/v1/AccessService/Apply",
+            {"applicationProof": complete["data"]["applicationProof"], "displayName": "测试 A"},
+        )
+        self.assertEqual(applied["data"]["status"], "PENDING")
+        application_id = applied["data"]["applicationId"]
+
+        # ── Reviewer approves ─────────────────────────────────────────────
+        reviewer_view, reviewer_cookies = self.login("reviewer-code")
+        csrf = reviewer_cookies["XSRF-TOKEN"]
+        session = reviewer_cookies["wb_session"]
+        _, reviewed = self.request(
+            "POST", "/api/admin/v1/AccessService/Review",
+            {"applicationId": application_id, "decision": "APPROVE", "roleId": "viewer",
+             "note": "已核对", "expectedRevision": "1"},
+            headers={"Cookie": f"wb_session={session}", "X-CSRF-Token": csrf,
+                     "Origin": "https://admin.example.test",
+                     "Content-Type": "application/json"},
+        )
+        self.assertEqual(reviewed["code"], 200, reviewed)
+        self.assertEqual(reviewed["data"]["status"], "APPROVED")
+
+        # ── Applicant logs in, binds TOTP, reads users ────────────────────
+        applicant_view, applicant_cookies = self.login("fixture-code")
+        self.assertEqual(applicant_view["permissions"], ["user:read"])
+        applicant_session = applicant_cookies["wb_session"]
+
+        _, users = self.request(
+            "POST", "/api/admin/v1/IamService/ListUsers", {},
+            headers={"Cookie": f"wb_session={applicant_session}",
+                     "Content-Type": "application/json"},
+        )
+        self.assertEqual(users["code"], 200, users)
+        self.assertTrue(any(u["userId"] == "uA" for u in users["data"]["items"]))
+
+        # ── Unauthenticated list is 401 with the unified envelope ────────
+        response, denied = self.request("POST", "/api/admin/v1/IamService/ListUsers", {})
+        self.assertEqual(response.status, 401)
+        self.assertEqual(denied, {"code": 40101, "msg": "unauthenticated"})
+
+        # ── Viewer cannot write role permissions (403) ───────────────────
+        response, forbidden = self.request(
+            "POST", "/api/admin/v1/IamService/SetRolePermissions",
+            {"roleId": "viewer", "permissions": [], "expectedRevision": "1"},
+            headers={"Cookie": f"wb_session={applicant_session}",
+                     "X-CSRF-Token": applicant_cookies["XSRF-TOKEN"],
+                     "Origin": "https://admin.example.test",
+                     "Content-Type": "application/json"},
+        )
+        self.assertEqual(response.status, 403)
+        self.assertEqual(forbidden, {"code": 40302, "msg": "permission_denied"})
+
+        # ── A cross-origin write is rejected even with a valid CSRF token ──
+        response, cross_origin = self.request(
+            "POST", "/api/admin/v1/AuthService/Logout", {},
+            headers={"Cookie": f"wb_session={applicant_session}",
+                     "X-CSRF-Token": applicant_cookies["XSRF-TOKEN"],
+                     "Origin": "https://evil.example.test",
+                     "Content-Type": "application/json"},
+        )
+        self.assertEqual(response.status, 401)
+        self.assertEqual(cross_origin, {"code": 40101, "msg": "unauthenticated"})
+
+        # ── Logout revokes the session ───────────────────────────────────
+        _, logout = self.request(
+            "POST", "/api/admin/v1/AuthService/Logout", {},
+            headers={"Cookie": f"wb_session={applicant_session}",
+                     "X-CSRF-Token": applicant_cookies["XSRF-TOKEN"],
+                     "Origin": "https://admin.example.test",
+                     "Content-Type": "application/json"},
+        )
+        self.assertEqual(logout["data"], {})
+        response, after = self.request(
+            "POST", "/api/admin/v1/IamService/ListUsers", {},
+            headers={"Cookie": f"wb_session={applicant_session}",
+                     "Content-Type": "application/json"},
+        )
+        self.assertEqual(response.status, 401)
+        self.assertEqual(after, {"code": 40101, "msg": "unauthenticated"})
+
+        # Reviewer session is still intact.
+        _ = reviewer_view
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

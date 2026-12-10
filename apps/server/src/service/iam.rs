@@ -1,0 +1,447 @@
+//! IAM service: users, roles, permissions, and sensitive writes.
+
+use time::OffsetDateTime;
+
+use crate::{
+    domain::{ApiError, BusinessCode, FieldError, Permission},
+    proto::admin::v1,
+    service::{AppState, Principal},
+    store::{ConfirmationConsume, WriteAuth},
+};
+
+/// Lists users for a principal with `user:read`.
+///
+/// # Errors
+///
+/// Returns `permission_denied` or `invalid_field`.
+pub async fn list_users(
+    state: &AppState,
+    principal: &Principal,
+    page_size: i32,
+    page_token: &str,
+) -> Result<v1::ListUsersResponse, ApiError> {
+    if !principal.can(Permission::UserRead) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let (size, offset) = crate::service::page_params(page_size, page_token)?;
+    let page = state.store.list_users(size, offset).await?;
+    Ok(v1::ListUsersResponse {
+        items: page.users.into_iter().map(user_item).collect(),
+        next_page_token: page.next_token,
+    })
+}
+
+/// Lists roles for a principal with `role:read`.
+///
+/// # Errors
+///
+/// Returns `permission_denied` or `invalid_field`.
+pub async fn list_roles(
+    state: &AppState,
+    principal: &Principal,
+    page_size: i32,
+    page_token: &str,
+) -> Result<v1::ListRolesResponse, ApiError> {
+    if !principal.can(Permission::RoleRead) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let (size, offset) = crate::service::page_params(page_size, page_token)?;
+    let page = state.store.list_roles(size, offset).await?;
+    Ok(v1::ListRolesResponse {
+        items: page.roles.into_iter().map(role_item).collect(),
+        next_page_token: page.next_token,
+    })
+}
+
+/// Lists the permission dictionary for a principal with `permission:read`.
+///
+/// # Errors
+///
+/// Returns `permission_denied` or `invalid_field`.
+pub fn list_permissions(
+    principal: &Principal,
+    page_size: i32,
+    page_token: &str,
+) -> Result<v1::ListPermissionsResponse, ApiError> {
+    if !principal.can(Permission::PermissionRead) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let (size, offset) = crate::service::page_params(page_size, page_token)?;
+    let all: Vec<Permission> = Permission::all().to_vec();
+    let end = offset.saturating_add(size).min(all.len());
+    let items = all
+        .iter()
+        .skip(offset)
+        .take(size)
+        .map(|permission| v1::PermissionItem {
+            code: permission.code().to_owned(),
+            name: permission.name().to_owned(),
+        })
+        .collect();
+    let next_page_token = if end < all.len() {
+        end.to_string()
+    } else {
+        String::new()
+    };
+    Ok(v1::ListPermissionsResponse {
+        items,
+        next_page_token,
+    })
+}
+
+/// Replaces a role's permission set (sensitive, confirmation-gated).
+///
+/// # Errors
+///
+/// Returns `permission_denied`, `not_found`, `invalid_field`, `revision_conflict`,
+/// or `confirmation_required`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the write mirrors the proto RPC signature with its confirmation token"
+)]
+pub async fn set_role_permissions(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    role_id: &str,
+    permissions: Vec<String>,
+    expected_revision: i64,
+    confirmation_token: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<v1::SetRolePermissionsResponse, ApiError> {
+    if !principal.can(Permission::RolePermissionWrite) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let permissions = parse_permissions(&permissions)?;
+
+    let required = [Permission::RolePermissionWrite];
+    let auth = WriteAuth {
+        session_token,
+        operator_user_id: &principal.user_id,
+        required: &required,
+    };
+
+    if state.config.sensitive_confirmation {
+        if let Some(token) = confirmation_token {
+            let change = canonical_set_permissions_change(role_id, &permissions, expected_revision);
+            match state
+                .store
+                .set_role_permissions(
+                    role_id,
+                    permissions.clone(),
+                    expected_revision,
+                    &auth,
+                    Some(ConfirmationConsume {
+                        token,
+                        session: session_token,
+                        method: "iam.set_role_permissions",
+                        target: role_id,
+                        change: &change,
+                        revision: expected_revision,
+                    }),
+                    now,
+                )
+                .await
+            {
+                Ok(updated) => return Ok(set_role_permissions_response(&updated)),
+                // An expired, unknown, or mismatched token writes nothing but must
+                // still return a recoverable 40901 preview (B3).
+                Err(err) if err.code() == BusinessCode::ConfirmationRequired => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Recovery preview (no token, or a token that no longer applies):
+        // re-read the live authorization and the target's current revision
+        // before issuing a fresh token, so a concurrent write between the
+        // failed consumption and this re-preview is reflected (B3).
+        return Err(preview_set_role_permissions(
+            state,
+            principal,
+            session_token,
+            role_id,
+            &permissions,
+            expected_revision,
+            now,
+        )
+        .await);
+    }
+
+    let updated = state
+        .store
+        .set_role_permissions(role_id, permissions, expected_revision, &auth, None, now)
+        .await?;
+    Ok(set_role_permissions_response(&updated))
+}
+
+/// Assigns a role to a user (sensitive, confirmation-gated).
+///
+/// # Errors
+///
+/// Returns `permission_denied`, `not_found`, `revision_conflict`, or
+/// `confirmation_required`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the write mirrors the proto RPC signature with its confirmation token"
+)]
+pub async fn assign_role(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    user_id: &str,
+    role_id: &str,
+    expected_revision: i64,
+    confirmation_token: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<v1::AssignRoleResponse, ApiError> {
+    if !principal.can(Permission::UserRoleAssign) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+
+    let required = [Permission::UserRoleAssign];
+    let auth = WriteAuth {
+        session_token,
+        operator_user_id: &principal.user_id,
+        required: &required,
+    };
+
+    if state.config.sensitive_confirmation {
+        if let Some(token) = confirmation_token {
+            let change = canonical_assign_role_change(user_id, role_id, expected_revision);
+            match state
+                .store
+                .assign_role(
+                    user_id,
+                    role_id,
+                    expected_revision,
+                    &auth,
+                    Some(ConfirmationConsume {
+                        token,
+                        session: session_token,
+                        method: "iam.assign_role",
+                        target: user_id,
+                        change: &change,
+                        revision: expected_revision,
+                    }),
+                    now,
+                )
+                .await
+            {
+                Ok(updated) => {
+                    return Ok(v1::AssignRoleResponse {
+                        revision: updated.revision,
+                        role_ids: updated.role_ids,
+                    });
+                }
+                // An expired, unknown, or mismatched token writes nothing but must
+                // still return a recoverable 40901 preview (B3).
+                Err(err) if err.code() == BusinessCode::ConfirmationRequired => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Recovery preview (B3): re-read the operator's live authorization, the
+        // target user's revision, and the target role's grantable scope before
+        // issuing a fresh token with the current diff.
+        return Err(preview_assign_role(
+            state,
+            principal,
+            session_token,
+            user_id,
+            role_id,
+            expected_revision,
+            now,
+        )
+        .await);
+    }
+
+    let updated = state
+        .store
+        .assign_role(user_id, role_id, expected_revision, &auth, None, now)
+        .await?;
+    Ok(v1::AssignRoleResponse {
+        revision: updated.revision,
+        role_ids: updated.role_ids,
+    })
+}
+
+/// Maps a role record to a `SetRolePermissionsResponse`.
+fn set_role_permissions_response(
+    role: &crate::store::RoleRecord,
+) -> v1::SetRolePermissionsResponse {
+    v1::SetRolePermissionsResponse {
+        revision: role.revision,
+        permissions: permission_codes(&role.permissions),
+    }
+}
+
+/// Re-reads the live authorization and target version before issuing a fresh
+/// `confirmation_required` preview for a role-permission replacement (B3).
+///
+/// The revalidation and token issuance happen in one store transaction whose
+/// first lock is the shared sensitive-write lock, so the diff can never combine
+/// a stale revision with a newer permission set. Store errors (including
+/// `service_unavailable`) are propagated unchanged.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the recovery preview mirrors the RPC signature"
+)]
+async fn preview_set_role_permissions(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    role_id: &str,
+    permissions: &[Permission],
+    expected_revision: i64,
+    now: OffsetDateTime,
+) -> ApiError {
+    let required = [Permission::RolePermissionWrite];
+    let auth = WriteAuth {
+        session_token,
+        operator_user_id: &principal.user_id,
+        required: &required,
+    };
+    let change = canonical_set_permissions_change(role_id, permissions, expected_revision);
+    let expires_at = now + state.config.confirmation_ttl;
+    match state
+        .store
+        .preview_set_role_permissions(
+            role_id,
+            permissions,
+            expected_revision,
+            &auth,
+            "iam.set_role_permissions",
+            &change,
+            expires_at,
+            now,
+        )
+        .await
+    {
+        Ok(preview) => ApiError::confirmation(
+            &preview.confirmation.token,
+            &crate::service::rfc3339(preview.confirmation.expires_at),
+            preview.diff,
+        ),
+        Err(error) => error,
+    }
+}
+
+/// Re-reads the live authorization, target user revision, and target role
+/// grantable scope before issuing a fresh `confirmation_required` preview for a
+/// role assignment (B3).
+///
+/// The revalidation and token issuance happen in one store transaction whose
+/// first lock is the shared sensitive-write lock. Store errors (including
+/// `service_unavailable`) are propagated unchanged.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the recovery preview mirrors the RPC signature"
+)]
+async fn preview_assign_role(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    user_id: &str,
+    role_id: &str,
+    expected_revision: i64,
+    now: OffsetDateTime,
+) -> ApiError {
+    let required = [Permission::UserRoleAssign];
+    let auth = WriteAuth {
+        session_token,
+        operator_user_id: &principal.user_id,
+        required: &required,
+    };
+    let change = canonical_assign_role_change(user_id, role_id, expected_revision);
+    let expires_at = now + state.config.confirmation_ttl;
+    match state
+        .store
+        .preview_assign_role(
+            user_id,
+            role_id,
+            expected_revision,
+            &auth,
+            "iam.assign_role",
+            &change,
+            expires_at,
+            now,
+        )
+        .await
+    {
+        Ok(preview) => ApiError::confirmation(
+            &preview.confirmation.token,
+            &crate::service::rfc3339(preview.confirmation.expires_at),
+            preview.diff,
+        ),
+        Err(error) => error,
+    }
+}
+
+/// Parses and de-duplicates a permission code list, rejecting unknown codes.
+fn parse_permissions(codes: &[String]) -> Result<Vec<Permission>, ApiError> {
+    let mut permissions = Vec::new();
+    for code in codes {
+        let Some(permission) = Permission::from_code(code) else {
+            return Err(ApiError::invalid_field(vec![FieldError {
+                field: "permissions",
+                reason: "unknown_permission",
+            }]));
+        };
+        if !permissions.contains(&permission) {
+            permissions.push(permission);
+        }
+    }
+    Ok(permissions)
+}
+
+/// Canonical change string for a role permission replacement.
+fn canonical_set_permissions_change(
+    role_id: &str,
+    permissions: &[Permission],
+    revision: i64,
+) -> String {
+    let mut codes: Vec<&str> = permissions
+        .iter()
+        .map(|permission| permission.code())
+        .collect();
+    codes.sort_unstable();
+    format!(
+        "set_role_permissions:{role_id}:{}:{revision}",
+        codes.join(",")
+    )
+}
+
+/// Canonical change string for a role assignment.
+fn canonical_assign_role_change(user_id: &str, role_id: &str, revision: i64) -> String {
+    format!("assign_role:{user_id}:{role_id}:{revision}")
+}
+
+/// Maps a permission slice to its code list in display order.
+fn permission_codes(permissions: &[Permission]) -> Vec<String> {
+    Permission::all()
+        .into_iter()
+        .filter(|permission| permissions.contains(permission))
+        .map(|permission| permission.code().to_owned())
+        .collect()
+}
+
+/// Maps a user record to its proto item view.
+fn user_item(user: crate::store::UserRecord) -> v1::UserItem {
+    v1::UserItem {
+        user_id: user.id,
+        display_name: user.display_name,
+        status: user.status,
+        role_ids: user.role_ids,
+        revision: user.revision,
+    }
+}
+
+/// Maps a role record to its proto item view.
+fn role_item(role: crate::store::RoleRecord) -> v1::RoleItem {
+    v1::RoleItem {
+        role_id: role.id,
+        name: role.name,
+        permissions: permission_codes(&role.permissions),
+        revision: role.revision,
+    }
+}

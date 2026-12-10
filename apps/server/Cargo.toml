@@ -17,7 +17,9 @@ anyhow.workspace = true
 clap.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
 http-body = "1"
+http = "1"
 motore = "0.4.1"
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 time = { version = "0.3", features = ["formatting", "parsing"] }
@@ -28,6 +30,17 @@ tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber.workspace = true
 volo = "0.12.5"
 volo-http = { version = "=0.5.7", default-features = false, features = ["http1", "server"] }
+prost = "0.14"
+prost-types = "0.14"
+pbjson = "0.9"
+secrecy.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+getrandom = "0.2"
+data-encoding = "2"
+hmac = "0.13"
+sha1 = "0.11"
+subtle = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -46,6 +59,13 @@ features = [
 
 [lints]
 workspace = true
+
+[build-dependencies]
+prost-build = "0.14"
+pbjson-build = "0.9"
+# Vendored `protoc` so `build.rs` works without a system protobuf-compiler
+# (and without an extra CI install step).
+protoc-bin-vendored = "3"
 
 [dev-dependencies]
 tempfile.workspace = true

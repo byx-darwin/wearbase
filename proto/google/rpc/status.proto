@@ -1,0 +1,19 @@
+// Standard gRPC status message used by the PB transport to carry error codes.
+//
+// Vendored here so the backend can build and verify the exact `google.rpc.Status`
+// bytes (including the typed `wearbase.admin.v1.BusinessError` detail) without a
+// full gRPC stack. The definition matches googleapis/google/rpc/status.proto.
+syntax = "proto3";
+
+package google.rpc;
+
+import "google/protobuf/any.proto";
+
+message Status {
+  // A `google.rpc.Code`, e.g. 16 for UNAUTHENTICATED.
+  int32 code = 1;
+  // A developer-facing message.
+  string message = 2;
+  // Typed error details, e.g. a `wearbase.admin.v1.BusinessError`.
+  repeated google.protobuf.Any details = 3;
+}
