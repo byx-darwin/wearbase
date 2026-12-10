@@ -5,8 +5,9 @@ use laravel::{
     crypt::{Cipher, Encrypter},
     testing::MakesHttpRequests,
 };
+use prost::Message;
 use serde_json::json;
-use wearbase_server::{app, service::AppState};
+use wearbase_server::{app, proto::admin::v1, service::AppState};
 
 const ORIGIN: &str = "http://localhost";
 
@@ -64,5 +65,99 @@ async fn test_should_mount_operations_and_both_admin_transports() -> anyhow::Res
         .assert_ok()
         .assert_json_path("code", 200);
 
+    Ok(())
+}
+
+fn dingtalk_env(directory: &tempfile::TempDir, secret: &str) -> anyhow::Result<Env> {
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    Ok(Env::from_iter([
+        (
+            "APP_BASE_PATH",
+            directory
+                .path()
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid path"))?,
+        ),
+        ("APP_ENV", "testing"),
+        ("APP_KEY", key.as_str()),
+        ("APP_URL", "https://admin.example.test"),
+        ("ENTERPRISE_PROVIDER", "dingtalk"),
+        ("DINGTALK_CORP_ID", "ding-test-corp"),
+        ("DINGTALK_CLIENT_ID", "ding-test-client"),
+        ("DINGTALK_CLIENT_SECRET", secret),
+        ("OTEL_SDK_DISABLED", "true"),
+        ("QUEUE_CONNECTION", "sync"),
+        ("SESSION_DRIVER", "memory"),
+    ]))
+}
+
+#[tokio::test]
+async fn test_should_start_only_configured_dingtalk_authorization() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let application =
+        app::configure(dingtalk_env(&directory, "fixture-credential")?)?.try_create()?;
+    let origin = "https://admin.example.test";
+    let response = application
+        .post("/api/admin/v1/AuthService/StartLogin")
+        .header("origin", origin)
+        .json(json!({ "purpose": "LOGIN" }))
+        .await;
+    response
+        .assert_ok()
+        .assert_json_path("data.provider", "DINGTALK")
+        .assert_see("login.dingtalk.com/oauth2/auth");
+    let payload = response.json();
+    let authorize_url = payload
+        .pointer("/data/authorizeUrl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing authorization URL"))?;
+    assert!(authorize_url.contains("scope=openid%20corpid"));
+    let authorize = reqwest::Url::parse(authorize_url)?;
+    let pairs: std::collections::HashMap<_, _> = authorize.query_pairs().collect();
+    assert_eq!(
+        pairs.get("corpId").map(AsRef::as_ref),
+        Some("ding-test-corp")
+    );
+    assert_eq!(
+        pairs.get("redirect_uri").map(AsRef::as_ref),
+        Some("https://admin.example.test/login/callback")
+    );
+    assert_eq!(
+        pairs.get("state").map(AsRef::as_ref),
+        payload
+            .pointer("/data/state")
+            .and_then(serde_json::Value::as_str)
+    );
+    assert!(!authorize_url.contains("fixture-credential"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_fail_closed_on_incomplete_dingtalk_configuration() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let application = app::configure(dingtalk_env(&directory, "")?)?.try_create()?;
+    let origin = "https://admin.example.test";
+    application
+        .post("/api/admin/v1/AuthService/StartLogin")
+        .header("origin", origin)
+        .json(json!({ "purpose": "LOGIN" }))
+        .await
+        .assert_status(503)
+        .assert_json_path("code", 50301);
+    let response = application
+        .post("/pb/admin/v1/AuthService/StartLogin")
+        .header("origin", origin)
+        .header("content-type", "application/x-protobuf")
+        .body(
+            v1::StartLoginRequest {
+                purpose: v1::LoginPurpose::Login as i32,
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    response
+        .assert_status(503)
+        .assert_header("content-type", "application/x-protobuf")
+        .assert_cookie_missing("wb_login_nonce");
     Ok(())
 }

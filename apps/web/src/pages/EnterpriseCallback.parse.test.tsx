@@ -22,9 +22,9 @@ function okJson(data: unknown) {
   });
 }
 
-function renderCallback() {
+function renderCallback(callback = "/login/callback?state=s1&code=c1") {
   return render(
-    <MemoryRouter initialEntries={["/login/callback?state=s1&code=c1"]}>
+    <MemoryRouter initialEntries={[callback]}>
       <AuthFlowProvider>
         <RateLimitProvider>
           <Routes>
@@ -110,6 +110,30 @@ describe("enterprise callback empty challenge dispatch (B3.2)", () => {
     expect(screen.queryByText("totp-setup")).not.toBeInTheDocument();
     expect(screen.queryByText("totp-verify")).not.toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("should send the DingTalk callback authCode to the shared login endpoint", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      expect(String(input)).toMatch(/\/AuthService\/CompleteEnterpriseLogin$/);
+      expect(JSON.parse(String(init?.body))).toEqual({ state: "ding-state", code: "ding+code" });
+      return okJson({ challenge: "c1", totpBindingRequired: true });
+    });
+
+    renderCallback("/login/callback?state=ding-state&authCode=ding%2Bcode");
+    expect(await screen.findByText("totp-setup")).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    "state=s1&code=wecom&authCode=ding",
+    "state=s1&state=s2&authCode=ding",
+    "state=s1&authCode=ding&authCode=other",
+    "state=s1&authCode=ding&error=access_denied",
+  ])("should reject ambiguous or denied callbacks without sending credentials (%s)", async (query) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    renderCallback(`/login/callback?${query}`);
+    expect(await screen.findByText("无法完成登录")).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("should route an explicit true flag to first-time TOTP binding", async () => {

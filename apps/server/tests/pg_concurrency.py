@@ -29,6 +29,8 @@ Environment:
     WEARBASE_TEST_PG_ADMIN_URL  admin connection to an empty maintenance DB
     WEARBASE_BINARY            candidate binary (or pass it as argv[1])
     PSQL                       psql executable (default: psql)
+    WEARBASE_TEST_DINGTALK_FLOW Run DingTalk's Volo/JSON/PB fixture flow when set to 1
+                               (requires an isolated local Redis in REDIS_URL)
 
 ``--preflight-only`` checks the admin target and exits without creating
 anything; it is used by the negative regressions that prove a shared database is
@@ -885,6 +887,59 @@ class PgBootstrapTest(unittest.TestCase):
         self.assertNotEqual(self.bootstrap("another-admin").returncode, 0)
         self.assertEqual(fetch(self.database.dsn, "SELECT display_name FROM users;"), "Updated")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM user_roles;"), "0")
+
+    def test_should_bind_only_the_configured_dingtalk_first_admin(self):
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        self.database.verify_target()
+        env = server_environment(self.database.dsn)
+        env.update(
+            ENTERPRISE_PROVIDER="dingtalk",
+            DINGTALK_CORP_ID="ding-tenant",
+            DINGTALK_CLIENT_ID="fixture-client",
+            DINGTALK_CLIENT_SECRET="fixture-secret-for-acceptance",
+        )
+
+        def bootstrap(user_id, option="--dingtalk-user-id", **overrides):
+            return subprocess.run(
+                [str(BINARY), "admin:bootstrap", option, user_id,
+                 "--display-name", "钉钉首位管理员"],
+                env={**env, **overrides}, capture_output=True, text=True, timeout=30,
+            )
+
+        self.assertNotEqual(bootstrap("first-admin", option="--wecom-user-id").returncode, 0)
+        self.assertNotEqual(bootstrap("first-admin", DINGTALK_CLIENT_SECRET="").returncode, 0)
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        result = bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+        self.assertEqual(bootstrap("first-admin").returncode, 0)
+        self.assertNotEqual(bootstrap("another-admin").returncode, 0)
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT subject || ':' || role_id FROM users JOIN user_roles "
+                  "ON users.id = user_roles.user_id;"),
+            "dingtalk:ding-tenant:first-admin:admin",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT count(*) FROM totp_bindings UNION ALL "
+                  "SELECT count(*) FROM admin_sessions;"),
+            "0\n0",
+        )
+
+        if os.environ.get("WEARBASE_TEST_DINGTALK_FLOW") == "1":
+            self.database.verify_target()
+            redis = os.environ.get("REDIS_URL", "")
+            self.assertIn(urlsplit(redis).hostname, ("127.0.0.1", "localhost"),
+                          "DingTalk fixtures require an isolated local Redis URL")
+            subprocess.run(
+                ["cargo", "test", "--offline", "--locked", "-p", "wearbase-server", "--lib",
+                 "test_should_run_dingtalk_admission_from_bootstrap_to_logout_over_http_and_pb",
+                 "--", "--ignored"],
+                cwd=Path(__file__).resolve().parents[3],
+                env=clean_environment(
+                    WEARBASE_DINGTALK_TEST_DATABASE_URL=self.database.dsn,
+                    WEARBASE_DINGTALK_TEST_REDIS_URL=redis,
+                ),
+                check=True, timeout=180,
+            )
 
     def test_should_allow_only_one_concurrent_first_admin(self):
         with ThreadPoolExecutor(max_workers=2) as workers:

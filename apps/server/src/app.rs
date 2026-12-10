@@ -10,8 +10,8 @@ use crate::{
     admin_bootstrap::AdminBootstrap,
     config, deployment,
     domain::{
-        EnterpriseProvider, IdentityVerifier, MockEnterpriseProvider, NoopIdentityVerifier,
-        RateLimiter, WecomIdentityVerifier,
+        DingtalkIdentityVerifier, EnterpriseProvider, IdentityVerifier, MockEnterpriseProvider,
+        NoopIdentityVerifier, RateLimiter, WecomIdentityVerifier,
     },
     routes,
     service::{AppConfig, AppState, RateLimitStore, SystemClock},
@@ -29,6 +29,13 @@ laravel::db::migrations!(fn queue_migrations = "database/queue-migrations");
 ///
 /// Returns an error when the application's environment settings are invalid.
 pub fn configure(env: Env) -> Result<ApplicationBuilder> {
+    configure_with_verifier(env, enterprise_verifier)
+}
+
+pub(crate) fn configure_with_verifier(
+    env: Env,
+    verifier_for: impl FnOnce(&Env, &AppConfig) -> Arc<dyn IdentityVerifier>,
+) -> Result<ApplicationBuilder> {
     let defaults = [
         ("APP_NAME", "wearbase"),
         ("CACHE_STORE", "memory"),
@@ -46,14 +53,7 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
         env.get::<String>("APP_ENV")
             .unwrap_or_else(|| "production".to_owned())
     );
-    let wecom = configured_wecom(&env, &app_config).map(Arc::new);
-    let verifier: Arc<dyn IdentityVerifier> = if app_config.test_identities {
-        Arc::new(MockEnterpriseProvider)
-    } else if let Some(wecom) = wecom.clone() {
-        wecom
-    } else {
-        Arc::new(NoopIdentityVerifier)
-    };
+    let verifier = verifier_for(&env, &app_config);
 
     Ok(Application::configure()
         .with_envs(
@@ -102,33 +102,44 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
                 store,
                 limiter,
             ));
-            app.instance(wecom.clone());
         })
         .with_routing(routes::register))
 }
 
-fn configured_wecom(env: &Env, config: &AppConfig) -> Option<WecomIdentityVerifier> {
-    if config.test_identities || config.enterprise != Some(EnterpriseProvider::Wecom) {
-        return None;
+fn enterprise_verifier(env: &Env, config: &AppConfig) -> Arc<dyn IdentityVerifier> {
+    if config.test_identities {
+        return Arc::new(MockEnterpriseProvider);
     }
-    let wecom = || {
-        let corp_id = env.get::<String>("WECOM_CORP_ID")?;
-        let agent_id = env.get::<String>("WECOM_AGENT_ID")?;
-        let secret = env.get::<String>("WECOM_APP_SECRET")?;
-        let origin = config.public_origin.as_deref()?;
-        WecomIdentityVerifier::new(
-            corp_id,
-            agent_id,
-            SecretString::from(secret),
-            &format!("{origin}/login/callback"),
-        )
-    };
-    let verifier = wecom();
-    if verifier.is_none() {
-        tracing::warn!(
-            "enterprise WeCom sign-in is disabled until its HTTPS origin and application \
-             configuration are available"
-        );
+    if let Some(provider) = config.enterprise {
+        if let Some(verifier) =
+            configured_enterprise(env, config.public_origin.as_deref(), provider)
+        {
+            return verifier;
+        }
+        tracing::warn!(%provider, "enterprise sign-in is unavailable; check application configuration");
     }
-    verifier
+    Arc::new(NoopIdentityVerifier)
+}
+
+fn configured_enterprise(
+    env: &Env,
+    origin: Option<&str>,
+    provider: EnterpriseProvider,
+) -> Option<Arc<dyn IdentityVerifier>> {
+    let callback = format!("{}/login/callback", origin?);
+    match provider {
+        EnterpriseProvider::Wecom => Some(Arc::new(WecomIdentityVerifier::new(
+            env.get("WECOM_CORP_ID")?,
+            env.get("WECOM_AGENT_ID")?,
+            SecretString::from(env.get::<String>("WECOM_APP_SECRET")?),
+            &callback,
+        )?)),
+        EnterpriseProvider::Dingtalk => Some(Arc::new(DingtalkIdentityVerifier::new(
+            env.get("DINGTALK_CORP_ID")?,
+            env.get("DINGTALK_CLIENT_ID")?,
+            SecretString::from(env.get::<String>("DINGTALK_CLIENT_SECRET")?),
+            &callback,
+        )?)),
+        EnterpriseProvider::Feishu => None,
+    }
 }

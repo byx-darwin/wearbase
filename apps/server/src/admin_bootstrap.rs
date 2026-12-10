@@ -1,24 +1,25 @@
 //! Initial administrator provisioning from the server console.
 
-use std::sync::Arc;
-
 use anyhow::{Context, anyhow};
 use laravel::{Application, ErrorContext, console::Console, db};
 
 use crate::{
-    domain::{Permission, WecomIdentityVerifier},
+    domain::{EnterpriseProvider, Permission},
     service::AppState,
     sql_store::SqlStore,
     store::Store,
 };
 
-/// Bind the first administrator to a configured enterprise `WeCom` identity.
+/// Bind the first administrator to the configured enterprise login channel.
 #[derive(clap::Parser)]
-#[command(name = "admin:bootstrap")]
+#[command(name = "admin:bootstrap", group(clap::ArgGroup::new("identity").required(true).args(["wecom_user_id", "dingtalk_user_id"])))]
 pub(crate) struct AdminBootstrap {
     /// Internal member `UserID` from the configured `WeCom` tenant.
     #[arg(long)]
-    wecom_user_id: String,
+    wecom_user_id: Option<String>,
+    /// Internal member `UserID` from the configured `DingTalk` organization.
+    #[arg(long)]
+    dingtalk_user_id: Option<String>,
     /// Display name for the initial account.
     #[arg(long)]
     display_name: String,
@@ -31,13 +32,25 @@ impl AdminBootstrap {
         let Store::Sql(store) = &state.store else {
             return Err(anyhow!("admin:bootstrap requires the PostgreSQL store").into());
         };
-        let wecom = app.resolve::<Option<Arc<WecomIdentityVerifier>>>().await;
-        let wecom = Option::as_ref(&wecom).context(
-            "admin:bootstrap requires a configured WeCom provider and an HTTPS public origin",
-        )?;
-        let subject = wecom
-            .subject_for_user_id(&self.wecom_user_id)
-            .context("enter a valid internal WeCom UserID")?;
+        let (provider, user_id, sign_in_name) = match (
+            self.wecom_user_id.as_deref(),
+            self.dingtalk_user_id.as_deref(),
+        ) {
+            (Some(user_id), None) => (EnterpriseProvider::Wecom, user_id, "WeCom"),
+            (None, Some(user_id)) => (EnterpriseProvider::Dingtalk, user_id, "DingTalk"),
+            _ => return Err(anyhow!("provide exactly one enterprise member UserID").into()),
+        };
+        if state.config.enterprise != Some(provider) || !state.verifier.supports(provider) {
+            return Err(anyhow!(
+                "admin:bootstrap requires the selected {sign_in_name} provider and an HTTPS \
+                 public origin"
+            )
+            .into());
+        }
+        let subject = state
+            .verifier
+            .bootstrap_subject(provider, user_id)
+            .with_context(|| format!("enter a valid internal {sign_in_name} UserID"))?;
         let display_name = self.display_name.trim();
         if display_name.is_empty()
             || display_name.len() > 100
@@ -50,12 +63,13 @@ impl AdminBootstrap {
         }
 
         let initialized = provision(store, &subject, display_name).await?;
-        let message = if initialized {
-            "Initial administrator bound. Use WeCom sign-in to enroll TOTP."
+        if initialized {
+            console.line(format!(
+                "Initial administrator bound. Use {sign_in_name} sign-in to enroll TOTP."
+            ));
         } else {
-            "This identity was already used for administrator bootstrap."
-        };
-        console.line(message);
+            console.line("This identity was already used for administrator bootstrap.");
+        }
         Ok(())
     }
 }
@@ -114,7 +128,7 @@ async fn provision(store: &SqlStore, subject: &str, display_name: &str) -> larav
         .use_write_connection()
         .scalar()
         .await?;
-        let user_id = active_user.context("the selected WeCom identity is not active")?;
+        let user_id = active_user.context("the selected enterprise identity is not active")?;
         db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({user_id}, 'admin')")
             .insert()
             .await?;

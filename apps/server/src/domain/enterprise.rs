@@ -1,11 +1,7 @@
 //! Enterprise identity verification.
 //!
-//! v0.1 enables exactly one of Feishu, `DingTalk`, or `WeCom` as the global login
-//! channel. The real OAuth/OIDC exchange is abstracted behind [`EnterpriseProvider`]
-//! so integration can substitute the provider's SDK. The bundled
-//! [`MockEnterpriseProvider`] maps fixture `code` values to deterministic
-//! identities, which keeps the acceptance scenarios runnable without a live
-//! enterprise sandbox.
+//! Each deployment enables one provider. The deterministic fixture keeps the
+//! acceptance scenarios runnable without a live enterprise sandbox.
 
 use std::{fmt, future::Future, pin::Pin};
 
@@ -13,7 +9,9 @@ use time::OffsetDateTime;
 
 use super::ApiError;
 
+mod dingtalk;
 mod wecom;
+pub use dingtalk::DingtalkIdentityVerifier;
 pub use wecom::WecomIdentityVerifier;
 
 /// The resolved identity of an authenticated enterprise user.
@@ -70,8 +68,36 @@ pub trait IdentityVerifier: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Builds the tenant-scoped subject for an internal user ID supplied by the
+    /// server operator. Only a configured real verifier supports bootstrap.
+    fn bootstrap_subject(&self, _provider: EnterpriseProvider, _user_id: &str) -> Option<String> {
+        None
+    }
+
     /// Resolves the identity for a callback code.
     fn verify<'a>(&'a self, code: &'a str, now: OffsetDateTime) -> IdentityVerification<'a>;
+}
+
+fn https_callback(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.path() == "/login/callback"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+fn enterprise_http_client() -> Option<reqwest::Client> {
+    #[allow(deprecated, reason = "use the same Rustls provider as the SQL client")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()
 }
 
 /// Deterministic fixture verifier for local development and CI.

@@ -1,12 +1,13 @@
-use std::time::Duration;
-
 use reqwest::{Client, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
-use super::{EnterpriseIdentity, EnterpriseProvider, IdentityVerification, IdentityVerifier};
+use super::{
+    EnterpriseIdentity, EnterpriseProvider, IdentityVerification, IdentityVerifier,
+    enterprise_http_client, https_callback,
+};
 use crate::domain::{ApiError, BusinessCode};
 
 const LOGIN_URL: &str = "https://login.work.weixin.qq.com/wwlogin/sso/login";
@@ -47,30 +48,17 @@ impl WecomIdentityVerifier {
         secret: SecretString,
         callback_url: &str,
     ) -> Option<Self> {
-        let callback = Url::parse(callback_url).ok()?;
+        let callback = https_callback(callback_url)?;
         if corp_id.is_empty()
             || !corp_id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
             || !agent_id.parse::<u32>().is_ok_and(|id| id > 0)
             || secret.expose_secret().trim().is_empty()
-            || callback.scheme() != "https"
-            || callback.host_str().is_none()
-            || callback.path() != "/login/callback"
-            || !callback.username().is_empty()
-            || callback.password().is_some()
-            || callback.query().is_some()
-            || callback.fragment().is_some()
         {
             return None;
         }
-        #[allow(deprecated, reason = "use the same Rustls provider as the SQL client")]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()
-            .ok()?;
+        let client = enterprise_http_client()?;
         Some(Self {
             corp_id,
             agent_id,
@@ -82,7 +70,7 @@ impl WecomIdentityVerifier {
         })
     }
 
-    pub(crate) fn subject_for_user_id(&self, user_id: &str) -> Option<String> {
+    fn subject_for_user_id(&self, user_id: &str) -> Option<String> {
         let subject = format!("wecom:{}:{user_id}", self.corp_id);
         if user_id.trim().is_empty()
             || subject.chars().count() > 255
@@ -209,6 +197,13 @@ impl IdentityVerifier for WecomIdentityVerifier {
         Some(url.into())
     }
 
+    fn bootstrap_subject(&self, provider: EnterpriseProvider, user_id: &str) -> Option<String> {
+        if !self.supports(provider) {
+            return None;
+        }
+        self.subject_for_user_id(user_id)
+    }
+
     fn verify<'a>(&'a self, code: &'a str, now: OffsetDateTime) -> IdentityVerification<'a> {
         Box::pin(self.exchange(code, now))
     }
@@ -222,7 +217,7 @@ fn unavailable() -> ApiError {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
