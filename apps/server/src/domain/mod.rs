@@ -15,8 +15,8 @@ use std::fmt;
 
 pub use confirmation::{Confirmation, ConfirmationService};
 pub use enterprise::{
-    DingtalkIdentityVerifier, EnterpriseProvider, IdentityVerification, IdentityVerifier,
-    MockEnterpriseProvider, NoopIdentityVerifier, WecomIdentityVerifier,
+    DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerification,
+    IdentityVerifier, MockEnterpriseProvider, NoopIdentityVerifier, WecomIdentityVerifier,
 };
 pub use ratelimit::RateLimiter;
 use serde::Serialize;

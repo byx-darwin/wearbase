@@ -5,13 +5,19 @@
 
 use std::{fmt, future::Future, pin::Pin};
 
+use reqwest::Response;
+use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
-use super::ApiError;
+use super::{ApiError, BusinessCode};
 
+#[cfg(test)]
+mod acceptance;
 mod dingtalk;
+mod feishu;
 mod wecom;
 pub use dingtalk::DingtalkIdentityVerifier;
+pub use feishu::FeishuIdentityVerifier;
 pub use wecom::WecomIdentityVerifier;
 
 /// The resolved identity of an authenticated enterprise user.
@@ -64,7 +70,12 @@ pub trait IdentityVerifier: Send + Sync + fmt::Debug {
     }
 
     /// Builds the authorization URL for the browser.
-    fn authorize_url(&self, _provider: EnterpriseProvider, _state: &str) -> Option<String> {
+    fn authorize_url(
+        &self,
+        _provider: EnterpriseProvider,
+        _state: &str,
+        _browser_nonce: &str,
+    ) -> Option<String> {
         None
     }
 
@@ -74,8 +85,13 @@ pub trait IdentityVerifier: Send + Sync + fmt::Debug {
         None
     }
 
-    /// Resolves the identity for a callback code.
-    fn verify<'a>(&'a self, code: &'a str, now: OffsetDateTime) -> IdentityVerification<'a>;
+    /// Resolves the identity for a callback code from the validated browser transaction.
+    fn verify<'a>(
+        &'a self,
+        code: &'a str,
+        browser_nonce: &'a str,
+        now: OffsetDateTime,
+    ) -> IdentityVerification<'a>;
 }
 
 fn https_callback(value: &str) -> Option<reqwest::Url> {
@@ -100,6 +116,28 @@ fn enterprise_http_client() -> Option<reqwest::Client> {
         .ok()
 }
 
+fn ascii_identifier(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 16 * 1024;
+
+async fn read_provider_json<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
+    let mut body = Vec::new();
+    let unavailable = || ApiError::new(BusinessCode::ServiceUnavailable);
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if chunk.len() > MAX_PROVIDER_RESPONSE_BYTES - body.len() {
+            return Err(unavailable());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| unavailable())
+}
+
 /// Deterministic fixture verifier for local development and CI.
 ///
 /// Maps the fixture code `fixture-code` to the test identity "测试 A" with
@@ -113,11 +151,21 @@ impl IdentityVerifier for MockEnterpriseProvider {
         true
     }
 
-    fn authorize_url(&self, _provider: EnterpriseProvider, state: &str) -> Option<String> {
+    fn authorize_url(
+        &self,
+        _provider: EnterpriseProvider,
+        state: &str,
+        _browser_nonce: &str,
+    ) -> Option<String> {
         Some(format!("https://id.example.test/auth?state={state}"))
     }
 
-    fn verify<'a>(&'a self, code: &'a str, _now: OffsetDateTime) -> IdentityVerification<'a> {
+    fn verify<'a>(
+        &'a self,
+        code: &'a str,
+        _browser_nonce: &'a str,
+        _now: OffsetDateTime,
+    ) -> IdentityVerification<'a> {
         Box::pin(async move {
             Ok(match code {
                 "fixture-code" => Some(EnterpriseIdentity {
@@ -143,7 +191,12 @@ impl IdentityVerifier for MockEnterpriseProvider {
 pub struct NoopIdentityVerifier;
 
 impl IdentityVerifier for NoopIdentityVerifier {
-    fn verify<'a>(&'a self, _code: &'a str, _now: OffsetDateTime) -> IdentityVerification<'a> {
+    fn verify<'a>(
+        &'a self,
+        _code: &'a str,
+        _browser_nonce: &'a str,
+        _now: OffsetDateTime,
+    ) -> IdentityVerification<'a> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -166,7 +219,7 @@ mod tests {
         )
         .expect("valid WeCom configuration");
         let url = verifier
-            .authorize_url(EnterpriseProvider::Wecom, "a+b&c")
+            .authorize_url(EnterpriseProvider::Wecom, "a+b&c", "nonce")
             .unwrap();
         assert!(url.starts_with("https://login.work.weixin.qq.com/wwlogin/sso/login?"));
         assert!(url.contains("login_type=CorpApp"));

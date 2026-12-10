@@ -30,7 +30,9 @@ Environment:
     WEARBASE_BINARY            candidate binary (or pass it as argv[1])
     PSQL                       psql executable (default: psql)
     WEARBASE_TEST_DINGTALK_FLOW Run DingTalk's Volo/JSON/PB fixture flow when set to 1
-                               (requires an isolated local Redis in REDIS_URL)
+    WEARBASE_TEST_FEISHU_FLOW   Run Feishu's Volo/JSON/PB fixture flow when set to 1
+    WEARBASE_TEST_WECOM_FLOW    Run WeCom's Volo/JSON/PB fixture flow when set to 1
+                               These flows require isolated local Redis in REDIS_URL
 
 ``--preflight-only`` checks the admin target and exits without creating
 anything; it is used by the negative regressions that prove a shared database is
@@ -103,6 +105,8 @@ def _split(url):
         raise TargetRefused("the test target must use a postgres:// or postgresql:// URL")
     if not parts.hostname:
         raise TargetRefused("the test target URL must include a host")
+    if parts.query or parts.fragment:
+        raise TargetRefused("the test target URL must not include connection query parameters or a fragment")
     return parts
 
 
@@ -173,7 +177,8 @@ def psql_argv(url):
 def psql_environment(url):
     parts = _split(url)
     environment = {**os.environ}
-    for key in ("PGPASSWORD", "PGHOST", "PGPORT", "PGUSER", "PGDATABASE"):
+    for key in ("PGPASSWORD", "PGHOST", "PGPORT", "PGUSER", "PGDATABASE",
+                "PGHOSTADDR", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE"):
         environment.pop(key, None)
     if parts.password:
         environment["PGPASSWORD"] = unquote(parts.password)
@@ -753,6 +758,12 @@ class IsolationGuardTest(unittest.TestCase):
         self.assertIn("user tables", output)
         self._assert_untouched()
 
+    def test_should_refuse_connections_with_query_parameters(self):
+        result = self._entry(WEARBASE_TEST_PG_ADMIN_URL=f"{self.shared_dsn}?application_name=fixture")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("connection query parameters", result.stderr)
+        self._assert_untouched()
+
     def test_should_not_fall_back_to_a_generic_database_url(self):
         environment = clean_environment(DATABASE_URL=self.shared_dsn)
         result = subprocess.run(
@@ -924,22 +935,77 @@ class PgBootstrapTest(unittest.TestCase):
             "0\n0",
         )
 
-        if os.environ.get("WEARBASE_TEST_DINGTALK_FLOW") == "1":
-            self.database.verify_target()
-            redis = os.environ.get("REDIS_URL", "")
-            self.assertIn(urlsplit(redis).hostname, ("127.0.0.1", "localhost"),
-                          "DingTalk fixtures require an isolated local Redis URL")
-            subprocess.run(
-                ["cargo", "test", "--offline", "--locked", "-p", "wearbase-server", "--lib",
-                 "test_should_run_dingtalk_admission_from_bootstrap_to_logout_over_http_and_pb",
-                 "--", "--ignored"],
-                cwd=Path(__file__).resolve().parents[3],
-                env=clean_environment(
-                    WEARBASE_DINGTALK_TEST_DATABASE_URL=self.database.dsn,
-                    WEARBASE_DINGTALK_TEST_REDIS_URL=redis,
-                ),
-                check=True, timeout=180,
+        self.run_admission_fixture(
+            "DINGTALK", "test_should_run_dingtalk_admission_from_bootstrap_to_logout_over_http_and_pb"
+        )
+
+    def test_should_bind_only_the_configured_feishu_first_admin(self):
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        self.database.verify_target()
+        env = server_environment(self.database.dsn)
+        env.update(
+            ENTERPRISE_PROVIDER="feishu",
+            FEISHU_TENANT_KEY="feishu-tenant",
+            FEISHU_APP_ID="cli_fixture",
+            FEISHU_APP_SECRET="feishu-fixture-credential",
+        )
+
+        def bootstrap(user_id, option="--feishu-user-id", **overrides):
+            return subprocess.run(
+                [str(BINARY), "admin:bootstrap", option, user_id,
+                 "--display-name", "飞书首位管理员"],
+                env={**env, **overrides}, capture_output=True, text=True, timeout=30,
             )
+
+        self.assertNotEqual(bootstrap("first-admin", option="--wecom-user-id").returncode, 0)
+        self.assertNotEqual(bootstrap("first-admin", option="--dingtalk-user-id").returncode, 0)
+        self.assertNotEqual(bootstrap("first admin").returncode, 0)
+        self.assertNotEqual(bootstrap("first-admin", FEISHU_TENANT_KEY="").returncode, 0)
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        result = bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+        self.assertEqual(bootstrap("first-admin").returncode, 0)
+        self.assertNotEqual(bootstrap("another-admin").returncode, 0)
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT subject || ':' || role_id FROM users JOIN user_roles "
+                  "ON users.id = user_roles.user_id;"),
+            "feishu:feishu-tenant:first-admin:admin",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT count(*) FROM totp_bindings UNION ALL "
+                  "SELECT count(*) FROM admin_sessions;"),
+            "0\n0",
+        )
+        self.run_admission_fixture(
+            "FEISHU", "test_should_run_feishu_admission_and_returning_totp_over_http_and_pb"
+        )
+
+    def test_should_replay_wecom_admission_and_session(self):
+        if os.environ.get("WEARBASE_TEST_WECOM_FLOW") != "1":
+            self.skipTest("enable the WeCom fixture with WEARBASE_TEST_WECOM_FLOW=1")
+        result = self.bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+        self.run_admission_fixture(
+            "WECOM", "test_should_replay_wecom_admission_and_sessions_over_http_and_pb"
+        )
+
+    def run_admission_fixture(self, provider, test):
+        if os.environ.get(f"WEARBASE_TEST_{provider}_FLOW") != "1":
+            return
+        self.database.verify_target()
+        redis = os.environ.get("REDIS_URL", "")
+        self.assertIn(urlsplit(redis).hostname, ("127.0.0.1", "localhost"),
+                      f"{provider} fixtures require an isolated local Redis URL")
+        env = clean_environment(**{
+            f"WEARBASE_{provider}_TEST_DATABASE_URL": self.database.dsn,
+            f"WEARBASE_{provider}_TEST_REDIS_URL": redis,
+            f"WEARBASE_{provider}_TEST_RUN_ID": self.database.run_id,
+        })
+        subprocess.run(
+            ["cargo", "test", "--offline", "--locked", "-p", "wearbase-server", "--lib",
+             test, "--", "--ignored"],
+            cwd=Path(__file__).resolve().parents[3], env=env, check=True, timeout=180,
+        )
 
     def test_should_allow_only_one_concurrent_first_admin(self):
         with ThreadPoolExecutor(max_workers=2) as workers:

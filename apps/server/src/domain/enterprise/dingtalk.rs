@@ -9,14 +9,13 @@ use tokio::sync::Mutex;
 
 use super::{
     EnterpriseIdentity, EnterpriseProvider, IdentityVerification, IdentityVerifier,
-    enterprise_http_client, https_callback,
+    ascii_identifier, enterprise_http_client, https_callback, read_provider_json,
 };
 use crate::domain::{ApiError, BusinessCode};
 
 const LOGIN_URL: &str = "https://login.dingtalk.com/oauth2/auth";
 const API_URL: &str = "https://api.dingtalk.com/";
 const DIRECTORY_URL: &str = "https://oapi.dingtalk.com/";
-const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// Authorization through a single internal `DingTalk` application and organization.
 #[derive(Debug)]
@@ -88,8 +87,8 @@ impl DingtalkIdentityVerifier {
         secret: SecretString,
         callback_url: &str,
     ) -> Option<Self> {
-        if !identifier(&corp_id, 128)
-            || !identifier(&client_id, 128)
+        if !ascii_identifier(&corp_id, 128)
+            || !ascii_identifier(&client_id, 128)
             || !nonempty_value(secret.expose_secret(), 512)
         {
             return None;
@@ -254,7 +253,12 @@ impl IdentityVerifier for DingtalkIdentityVerifier {
         provider == EnterpriseProvider::Dingtalk
     }
 
-    fn authorize_url(&self, provider: EnterpriseProvider, state: &str) -> Option<String> {
+    fn authorize_url(
+        &self,
+        provider: EnterpriseProvider,
+        state: &str,
+        _browser_nonce: &str,
+    ) -> Option<String> {
         if !self.supports(provider) {
             return None;
         }
@@ -277,7 +281,12 @@ impl IdentityVerifier for DingtalkIdentityVerifier {
         self.subject_for_user_id(user_id)
     }
 
-    fn verify<'a>(&'a self, code: &'a str, now: OffsetDateTime) -> IdentityVerification<'a> {
+    fn verify<'a>(
+        &'a self,
+        code: &'a str,
+        _browser_nonce: &'a str,
+        now: OffsetDateTime,
+    ) -> IdentityVerification<'a> {
         Box::pin(self.exchange(code, now))
     }
 }
@@ -286,31 +295,16 @@ fn nonempty_value(value: &str, max_bytes: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
-fn identifier(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_bytes
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
 async fn send(request: RequestBuilder) -> Result<Response, ApiError> {
     // Transport diagnostics can contain the directory request's access token.
     request.send().await.map_err(|_| unavailable())
 }
 
-async fn read_json<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
+async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
     if response.status() != StatusCode::OK {
         return Err(unavailable());
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-            return Err(unavailable());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(|_| unavailable())
+    read_provider_json(response).await
 }
 
 fn unavailable() -> ApiError {

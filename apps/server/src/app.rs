@@ -10,11 +10,11 @@ use crate::{
     admin_bootstrap::AdminBootstrap,
     config, deployment,
     domain::{
-        DingtalkIdentityVerifier, EnterpriseProvider, IdentityVerifier, MockEnterpriseProvider,
-        NoopIdentityVerifier, RateLimiter, WecomIdentityVerifier,
+        DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerifier,
+        MockEnterpriseProvider, NoopIdentityVerifier, RateLimiter, WecomIdentityVerifier,
     },
     routes,
-    service::{AppConfig, AppState, RateLimitStore, SystemClock},
+    service::{AppConfig, AppState, Clock, RateLimitStore, SystemClock},
     short_term::ShortTermStore,
     store::Store,
 };
@@ -29,12 +29,13 @@ laravel::db::migrations!(fn queue_migrations = "database/queue-migrations");
 ///
 /// Returns an error when the application's environment settings are invalid.
 pub fn configure(env: Env) -> Result<ApplicationBuilder> {
-    configure_with_verifier(env, enterprise_verifier)
+    configure_with_runtime(env, enterprise_verifier, Arc::new(SystemClock))
 }
 
-pub(crate) fn configure_with_verifier(
+pub(crate) fn configure_with_runtime(
     env: Env,
     verifier_for: impl FnOnce(&Env, &AppConfig) -> Arc<dyn IdentityVerifier>,
+    clock: Arc<dyn Clock>,
 ) -> Result<ApplicationBuilder> {
     let defaults = [
         ("APP_NAME", "wearbase"),
@@ -98,7 +99,7 @@ pub(crate) fn configure_with_verifier(
             app.instance(AppState::with_store(
                 app_config.clone(),
                 Arc::clone(&verifier),
-                Arc::new(SystemClock),
+                Arc::clone(&clock),
                 store,
                 limiter,
             ));
@@ -140,6 +141,11 @@ fn configured_enterprise(
             SecretString::from(env.get::<String>("DINGTALK_CLIENT_SECRET")?),
             &callback,
         )?)),
-        EnterpriseProvider::Feishu => None,
+        EnterpriseProvider::Feishu => Some(Arc::new(FeishuIdentityVerifier::new(
+            env.get("FEISHU_TENANT_KEY")?,
+            env.get("FEISHU_APP_ID")?,
+            SecretString::from(env.get::<String>("FEISHU_APP_SECRET")?),
+            &callback,
+        )?)),
     }
 }

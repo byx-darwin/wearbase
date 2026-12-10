@@ -183,7 +183,12 @@ impl IdentityVerifier for WecomIdentityVerifier {
         provider == EnterpriseProvider::Wecom
     }
 
-    fn authorize_url(&self, provider: EnterpriseProvider, state: &str) -> Option<String> {
+    fn authorize_url(
+        &self,
+        provider: EnterpriseProvider,
+        state: &str,
+        _browser_nonce: &str,
+    ) -> Option<String> {
         if !self.supports(provider) {
             return None;
         }
@@ -204,7 +209,12 @@ impl IdentityVerifier for WecomIdentityVerifier {
         self.subject_for_user_id(user_id)
     }
 
-    fn verify<'a>(&'a self, code: &'a str, now: OffsetDateTime) -> IdentityVerification<'a> {
+    fn verify<'a>(
+        &'a self,
+        code: &'a str,
+        _browser_nonce: &'a str,
+        now: OffsetDateTime,
+    ) -> IdentityVerification<'a> {
         Box::pin(self.exchange(code, now))
     }
 }
@@ -337,11 +347,92 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(replay.code(), BusinessCode::ChallengeExpired);
-        assert!(verifier.verify("external", now).await.unwrap().is_none());
-        assert!(verifier.verify("expired", now).await.unwrap().is_none());
+        for code in ["external", "expired"] {
+            assert!(verifier.verify(code, "nonce", now).await.unwrap().is_none());
+        }
         timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[derive(Deserialize)]
+    struct FixtureTokenQuery {
+        corpid: String,
+        corpsecret: String,
+    }
+
+    async fn fixture_app_token(
+        axum::extract::Query(query): axum::extract::Query<FixtureTokenQuery>,
+    ) -> axum::Json<serde_json::Value> {
+        assert_eq!(query.corpid, "test-corp");
+        assert_eq!(query.corpsecret, "test-secret-no-network");
+        axum::Json(
+            serde_json::json!({"errcode":0,"access_token":"wecom-fixture-token","expires_in":7200}),
+        )
+    }
+
+    #[derive(Deserialize)]
+    struct FixtureUserQuery {
+        access_token: String,
+        code: String,
+    }
+
+    async fn fixture_user(
+        axum::extract::State(codes): axum::extract::State<
+            Arc<Mutex<std::collections::HashSet<String>>>,
+        >,
+        axum::extract::Query(query): axum::extract::Query<FixtureUserQuery>,
+    ) -> axum::Json<serde_json::Value> {
+        use serde_json::json;
+        assert_eq!(query.access_token, "wecom-fixture-token");
+        let (actor, _) = query.code.split_once('_').unwrap_or_default();
+        let response = match actor {
+            "first-admin" | "employee" if codes.lock().await.insert(query.code.clone()) => {
+                json!({"errcode":0,"userid":actor})
+            }
+            "external" => json!({"errcode":0,"external_userid":"first-admin"}),
+            _ => json!({"errcode":40029}),
+        };
+        axum::Json(response)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL harness database bootstrapped for WeCom and Redis"]
+    async fn test_should_replay_wecom_admission_and_sessions_over_http_and_pb() -> anyhow::Result<()>
+    {
+        use super::super::acceptance::{self, ORIGIN};
+        let provider = EnterpriseProvider::Wecom;
+        let storage = acceptance::Storage::load(provider)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let router = axum::Router::new()
+            .route("/cgi-bin/gettoken", axum::routing::get(fixture_app_token))
+            .route(
+                "/cgi-bin/auth/getuserinfo",
+                axum::routing::get(fixture_user),
+            )
+            .with_state(Arc::new(Mutex::new(std::collections::HashSet::new())));
+        let fixture = tokio::spawn(async move {
+            assert!(axum::serve(listener, router).await.is_ok());
+        });
+        let mut verifier = WecomIdentityVerifier::new(
+            "test-corp".to_owned(),
+            "1000004".to_owned(),
+            SecretString::from("test-secret-no-network"),
+            &format!("{ORIGIN}/login/callback"),
+        )
+        .ok_or_else(|| anyhow::anyhow!("invalid fixture configuration"))?;
+        verifier.api_url = url;
+        let result = acceptance::run_admission(
+            &storage,
+            provider,
+            verifier,
+            "wecom:test-corp:first-admin",
+            &["external_login", "feishu_login", "dingtalk_login"],
+        )
+        .await;
+        fixture.abort();
+        result
     }
 }

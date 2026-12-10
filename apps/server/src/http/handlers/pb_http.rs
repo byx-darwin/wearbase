@@ -59,7 +59,8 @@ pub(crate) async fn dispatch_pb(
                 response = response.with_cookie(api::csrf_cookie(&csrf));
             }
             if let Some(nonce) = ok.browser_nonce {
-                response = response.with_cookie(api::login_nonce_cookie(&nonce));
+                response = response
+                    .with_cookie(api::login_nonce_cookie(&nonce, app.config.secure_cookies));
             }
             if ok.clear_session {
                 // Match the scope the cookies were issued with so the browser

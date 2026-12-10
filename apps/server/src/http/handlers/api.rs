@@ -200,9 +200,10 @@ pub(crate) fn csrf_removal_cookie() -> Cookie {
 }
 
 /// The browser-bound login nonce cookie.
-pub(crate) fn login_nonce_cookie(value: &str) -> Cookie {
+pub(crate) fn login_nonce_cookie(value: &str, secure: bool) -> Cookie {
     Cookie::new(LOGIN_NONCE_COOKIE, value)
         .path("/")
+        .secure(secure)
         .http_only(true)
         .same_site(SameSite::Lax)
 }
@@ -220,8 +221,11 @@ pub(crate) async fn start_login(app: Inject<AppState>, request: Request) -> Resp
     };
     let purpose = v1::LoginPurpose::try_from(body.purpose).unwrap_or_default();
     match service::auth::start_login(&app, purpose, now).await {
-        Ok(outcome) => success(serde_json::to_value(&outcome.view).unwrap_or(Value::Null))
-            .with_cookie(login_nonce_cookie(&outcome.browser_nonce)),
+        Ok(outcome) => {
+            success(serde_json::to_value(&outcome.view).unwrap_or(Value::Null)).with_cookie(
+                login_nonce_cookie(&outcome.browser_nonce, app.config.secure_cookies),
+            )
+        }
         Err(err) => error(err),
     }
 }

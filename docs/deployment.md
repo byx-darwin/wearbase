@@ -35,6 +35,22 @@
 
 本地回归可在 `pg_concurrency.py` 的隔离 PostgreSQL 和 Redis 配置下设置 `WEARBASE_TEST_DINGTALK_FLOW=1`。该场景以本地钉钉协议夹具驱动真实 Volo HTTP、JSON 和 Protobuf 入口。真实扫码需使用测试应用和已登记的 HTTPS 回调地址。
 
+## 飞书部署
+
+在初始化时设置 `ENTERPRISE_PROVIDER=feishu`。填写目标组织的 `FEISHU_TENANT_KEY` 与该组织自建应用的 `FEISHU_APP_ID`，通过服务环境注入 `FEISHU_APP_SECRET`。应用发布后，将首位管理员及验收员工纳入应用可用范围。 [飞书网页登录](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN?lang=zh-CN)
+
+在飞书安全设置登记 `https://<后台域名>/login/callback`，开通获取用户 `user_id` 的字段权限 `contact:user.employee_id:readonly`。服务器用 S256 PKCE 将授权码绑定到本次登录，并以飞书返回的 `tenant_key` 和 `user_id` 核验企业成员。 [飞书获取用户信息](https://open.larkoffice.com/document/uAjLw4CM/ukTMukTMukTM/reference/authen-v1/user_info/get)
+
+从空库迁移后，在服务器终端使用公司通讯录中的成员 **User ID** 绑定首位管理员。随后用对应飞书账号授权登录并完成首次 TOTP。员工获批并首次绑定后，每次重新登录输入当期验证码即可。 [飞书用户标识](https://open.feishu.cn/document/platform-overveiw/basic-concepts/user-identity-introduction/introduction)
+
+```sh
+./wearbase-server migrate --force
+./wearbase-server admin:bootstrap --feishu-user-id '<UserID>' --display-name '<管理员姓名>'
+./wearbase-server serve
+```
+
+在 `pg_concurrency.py` 的隔离 PostgreSQL 和 Redis 配置下设置 `WEARBASE_TEST_FEISHU_FLOW=1`，可回放飞书授权、审批及再次 TOTP 登录。真实回调使用飞书测试应用和已登记的 HTTPS 地址。
+
 ## 配置 Web 和 API 的同源路由
 
 将 Web 包解到 `/srv/wearbase/web/`，其中 `dist/index.html` 是后台入口。在后台域名现有的 Nginx HTTPS `server` 块里包含包内的配置片段。

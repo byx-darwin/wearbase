@@ -161,3 +161,88 @@ async fn test_should_fail_closed_on_incomplete_dingtalk_configuration() -> anyho
         .assert_cookie_missing("wb_login_nonce");
     Ok(())
 }
+
+fn feishu_env(directory: &tempfile::TempDir, tenant: &str) -> Env {
+    let base_path = directory.path().to_string_lossy();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let origin = "https://admin.example.test";
+    Env::from_iter([
+        ("APP_BASE_PATH", base_path.as_ref()),
+        ("APP_ENV", "testing"),
+        ("APP_KEY", key.as_str()),
+        ("PUBLIC_ORIGIN", origin),
+        ("ENTERPRISE_PROVIDER", "feishu"),
+        ("FEISHU_TENANT_KEY", tenant),
+        ("FEISHU_APP_ID", "cli_fixture"),
+        ("FEISHU_APP_SECRET", "feishu-fixture-credential"),
+        ("QUEUE_CONNECTION", "sync"),
+        ("SESSION_DRIVER", "memory"),
+    ])
+}
+
+#[tokio::test]
+async fn test_should_start_feishu_authorization_for_the_configured_tenant() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let origin = "https://admin.example.test";
+    let env = feishu_env(&directory, "feishu-test-tenant");
+    let application = app::configure(env)?.try_create()?;
+    let response = application
+        .post("/api/admin/v1/AuthService/StartLogin")
+        .header("origin", origin)
+        .json(json!({ "purpose": "LOGIN" }))
+        .await;
+    response
+        .assert_ok()
+        .assert_cookie_present("wb_login_nonce")
+        .assert_json_path("data.provider", "FEISHU");
+    let result = response.json();
+    let raw_url = result
+        .pointer("/data/authorizeUrl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing authorization URL"))?;
+    assert!(!raw_url.contains("feishu-fixture-credential"));
+    let url = reqwest::Url::parse(raw_url)?;
+    assert_eq!(url.host_str(), Some("accounts.feishu.cn"));
+    assert_eq!(url.path(), "/open-apis/authen/v1/authorize");
+    let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    for (key, value) in [
+        ("client_id", "cli_fixture"),
+        ("redirect_uri", "https://admin.example.test/login/callback"),
+        ("scope", "contact:user.employee_id:readonly"),
+        ("code_challenge_method", "S256"),
+        ("target_tenant", "feishu-test-tenant"),
+    ] {
+        assert_eq!(query.get(key).map(AsRef::as_ref), Some(value));
+    }
+    let challenge = query
+        .get("code_challenge")
+        .ok_or_else(|| anyhow::anyhow!("missing PKCE challenge"))?;
+    assert_eq!(challenge.len(), 43);
+    assert!(
+        challenge
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    );
+    assert_eq!(
+        query.get("state").map(AsRef::as_ref),
+        result
+            .pointer("/data/state")
+            .and_then(serde_json::Value::as_str)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_fail_closed_when_feishu_has_no_tenant() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let application = app::configure(feishu_env(&directory, ""))?.try_create()?;
+    application
+        .post("/api/admin/v1/AuthService/StartLogin")
+        .header("origin", "https://admin.example.test")
+        .json(json!({ "purpose": "LOGIN" }))
+        .await
+        .assert_status(503)
+        .assert_json_path("code", 50301)
+        .assert_cookie_missing("wb_login_nonce");
+    Ok(())
+}

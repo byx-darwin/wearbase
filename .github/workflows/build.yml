@@ -147,6 +147,9 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         env:
           REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+          WEARBASE_TEST_DINGTALK_FLOW: '1'
+          WEARBASE_TEST_FEISHU_FLOW: '1'
+          WEARBASE_TEST_WECOM_FLOW: '1'
           WEARBASE_TEST_PG_ADMIN_URL: postgresql://postgres:wearbase-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
           make check-agent-sync

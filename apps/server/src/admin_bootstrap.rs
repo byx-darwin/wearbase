@@ -12,14 +12,17 @@ use crate::{
 
 /// Bind the first administrator to the configured enterprise login channel.
 #[derive(clap::Parser)]
-#[command(name = "admin:bootstrap", group(clap::ArgGroup::new("identity").required(true).args(["wecom_user_id", "dingtalk_user_id"])))]
+#[command(name = "admin:bootstrap", group(clap::ArgGroup::new("identity").required(true)))]
 pub(crate) struct AdminBootstrap {
     /// Internal member `UserID` from the configured `WeCom` tenant.
-    #[arg(long)]
+    #[arg(long, group = "identity")]
     wecom_user_id: Option<String>,
     /// Internal member `UserID` from the configured `DingTalk` organization.
-    #[arg(long)]
+    #[arg(long, group = "identity")]
     dingtalk_user_id: Option<String>,
+    /// Internal member `user_id` from the configured Feishu tenant.
+    #[arg(long, group = "identity")]
+    feishu_user_id: Option<String>,
     /// Display name for the initial account.
     #[arg(long)]
     display_name: String,
@@ -35,9 +38,11 @@ impl AdminBootstrap {
         let (provider, user_id, sign_in_name) = match (
             self.wecom_user_id.as_deref(),
             self.dingtalk_user_id.as_deref(),
+            self.feishu_user_id.as_deref(),
         ) {
-            (Some(user_id), None) => (EnterpriseProvider::Wecom, user_id, "WeCom"),
-            (None, Some(user_id)) => (EnterpriseProvider::Dingtalk, user_id, "DingTalk"),
+            (Some(user_id), None, None) => (EnterpriseProvider::Wecom, user_id, "WeCom"),
+            (None, Some(user_id), None) => (EnterpriseProvider::Dingtalk, user_id, "DingTalk"),
+            (None, None, Some(user_id)) => (EnterpriseProvider::Feishu, user_id, "Feishu"),
             _ => return Err(anyhow!("provide exactly one enterprise member UserID").into()),
         };
         if state.config.enterprise != Some(provider) || !state.verifier.supports(provider) {
