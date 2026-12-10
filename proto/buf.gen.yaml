@@ -1,0 +1,23 @@
+# buf generation config — official-toolchain client for the Web.
+#
+# Generates the protobuf-es TypeScript client (message classes + binary
+# serialisation) from the shared IDL into `apps/web/src/generated/pb/`. The Web
+# runtime ships the HTTP/JSON (ProtoJSON) mapping and consumes the plain types
+# emitted by `proto/gen-web-types.mjs` into `apps/web/src/generated/*.ts`; this
+# config is the equivalent for teams that want the full binary client and its
+# `@bufbuild/protobuf` runtime.
+#
+# Requirements: `buf` plus `protoc-gen-es` (`@bufbuild/protoc-gen-es`) on PATH.
+# Run from the repository root:
+#   buf generate proto
+#
+# The generated `*_pb.ts` message classes round-trip ProtoJSON (lowerCamelCase,
+# int64-as-string) through `toJson`/`fromJson`, matching the HTTP envelope's
+# `data` shape and the Web's generated ProtoJSON types.
+version: v2
+plugins:
+  - local: protoc-gen-es
+    out: ../apps/web/src/generated/pb
+    opt:
+      - target=ts
+      - import_extension=none

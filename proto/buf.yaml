@@ -1,0 +1,19 @@
+# buf module configuration for the WearBase admin IDL.
+#
+# The `wearbase.admin.v1` package is the single source of truth shared by the
+# Rust backend and the Web frontend. This module wraps `proto/` (including the
+# vendored `google/rpc/status.proto`) so the official `buf` toolchain can lint,
+# detect breaking changes, and generate typed clients.
+#
+# Run from the repository root:
+#   buf lint proto
+#   buf generate proto
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

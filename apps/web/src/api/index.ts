@@ -1,0 +1,397 @@
+import { request } from "./client";
+import { ApiError } from "./errors";
+import type {
+  Application,
+  ApplyRequest,
+  ApplyResponse,
+  AssignRoleRequest,
+  AssignRoleResponse,
+  BeginTotpBindingRequest,
+  BeginTotpBindingResponse,
+  CompleteEnterpriseLoginRequest,
+  CompleteEnterpriseLoginResponse,
+  CompleteEnterpriseLoginResult,
+  GetApplicationParams,
+  GetSessionResponse,
+  ListPermissionsRequest,
+  ListPermissionsResponse,
+  ListRolesRequest,
+  ListRolesResponse,
+  ListUsersRequest,
+  ListUsersResponse,
+  LoginPurpose,
+  LogoutRequest,
+  LogoutResponse,
+  ReviewRequest,
+  ReviewResponse,
+  SetRolePermissionsRequest,
+  SetRolePermissionsResponse,
+  StartLoginRequest,
+  StartLoginResponse,
+  VerifyTotpRequest,
+  VerifyTotpResponse,
+} from "./types";
+
+// 请求/响应类型由 src/generated/（契约/Rust 唯一写入，生成器 proto/gen-web-types.mjs）
+// 派生，全部 14 个接口的方法参数与返回类型直接消费派生请求/响应消息；可省略字段由
+// 映射层显式处理。`manual` 逐请求标记用户显式操作（重试/查询/提交/退出），绕过自动
+// 请求的限流门控，绝不共享跨 await 的手动作用域。
+
+interface ManualOptions {
+  manual?: boolean;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function invalidResponse(): ApiError {
+  return new ApiError(200, -1, "invalid_response");
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+const APPLICATION_STATUSES = new Set(["PENDING", "APPROVED", "REJECTED"]);
+const ENTERPRISE_PROVIDERS = new Set([
+  "ENTERPRISE_PROVIDER_UNSPECIFIED",
+  "FEISHU",
+  "DINGTALK",
+  "WECOM",
+]);
+
+function isApplicationStatus(value: unknown): boolean {
+  return typeof value === "string" && APPLICATION_STATUSES.has(value);
+}
+
+/** Logout 成功只接受空对象 data（contract.md 夹具 03）。 */
+function assertEmptyObject(data: unknown): void {
+  if (!isObject(data) || Object.keys(data).length > 0) {
+    throw invalidResponse();
+  }
+}
+
+/** 会话视图必要字段（VerifyTotp 与 GetSession 一致：sessionId/userId/permissions/expiresAt）。 */
+function assertSessionView(data: unknown): void {
+  if (
+    !isObject(data) ||
+    !isNonEmptyString(data.sessionId) ||
+    !isNonEmptyString(data.userId) ||
+    !isStringArray(data.permissions) ||
+    !isNonEmptyString(data.expiresAt)
+  ) {
+    throw invalidResponse();
+  }
+}
+
+/** 申请视图：编号与状态为必需字段；displayName/revision/roleId 允许缺省。 */
+function assertApplication(data: unknown): void {
+  if (!isObject(data) || !isNonEmptyString(data.applicationId) || !isApplicationStatus(data.status)) {
+    throw invalidResponse();
+  }
+  if (data.displayName !== undefined && typeof data.displayName !== "string") {
+    throw invalidResponse();
+  }
+  if (data.revision !== undefined && typeof data.revision !== "string") {
+    throw invalidResponse();
+  }
+  if (data.roleId !== undefined && typeof data.roleId !== "string") {
+    throw invalidResponse();
+  }
+}
+
+/** Apply：必须返回已受理的申请编号与状态，才可清除草稿/标记成功。 */
+function assertApplyResponse(data: unknown): void {
+  if (!isObject(data) || !isNonEmptyString(data.applicationId) || !isApplicationStatus(data.status)) {
+    throw invalidResponse();
+  }
+}
+
+/** Review：状态、是否分配角色与最新 revision 均为必需业务字段。 */
+function assertReviewResponse(data: unknown): void {
+  if (
+    !isObject(data) ||
+    !isApplicationStatus(data.status) ||
+    typeof data.roleAssigned !== "boolean" ||
+    !isNonEmptyString(data.revision)
+  ) {
+    throw invalidResponse();
+  }
+}
+
+/** SetRolePermissions：返回最新 revision 与生效权限集，才可宣称已保存。 */
+function assertSetRolePermissionsResponse(data: unknown): void {
+  if (
+    !isObject(data) ||
+    !isNonEmptyString(data.revision) ||
+    !isStringArray(data.permissions)
+  ) {
+    throw invalidResponse();
+  }
+}
+
+/** AssignRole：返回最新 revision 与角色集，才可宣称已保存。 */
+function assertAssignRoleResponse(data: unknown): void {
+  if (!isObject(data) || !isNonEmptyString(data.revision) || !isStringArray(data.roleIds)) {
+    throw invalidResponse();
+  }
+}
+
+function assertStartLoginResponse(data: unknown): void {
+  if (
+    !isObject(data) ||
+    !isNonEmptyString(data.authorizeUrl) ||
+    !isNonEmptyString(data.state) ||
+    typeof data.provider !== "string" ||
+    !ENTERPRISE_PROVIDERS.has(data.provider)
+  ) {
+    throw invalidResponse();
+  }
+}
+
+function assertBeginTotpBindingResponse(data: unknown): void {
+  if (!isObject(data) || !isNonEmptyString(data.secret) || !isNonEmptyString(data.otpauthUri)) {
+    throw invalidResponse();
+  }
+}
+
+function assertListEnvelope(data: unknown, itemValidator: (item: unknown) => boolean): void {
+  if (
+    !isObject(data) ||
+    !Array.isArray(data.items) ||
+    !data.items.every(itemValidator) ||
+    typeof data.nextPageToken !== "string"
+  ) {
+    throw invalidResponse();
+  }
+}
+
+function isUserItem(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isNonEmptyString(value.userId) &&
+    (value.displayName === undefined || typeof value.displayName === "string") &&
+    (value.status === undefined || typeof value.status === "string") &&
+    isStringArray(value.roleIds) &&
+    (value.revision === undefined || typeof value.revision === "string")
+  );
+}
+
+function isRoleItem(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isNonEmptyString(value.roleId) &&
+    (value.name === undefined || typeof value.name === "string") &&
+    isStringArray(value.permissions) &&
+    (value.revision === undefined || typeof value.revision === "string")
+  );
+}
+
+function isPermissionItem(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isNonEmptyString(value.code) &&
+    (value.name === undefined || typeof value.name === "string")
+  );
+}
+
+/**
+ * 企业回调的唯一解析/分流入口：先归一化空字符串，再按「恰有一个有效凭据」构建判别联合。
+ * 校验与后续分流都消费本函数的同一结果，空 challenge 不会被当作 LOGIN。
+ */
+function parseEnterpriseLogin(data: unknown): CompleteEnterpriseLoginResult {
+  if (!isObject(data)) {
+    throw invalidResponse();
+  }
+  const challenge = isNonEmptyString(data.challenge) ? data.challenge : undefined;
+  const proof = isNonEmptyString(data.applicationProof) ? data.applicationProof : undefined;
+  if ((challenge === undefined) === (proof === undefined)) {
+    throw invalidResponse();
+  }
+  if (proof !== undefined) {
+    if (data.displayName !== undefined && typeof data.displayName !== "string") {
+      throw invalidResponse();
+    }
+    if (data.subjectId !== undefined && !isNonEmptyString(data.subjectId)) {
+      throw invalidResponse();
+    }
+    return {
+      kind: "apply",
+      applicationProof: proof,
+      // ProtoJSON 会省略非 optional 标量的缺省值；姓名只用于展示，不用于归属判定。
+      displayName: typeof data.displayName === "string" ? data.displayName : "",
+      subjectId: typeof data.subjectId === "string" ? data.subjectId : undefined,
+    };
+  }
+  // LOGIN 必须显式携带 boolean 首绑标志（IDL optional bool，LOGIN 必现）。缺失或
+  // 字符串等错误类型在校验阶段即拒绝，不能默认成 false 而误入日常验证码页。
+  if (typeof data.totpBindingRequired !== "boolean") {
+    throw invalidResponse();
+  }
+  return {
+    kind: "login",
+    challenge: challenge as string,
+    totpBindingRequired: data.totpBindingRequired,
+  };
+}
+
+function assertEnterpriseLogin(data: unknown): void {
+  parseEnterpriseLogin(data);
+}
+
+function normalizeEnterpriseLogin(
+  data: CompleteEnterpriseLoginResponse,
+): CompleteEnterpriseLoginResult {
+  return parseEnterpriseLogin(data);
+}
+
+export const api = {
+  startLogin(purpose: LoginPurpose): Promise<StartLoginResponse> {
+    const body: StartLoginRequest = { purpose };
+    return request<StartLoginResponse>("/AuthService/StartLogin", {
+      body,
+      manual: true,
+      validate: assertStartLoginResponse,
+    });
+  },
+
+  async completeEnterpriseLogin(
+    state: string,
+    code: string,
+  ): Promise<CompleteEnterpriseLoginResult> {
+    const body: CompleteEnterpriseLoginRequest = { state, code };
+    const data = await request<CompleteEnterpriseLoginResponse>(
+      "/AuthService/CompleteEnterpriseLogin",
+      { body, validate: assertEnterpriseLogin },
+    );
+    return normalizeEnterpriseLogin(data);
+  },
+
+  apply(applicationProof: string, displayName: string): Promise<ApplyResponse> {
+    const body: ApplyRequest = { applicationProof, displayName };
+    return request<ApplyResponse>("/AccessService/Apply", {
+      body,
+      manual: true,
+      validate: assertApplyResponse,
+    });
+  },
+
+  getApplication(
+    params: GetApplicationParams,
+    options: ManualOptions = {},
+  ): Promise<Application> {
+    return request<Application>("/AccessService/GetApplication", {
+      body: params,
+      manual: options.manual === true,
+      validate: assertApplication,
+    });
+  },
+
+  review(params: ReviewRequest): Promise<ReviewResponse> {
+    return request<ReviewResponse>("/AccessService/Review", {
+      body: params,
+      manual: true,
+      validate: assertReviewResponse,
+    });
+  },
+
+  beginTotpBinding(challenge: string): Promise<BeginTotpBindingResponse> {
+    const body: BeginTotpBindingRequest = { challenge };
+    return request<BeginTotpBindingResponse>("/AuthService/BeginTotpBinding", {
+      body,
+      manual: true,
+      validate: assertBeginTotpBindingResponse,
+    });
+  },
+
+  verifyTotp(challenge: string, code: string): Promise<VerifyTotpResponse> {
+    const body: VerifyTotpRequest = { challenge, code };
+    return request<VerifyTotpResponse>("/AuthService/VerifyTotp", {
+      body,
+      manual: true,
+      validate: assertSessionView,
+    });
+  },
+
+  logout(): Promise<LogoutResponse> {
+    const body: LogoutRequest = {};
+    // Logout 成功只接受空对象 data（contract.md 夹具 03）；校验在解除限流门控前执行。
+    return request<LogoutResponse>("/AuthService/Logout", {
+      body,
+      manual: true,
+      validate: assertEmptyObject,
+    });
+  },
+
+  getSession(options: ManualOptions = {}): Promise<GetSessionResponse> {
+    return request<GetSessionResponse>("/session", {
+      method: "GET",
+      csrf: false,
+      manual: options.manual === true,
+      validate: assertSessionView,
+    });
+  },
+
+  listUsers(
+    pageToken = "",
+    pageSize = 20,
+    options: ManualOptions = {},
+  ): Promise<ListUsersResponse> {
+    const body: ListUsersRequest = { pageSize, pageToken };
+    return request<ListUsersResponse>("/IamService/ListUsers", {
+      method: "POST",
+      body,
+      manual: options.manual === true,
+      validate: (data) => assertListEnvelope(data, isUserItem),
+    });
+  },
+
+  listRoles(
+    pageToken = "",
+    pageSize = 20,
+    options: ManualOptions = {},
+  ): Promise<ListRolesResponse> {
+    const body: ListRolesRequest = { pageSize, pageToken };
+    return request<ListRolesResponse>("/IamService/ListRoles", {
+      method: "POST",
+      body,
+      manual: options.manual === true,
+      validate: (data) => assertListEnvelope(data, isRoleItem),
+    });
+  },
+
+  listPermissions(
+    pageToken = "",
+    pageSize = 100,
+    options: ManualOptions = {},
+  ): Promise<ListPermissionsResponse> {
+    const body: ListPermissionsRequest = { pageSize, pageToken };
+    return request<ListPermissionsResponse>("/IamService/ListPermissions", {
+      method: "POST",
+      body,
+      manual: options.manual === true,
+      validate: (data) => assertListEnvelope(data, isPermissionItem),
+    });
+  },
+
+  setRolePermissions(params: SetRolePermissionsRequest): Promise<SetRolePermissionsResponse> {
+    return request<SetRolePermissionsResponse>("/IamService/SetRolePermissions", {
+      body: params,
+      manual: true,
+      validate: assertSetRolePermissionsResponse,
+    });
+  },
+
+  assignRole(params: AssignRoleRequest): Promise<AssignRoleResponse> {
+    return request<AssignRoleResponse>("/IamService/AssignRole", {
+      body: params,
+      manual: true,
+      validate: assertAssignRoleResponse,
+    });
+  },
+};

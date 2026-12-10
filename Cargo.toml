@@ -1,5 +1,8 @@
 [workspace]
-members = ["crates/*", "apps/*"]
+# `apps/web` is a Vite/TypeScript frontend and is not a Rust crate, so it is
+# excluded from the Cargo workspace members.
+members = ["crates/*", "apps/server"]
+exclude = ["apps/web"]
 resolver = "3"
 
 [workspace.package]
@@ -38,8 +41,8 @@ predicates = "3"
 # reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # indicatif = "0.17"
 # console = "0.15"
-# Security: uncomment when your CLI handles secrets, tokens, or passwords.
-secrecy = "0.11"
+# Security: wrap secrets, tokens, and passwords.
+secrecy = "0.10"
 # dotenvy = "0.15"
 # self_update = "0.42"
 # owo-colors = "4"
@@ -88,3 +91,10 @@ indexing_slicing = "warn"
 # Pedantic lints that are too noisy for this template
 similar_names = "allow"
 module_name_repetitions = "allow"
+
+# Keep file and line numbers in debug and test backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

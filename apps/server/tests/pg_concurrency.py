@@ -1,0 +1,1300 @@
+"""PostgreSQL acceptance for the v0.1 confirmation preview and transport parity.
+
+Safety first: this script never uses the generic ``DATABASE_URL`` as a test
+target. It requires ``WEARBASE_TEST_PG_ADMIN_URL``, pointing at an empty
+maintenance database whose role may ``CREATEDB``/``CREATEROLE``. For every run
+the script creates a throw-away database and a throw-away login role with a
+random password, records a random run id in ``wearbase_test_run``, and verifies
+both the database, the role, and that marker before every migration, truncate,
+or trigger change. A target that already contains user tables is refused before
+anything is created or altered.
+
+On top of that isolated target the script runs the SQL concurrency scenarios and
+then the HTTP/PB parity scenarios against the same candidate binary:
+
+* an expired/unknown confirmation token recovering to a full 40901 while the
+  target revision is still current;
+* a target revision changed by another transaction before the sensitive write
+  commits -> 40902 and no write;
+* an authorization revoked by another transaction before the sensitive write
+  commits -> 403, with the target, its revision, and the confirmation token
+  unchanged;
+* dependency failures while issuing the confirmation -> 50301, never 50001;
+* the same 40901/40902/50301 scenarios driven through both the HTTP/JSON and
+  the protobuf entry points, checking the full diff (40901), the absence of
+  confirmation details (40902/50301), and that business data, revisions, and
+  pending confirmations were not changed by the failed write.
+
+Environment:
+    WEARBASE_TEST_PG_ADMIN_URL  admin connection to an empty maintenance DB
+    WEARBASE_BINARY            candidate binary (or pass it as argv[1])
+    PSQL                       psql executable (default: psql)
+
+``--preflight-only`` checks the admin target and exits without creating
+anything; it is used by the negative regressions that prove a shared database is
+refused before migration or truncation.
+"""
+
+import base64
+import http.client
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+
+BINARY_REQUESTED = bool(
+    os.environ.get("WEARBASE_BINARY")
+    or (len(sys.argv) > 1 and not sys.argv[1].startswith("-"))
+)
+BINARY = Path(
+    os.environ.get("WEARBASE_BINARY")
+    or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else "")
+).resolve()
+ADMIN_URL = os.environ.get("WEARBASE_TEST_PG_ADMIN_URL", "")
+LEGACY_DATABASE_URL = os.environ.get("DATABASE_URL", "")
+PSQL = os.environ.get("PSQL", "psql")
+ORIGIN = "https://admin.example.test"
+ADVISORY_KEY = 0x5745415242415345
+ADMIN_TOKEN = "sess-admin-pg"
+ADMIN_CSRF = "csrf-admin-pg"
+ADMIN_PERMISSIONS = [
+    "user:read",
+    "role:read",
+    "permission:read",
+    "access:review",
+    "user:role:assign",
+    "role:permission:write",
+]
+MAINTENANCE_DATABASES = {"postgres", "template1"}
+RESERVED_DATABASE_PREFIX = "wearbase_it_"
+ROLE_STATE_SQL = (
+    "SELECT revision || ':' || COALESCE(string_agg(permission_code, ',' "
+    "ORDER BY permission_code), '') FROM roles r LEFT JOIN role_permissions rp "
+    "ON rp.role_id = r.id WHERE r.id = 'viewer' GROUP BY r.revision;"
+)
+
+# Installed by PgAcceptanceTest.setUpClass once the isolated target is live.
+SERVER_ADDRESS = None
+
+
+class TargetRefused(RuntimeError):
+    """The configured PostgreSQL target is not safe for this test run."""
+
+
+# ── DSN and psql plumbing ────────────────────────────────────────────────────
+
+
+def _split(url):
+    parts = urlsplit(url)
+    if parts.scheme not in ("postgres", "postgresql"):
+        raise TargetRefused("the test target must use a postgres:// or postgresql:// URL")
+    if not parts.hostname:
+        raise TargetRefused("the test target URL must include a host")
+    return parts
+
+
+def _host_port(parts):
+    host = parts.hostname or "localhost"
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    return f"{host}{port}"
+
+
+def _database_name(url):
+    parts = _split(url)
+    name = unquote(parts.path.lstrip("/"))
+    if not name:
+        raise TargetRefused("the test target URL must include a database name")
+    return name
+
+
+def build_dsn(url, user, password, database):
+    """Builds a URL for a dedicated login role without leaking the password."""
+    parts = _split(url)
+    netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{_host_port(parts)}"
+    return urlunsplit((parts.scheme, netloc, "/" + quote(database, safe=""), parts.query, ""))
+
+
+def replace_database(url, database):
+    """Returns the same server/credentials pointed at another database."""
+    parts = _split(url)
+    return urlunsplit((parts.scheme, parts.netloc, "/" + quote(database, safe=""), parts.query, ""))
+
+
+def quote_ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def sql_literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _last_line(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else "no diagnostic"
+
+
+def psql_argv(url):
+    """Builds psql argv with the password and SQL kept out of the command line."""
+    parts = _split(url)
+    command = [
+        PSQL,
+        "-X",
+        "-q",
+        "-A",
+        "-t",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-h",
+        parts.hostname or "localhost",
+    ]
+    if parts.port:
+        command += ["-p", str(parts.port)]
+    if parts.username:
+        command += ["-U", unquote(parts.username)]
+    command += ["-d", unquote(parts.path.lstrip("/"))]
+    return command
+
+
+def psql_environment(url):
+    parts = _split(url)
+    environment = {**os.environ}
+    for key in ("PGPASSWORD", "PGHOST", "PGPORT", "PGUSER", "PGDATABASE"):
+        environment.pop(key, None)
+    if parts.password:
+        environment["PGPASSWORD"] = unquote(parts.password)
+    return environment
+
+
+def run_psql(url, sql, check=True, timeout=90):
+    """Runs SQL over psql stdin so credentials never enter argv or logs."""
+    result = subprocess.run(
+        psql_argv(url),
+        input=sql,
+        env=psql_environment(url),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    if check and result.returncode != 0:
+        raise AssertionError(f"psql failed: {_last_line(result.stderr)}")
+    return result
+
+
+def psql_popen(url, sql, **kwargs):
+    """Starts a long-running psql statement (e.g. one holding a lock)."""
+    process = subprocess.Popen(
+        psql_argv(url),
+        stdin=subprocess.PIPE,
+        env=psql_environment(url),
+        text=True,
+        **kwargs,
+    )
+    if process.stdin is not None:
+        process.stdin.write(sql)
+        process.stdin.close()
+        # `communicate()` must not try to flush the already closed pipe; the
+        # SQL is fully written and psql has received EOF.
+        process.stdin = None
+    return process
+
+
+def fetch(url, sql):
+    return run_psql(url, sql).stdout.strip()
+
+
+# ── Target preflight and isolated database lifecycle ────────────────────────
+
+
+def preflight(admin_url):
+    """Rejects an unsafe admin target before any create/migrate/truncate.
+
+    A maintenance database may be empty or populated; the script never writes
+    into it, it only issues ``CREATE DATABASE``. Any other database that already
+    contains user tables is refused because it may be a shared/business
+    database that a misconfigured environment pointed at.
+    """
+    if not admin_url:
+        raise TargetRefused(
+            "WEARBASE_TEST_PG_ADMIN_URL is required; DATABASE_URL is never used as a test target"
+        )
+    current = fetch(admin_url, "SELECT current_database();")
+    if not current:
+        raise TargetRefused("the admin target did not report a current database")
+    privileges = fetch(
+        admin_url,
+        "SELECT rolcreatedb::int || ':' || rolcreaterole::int FROM pg_roles "
+        "WHERE rolname = current_user;",
+    )
+    if privileges != "1:1":
+        raise TargetRefused("the admin role must have CREATEDB and CREATEROLE")
+    tables = int(
+        fetch(
+            admin_url,
+            "SELECT count(*) FROM information_schema.tables "
+            "WHERE table_schema NOT IN ('pg_catalog', 'information_schema') "
+            "AND table_type = 'BASE TABLE';",
+        )
+    )
+    if current not in MAINTENANCE_DATABASES and tables:
+        raise TargetRefused(
+            f"refusing to use database {current!r}: it already contains {tables} "
+            "user tables; point WEARBASE_TEST_PG_ADMIN_URL at an empty maintenance database"
+        )
+    return current
+
+
+class IsolatedDatabase:
+    """A per-run database and login role with an ownership marker."""
+
+    def __init__(self, admin_url, dsn, database, role, run_id):
+        self.admin_url = admin_url
+        self.dsn = dsn
+        self.database = database
+        self.role = role
+        self.run_id = run_id
+
+    @classmethod
+    def create(cls, admin_url):
+        preflight(admin_url)
+        token = secrets.token_hex(8)
+        database = f"{RESERVED_DATABASE_PREFIX}{token}"
+        role = f"wb_it_{token}"
+        password = secrets.token_urlsafe(24)
+        run_id = f"wearbase-run-{token}"
+        collision = fetch(
+            admin_url,
+            f"SELECT count(*) FROM pg_database WHERE datname = {sql_literal(database)};",
+        )
+        if collision != "0":
+            raise TargetRefused(f"refusing to reuse existing database {database!r}")
+        run_psql(
+            admin_url,
+            f"CREATE ROLE {quote_ident(role)} LOGIN PASSWORD {sql_literal(password)};",
+            check=True,
+        )
+        try:
+            run_psql(
+                admin_url,
+                f"CREATE DATABASE {quote_ident(database)} OWNER {quote_ident(role)};",
+                check=True,
+            )
+        except Exception:
+            run_psql(admin_url, f"DROP ROLE IF EXISTS {quote_ident(role)};", check=False)
+            raise
+        instance = cls(admin_url, build_dsn(admin_url, role, password, database), database, role, run_id)
+        try:
+            instance._verify_identity()
+            run_psql(
+                instance.dsn,
+                "CREATE TABLE wearbase_test_run (run_id text PRIMARY KEY, "
+                "created_at timestamptz NOT NULL DEFAULT now());",
+            )
+            run_psql(
+                instance.dsn,
+                f"INSERT INTO wearbase_test_run (run_id) VALUES ({sql_literal(run_id)});",
+            )
+            instance.verify_target()
+        except Exception:
+            instance.drop()
+            raise
+        return instance
+
+    def _verify_identity(self):
+        actual = fetch(self.dsn, "SELECT current_user || ':' || current_database();")
+        expected = f"{self.role}:{self.database}"
+        if actual != expected:
+            raise TargetRefused(
+                f"refusing to use target {actual!r}; expected the run-owned {expected!r}"
+            )
+        if not self.database.startswith(RESERVED_DATABASE_PREFIX) or self.run_id.rsplit("-", 1)[-1] not in self.database:
+            raise TargetRefused(
+                f"refusing to use database {self.database!r}; it lacks this run's reserved name"
+            )
+
+    def verify_target(self):
+        """Fails closed unless the connection is this run's marked database."""
+        self._verify_identity()
+        result = run_psql(
+            self.dsn,
+            "SELECT run_id FROM wearbase_test_run ORDER BY run_id;",
+            check=False,
+        )
+        if result.returncode != 0:
+            raise TargetRefused(
+                f"refusing to use database {self.database!r}: the run ownership marker is missing"
+            )
+        markers = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if markers != [self.run_id]:
+            raise TargetRefused(
+                f"refusing to use database {self.database!r}: marker {markers!r} "
+                f"does not belong to run {self.run_id!r}"
+            )
+        return self
+
+    def drop(self):
+        if (
+            not self.database.startswith(RESERVED_DATABASE_PREFIX)
+            or self.run_id.rsplit("-", 1)[-1] not in self.database
+        ):
+            raise TargetRefused(f"refusing to drop non-run database {self.database!r}")
+        database = quote_ident(self.database)
+        run_psql(
+            self.admin_url,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            f"WHERE datname = {sql_literal(self.database)} AND pid <> pg_backend_pid();",
+            check=False,
+        )
+        run_psql(self.admin_url, f"DROP DATABASE IF EXISTS {database};", check=False)
+        run_psql(
+            self.admin_url,
+            f"DROP ROLE IF EXISTS {quote_ident(self.role)};",
+            check=False,
+        )
+
+
+# ── Server lifecycle ────────────────────────────────────────────────────────
+
+
+def clean_environment(**overrides):
+    """Builds a subprocess environment without ambient database credentials."""
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GIT_CONFIG_", "GIT_"))
+    }
+    for key in (
+        "DATABASE_URL",
+        "WEARBASE_TEST_PG_ADMIN_URL",
+        "WEARBASE_BINARY",
+        "PGPASSWORD",
+        "PGHOST",
+        "PGPORT",
+        "PGUSER",
+        "PGDATABASE",
+    ):
+        environment.pop(key, None)
+    environment.update({key: str(value) for key, value in overrides.items()})
+    return environment
+
+
+def server_environment(dsn):
+    return clean_environment(
+        APP_ENV="testing",
+        APP_KEY="base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
+        SERVER_ADDR="127.0.0.1:0",
+        DATABASE_URL=dsn,
+        STORE_DRIVER="sql",
+        SESSION_DRIVER="memory",
+        CACHE_STORE="memory",
+        QUEUE_CONNECTION="sync",
+        RATE_LIMIT_STORE="memory",
+        RATE_LIMIT="1000",
+        SESSION_SECURE_COOKIE="false",
+        PUBLIC_ORIGIN=ORIGIN,
+        ENTERPRISE_PROVIDER="mock",
+    )
+
+
+def migrate(database):
+    database.verify_target()
+    result = subprocess.run(
+        [str(BINARY), "migrate", "--force"],
+        env=server_environment(database.dsn),
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"migrate failed: {_last_line(result.stderr)}")
+    database.verify_target()
+
+
+def seed(database):
+    database.verify_target()
+    run_psql(
+        database.dsn,
+        """
+        TRUNCATE access_applications, users, roles, permissions, role_permissions,
+                 user_roles, totp_bindings, totp_challenge_consumptions,
+                 admin_sessions, admin_confirmations;
+        INSERT INTO roles (id, name, revision) VALUES
+            ('viewer', 'Viewer', 1), ('admin', 'Admin', 1);
+        INSERT INTO permissions (code, name) VALUES
+            ('user:read', '查看用户'), ('role:read', '查看角色'),
+            ('permission:read', '查看权限'), ('access:review', '审批申请'),
+            ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限');
+        INSERT INTO role_permissions (role_id, permission_code)
+            SELECT 'admin', code FROM permissions;
+        INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
+        INSERT INTO users (id, subject, display_name, status, revision) VALUES
+            ('admin', 'admin', '管理员', 'ACTIVE', 1),
+            ('uA', 'uA', '测试 A', 'ACTIVE', 1);
+        INSERT INTO user_roles (user_id, role_id) VALUES ('admin', 'admin'), ('uA', 'viewer');
+        INSERT INTO admin_sessions
+            (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES ('%s', 'pub-admin', 'admin', '%s', '%s', 4102444800);
+        """
+        % (ADMIN_TOKEN, ",".join(ADMIN_PERMISSIONS), ADMIN_CSRF),
+    )
+
+
+def start_server(database, directory):
+    log = Path(directory) / "server.log"
+    errors = Path(directory) / "stderr.log"
+    with log.open("wb") as output, errors.open("wb") as stderr:
+        process = subprocess.Popen(
+            [str(BINARY), "serve", "--port", "0"],
+            cwd=directory,
+            env=server_environment(database.dsn),
+            stdout=output,
+            stderr=stderr,
+        )
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f"server exited early: {_last_line(errors.read_text())}")
+        for line in log.read_text().splitlines():
+            if line.startswith("Listening on "):
+                host, port = line.removeprefix("Listening on ").rsplit(":", 1)
+                return process, (host, int(port))
+        time.sleep(0.05)
+    process.kill()
+    raise AssertionError("server did not announce a listener")
+
+
+# ── Minimal protobuf codec and transport helpers ────────────────────────────
+
+
+def varint(value):
+    value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        bits = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(bits | 0x80)
+        else:
+            out.append(bits)
+            return bytes(out)
+
+
+def tag_varint(number, value):
+    return varint((number << 3) | 0) + varint(value)
+
+
+def tag_bytes(number, data):
+    return varint((number << 3) | 2) + varint(len(data)) + data
+
+
+def message(fields):
+    return b"".join(fields)
+
+
+def parse_varint(data, pos):
+    value = 0
+    shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+
+
+def parse(data):
+    fields = []
+    pos = 0
+    while pos < len(data):
+        key, pos = parse_varint(data, pos)
+        number = key >> 3
+        wire = key & 0x7
+        if wire == 0:
+            value, pos = parse_varint(data, pos)
+        elif wire == 2:
+            length, pos = parse_varint(data, pos)
+            value = data[pos:pos + length]
+            pos += length
+        elif wire == 1:
+            value = data[pos:pos + 8]
+            pos += 8
+        elif wire == 5:
+            value = data[pos:pos + 4]
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+        fields.append((number, wire, value))
+    return fields
+
+
+def first_varint(fields, number, default=None):
+    return next((value for field, _, value in fields if field == number), default)
+
+
+def first_bytes(fields, number):
+    return next((value for field, _, value in fields if field == number), None)
+
+
+def first_str(fields, number, default=None):
+    value = first_bytes(fields, number)
+    return value.decode() if value is not None else default
+
+
+def str_fields(fields, number):
+    return [value for field, wire, value in fields if field == number and wire == 2]
+
+
+def http_request(method, route, body=None):
+    connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+    try:
+        headers = {"Content-Type": "application/json", "Origin": ORIGIN}
+        headers["Cookie"] = f"wb_session={ADMIN_TOKEN}"
+        headers["X-CSRF-Token"] = ADMIN_CSRF
+        connection.request(method, route, body=json.dumps(body or {}), headers=headers)
+        response = connection.getresponse()
+        return response, response.read()
+    finally:
+        connection.close()
+
+
+def pb_request(route, body=b""):
+    connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+    try:
+        headers = {
+            "Origin": ORIGIN,
+            "Cookie": f"wb_session={ADMIN_TOKEN}",
+            "X-CSRF-Token": ADMIN_CSRF,
+            "Content-Type": "application/x-protobuf",
+        }
+        connection.request("POST", route, body=body, headers=headers)
+        response = connection.getresponse()
+        return response, response.read()
+    finally:
+        connection.close()
+
+
+def set_role_permissions(token=None, permissions=None, revision=1):
+    payload = {
+        "roleId": "viewer",
+        "permissions": permissions or ["user:read", "role:read"],
+        "expectedRevision": revision,
+    }
+    if token:
+        payload["confirmationToken"] = token
+    return http_request("POST", "/api/admin/v1/IamService/SetRolePermissions", payload)
+
+
+def pb_set_role_permissions(token=None, permissions=None, revision=1):
+    fields = [tag_bytes(1, b"viewer")]
+    fields += [tag_bytes(2, item.encode()) for item in (permissions or ["user:read", "role:read"])]
+    fields.append(tag_varint(3, revision))
+    if token:
+        fields.append(tag_bytes(4, token.encode()))
+    return pb_request("/pb/admin/v1/IamService/SetRolePermissions", message(fields))
+
+
+def envelope(raw):
+    return json.loads(raw.decode())
+
+
+def pb_business(raw):
+    """Decodes google.rpc.Status + BusinessError from a PB error response."""
+    status = parse(raw)
+    details = str_fields(status, 3)
+    if not details:
+        raise AssertionError(f"PB error has no typed detail: {raw!r}")
+    any_message = parse(details[0])
+    business = parse(first_bytes(any_message, 2) or b"")
+    confirmation = None
+    confirmation_raw = first_bytes(business, 4)
+    if confirmation_raw is not None:
+        detail = parse(confirmation_raw)
+        diff_raw = first_bytes(detail, 3)
+        diff = None
+        if diff_raw is not None:
+            diff_fields = parse(diff_raw)
+            diff = {
+                "target": first_str(diff_fields, 1, ""),
+                "before": first_str(diff_fields, 2, "{}"),
+                "after": first_str(diff_fields, 3, "{}"),
+            }
+        confirmation = {
+            "confirmationToken": first_str(detail, 1, ""),
+            "expiresAt": first_str(detail, 2, ""),
+            "diff": diff,
+        }
+    return {
+        "rpc": first_varint(status, 1),
+        "message": first_str(status, 2, ""),
+        "code": first_varint(business, 1),
+        "msg": first_str(business, 2, ""),
+        "confirmation": confirmation,
+    }
+
+
+# ── Negative regressions for the isolation entry ────────────────────────────
+
+
+class IsolationGuardTest(unittest.TestCase):
+    """Proves the entry refuses unsafe targets before it can destroy data."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not ADMIN_URL:
+            raise unittest.SkipTest("set WEARBASE_TEST_PG_ADMIN_URL to run the isolation guard")
+        preflight(ADMIN_URL)
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.shared_database = f"wearbase_shared_{secrets.token_hex(6)}"
+        run_psql(
+            ADMIN_URL,
+            f"CREATE DATABASE {quote_ident(self.shared_database)};",
+            check=True,
+        )
+        self.shared_dsn = replace_database(ADMIN_URL, self.shared_database)
+        self.addCleanup(self._drop_shared)
+        run_psql(
+            self.shared_dsn,
+            "CREATE TABLE sentinel_accounts (id text PRIMARY KEY, note text NOT NULL);"
+            "INSERT INTO sentinel_accounts (id, note) VALUES "
+            "('sentinel-1', 'must survive'), ('sentinel-2', 'must survive');",
+        )
+
+    def _drop_shared(self):
+        run_psql(
+            ADMIN_URL,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            f"WHERE datname = {sql_literal(self.shared_database)} "
+            "AND pid <> pg_backend_pid();",
+            check=False,
+        )
+        run_psql(
+            ADMIN_URL,
+            f"DROP DATABASE IF EXISTS {quote_ident(self.shared_database)};",
+            check=False,
+        )
+
+    def _entry(self, **overrides):
+        environment = clean_environment(**overrides)
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--preflight-only"],
+            env=environment,
+            text=True,
+            capture_output=True,
+            timeout=90,
+        )
+
+    def _acceptance_entry(self, *arguments, **overrides):
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *arguments],
+            env=clean_environment(**overrides),
+            text=True,
+            capture_output=True,
+            timeout=90,
+        )
+
+    def _assert_candidate_refused(self, result, candidate):
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("refusing", output.lower())
+        self.assertIn("candidate binary", output.lower())
+        self.assertIn(str(candidate), output)
+        self.assertIn("was not started", output.lower())
+        self.assertNotIn("Ran ", output, "no test may run when the candidate is unusable")
+        self._assert_untouched()
+
+    def _assert_untouched(self):
+        self.assertEqual(
+            fetch(self.shared_dsn, "SELECT count(*) FROM sentinel_accounts;"),
+            "2",
+            "sentinel rows must survive a refused entry",
+        )
+        self.assertEqual(
+            fetch(
+                self.shared_dsn,
+                "SELECT count(*) FROM sentinel_accounts WHERE note = 'must survive';",
+            ),
+            "2",
+        )
+        self.assertEqual(
+            fetch(self.shared_dsn, "SELECT to_regclass('public.admin_sessions') IS NULL;"),
+            "t",
+            "the entry must not migrate a shared database",
+        )
+        self.assertEqual(
+            fetch(self.shared_dsn, "SELECT to_regclass('public.wearbase_test_run') IS NULL;"),
+            "t",
+            "the entry must not claim a shared database as its own",
+        )
+
+    def test_should_refuse_a_shared_database_before_touching_it(self):
+        result = self._entry(WEARBASE_TEST_PG_ADMIN_URL=self.shared_dsn)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        self.assertIn("refusing", output.lower())
+        self.assertIn(self.shared_database, output)
+        self.assertIn("user tables", output)
+        self._assert_untouched()
+
+    def test_should_not_fall_back_to_a_generic_database_url(self):
+        environment = clean_environment(DATABASE_URL=self.shared_dsn)
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--preflight-only"],
+            env=environment,
+            text=True,
+            capture_output=True,
+            timeout=90,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        self.assertIn("refusing", output.lower())
+        self.assertIn("WEARBASE_TEST_PG_ADMIN_URL", output)
+        self._assert_untouched()
+
+    def test_should_refuse_a_missing_candidate_binary_before_sql_acceptance(self):
+        candidate = Path(self.scratch.name) / "missing-candidate"
+        result = self._acceptance_entry(
+            str(candidate), WEARBASE_TEST_PG_ADMIN_URL=self.shared_dsn
+        )
+        self._assert_candidate_refused(result, candidate)
+        self.assertIn("does not exist", (result.stdout + result.stderr).lower())
+
+    def test_should_refuse_a_non_executable_candidate_binary_before_sql_acceptance(self):
+        candidate = Path(self.scratch.name) / "candidate-not-executable"
+        candidate.write_text("#!/bin/sh\nexit 0\n")
+        candidate.chmod(0o644)
+        result = self._acceptance_entry(
+            WEARBASE_TEST_PG_ADMIN_URL=self.shared_dsn,
+            WEARBASE_BINARY=str(candidate),
+        )
+        self._assert_candidate_refused(result, candidate)
+        self.assertIn("not executable", (result.stdout + result.stderr).lower())
+
+    def test_should_refuse_when_the_isolated_factory_is_pointed_at_a_shared_target(self):
+        # The factory is the actual entry used by PgAcceptanceTest.setUpClass;
+        # it must run the same preflight and never create/migrate/truncate first.
+        with self.assertRaises(TargetRefused):
+            IsolatedDatabase.create(self.shared_dsn)
+        self._assert_untouched()
+
+    def test_should_refuse_a_marker_that_belongs_to_another_run(self):
+        database = IsolatedDatabase.create(ADMIN_URL)
+        try:
+            run_psql(
+                database.dsn,
+                "UPDATE wearbase_test_run SET run_id = 'wearbase-run-other';",
+            )
+            with self.assertRaises(TargetRefused):
+                database.verify_target()
+        finally:
+            database.drop()
+        self.assertEqual(
+            fetch(
+                ADMIN_URL,
+                f"SELECT count(*) FROM pg_database WHERE datname = {sql_literal(database.database)};",
+            ),
+            "0",
+        )
+
+
+# ── Isolated real-PostgreSQL acceptance ─────────────────────────────────────
+
+
+class PgAcceptanceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        global SERVER_ADDRESS
+        if not ADMIN_URL:
+            raise unittest.SkipTest("set WEARBASE_TEST_PG_ADMIN_URL to run the PostgreSQL acceptance")
+        candidate_problem = _candidate_binary_problem()
+        if candidate_problem is not None:
+            raise AssertionError(f"cannot start the PostgreSQL acceptance: {candidate_problem}")
+        cls.database = IsolatedDatabase.create(ADMIN_URL)
+        try:
+            migrate(cls.database)
+            cls.directory = tempfile.TemporaryDirectory()
+            cls.process, SERVER_ADDRESS = start_server(cls.database, cls.directory.name)
+        except Exception:
+            cls.database.drop()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "process", None) is not None:
+            cls.process.terminate()
+            try:
+                cls.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                cls.process.kill()
+                cls.process.wait()
+        if getattr(cls, "directory", None) is not None:
+            cls.directory.cleanup()
+        if getattr(cls, "database", None) is not None:
+            cls.database.drop()
+
+    def setUp(self):
+        self.database.verify_target()
+        seed(self.database)
+
+    def _role_state(self):
+        return fetch(self.database.dsn, ROLE_STATE_SQL)
+
+    def _confirmation_count(self, token=None):
+        where = "" if token is None else f" WHERE token = {sql_literal(token)}"
+        return int(fetch(self.database.dsn, f"SELECT count(*) FROM admin_confirmations{where};"))
+
+    def _create_failing_confirmation_trigger(self):
+        self.database.verify_target()
+        run_psql(
+            self.database.dsn,
+            """
+            CREATE OR REPLACE FUNCTION fail_confirmation() RETURNS trigger AS $$
+            BEGIN RAISE EXCEPTION 'confirmation store unavailable'; END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER fail_confirmation BEFORE INSERT ON admin_confirmations
+            FOR EACH ROW EXECUTE FUNCTION fail_confirmation();
+            """,
+        )
+        self.addCleanup(
+            run_psql,
+            self.database.dsn,
+            "DROP TRIGGER IF EXISTS fail_confirmation ON admin_confirmations; "
+            "DROP FUNCTION IF EXISTS fail_confirmation();",
+            False,
+        )
+
+    # ── HTTP/PB parity: 40901 ───────────────────────────────────────────────
+
+    def test_should_return_full_40901_over_http_and_pb_without_business_change(self):
+        self.assertEqual(self._role_state(), "1:user:read")
+        self.assertEqual(self._confirmation_count(), 0)
+
+        response, raw = set_role_permissions(token="expired-token")
+        self.assertEqual(response.status, 409, raw)
+        self.assertIsNotNone(response.getheader("x-request-id"), "HTTP request id is required")
+        body = envelope(raw)
+        self.assertEqual(body["code"], 40901)
+        self.assertEqual(body["msg"], "confirmation_required")
+        http_data = body["data"]
+        self.assertTrue(http_data["confirmationToken"])
+        self.assertRegex(
+            http_data["expiresAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        )
+        self.assertEqual(
+            http_data["diff"],
+            {
+                "target": "viewer",
+                "before": {"permissions": ["user:read"]},
+                "after": {"permissions": ["user:read", "role:read"]},
+            },
+        )
+        self.assertEqual(self._role_state(), "1:user:read", "40901 must not write")
+        self.assertEqual(
+            self._confirmation_count(http_data["confirmationToken"]),
+            1,
+            "40901 recovery must persist exactly its pending confirmation",
+        )
+        self.assertEqual(self._confirmation_count(), 1)
+
+        response, raw = pb_set_role_permissions(token="expired-token")
+        self.assertEqual(response.status, 409, raw)
+        self.assertIsNotNone(response.getheader("x-request-id"), "PB request id is required")
+        business = pb_business(raw)
+        self.assertEqual(business["rpc"], 9)  # FAILED_PRECONDITION
+        self.assertEqual(business["code"], 40901)
+        self.assertEqual(business["msg"], "confirmation_required")
+        pb_confirmation = business["confirmation"]
+        self.assertIsNotNone(pb_confirmation, "PB 40901 must carry the confirmation detail")
+        self.assertTrue(pb_confirmation["confirmationToken"])
+        self.assertRegex(
+            pb_confirmation["expiresAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        )
+        self.assertEqual(
+            {
+                "target": pb_confirmation["diff"]["target"],
+                "before": json.loads(pb_confirmation["diff"]["before"]),
+                "after": json.loads(pb_confirmation["diff"]["after"]),
+            },
+            http_data["diff"],
+            "HTTP and PB must expose the same complete diff",
+        )
+        self.assertEqual(self._role_state(), "1:user:read", "PB 40901 must not write")
+        self.assertEqual(
+            self._confirmation_count(pb_confirmation["confirmationToken"]),
+            1,
+            "PB 40901 recovery must persist exactly its pending confirmation",
+        )
+        self.assertEqual(self._confirmation_count(), 2)
+
+    # ── HTTP/PB parity: 40902 ───────────────────────────────────────────────
+
+    def test_should_return_40902_without_confirmation_detail_over_http_and_pb(self):
+        # HTTP first.
+        response, raw = set_role_permissions()
+        self.assertEqual(response.status, 409, raw)
+        token = envelope(raw)["data"]["confirmationToken"]
+        run_psql(self.database.dsn, "UPDATE roles SET revision = 2 WHERE id = 'viewer';")
+        response, raw = set_role_permissions(token=token)
+        self.assertEqual(response.status, 409, raw)
+        self.assertIsNotNone(response.getheader("x-request-id"))
+        conflict = envelope(raw)
+        self.assertEqual(conflict["code"], 40902)
+        self.assertEqual(conflict["msg"], "revision_conflict")
+        self.assertNotIn("data", conflict, "40902 must not expose confirmation details")
+        self.assertEqual(self._role_state(), "2:user:read", "40902 must not write")
+        self.assertEqual(self._confirmation_count(token), 1, "40902 must not consume the token")
+
+        # PB on a fresh fixture.
+        seed(self.database)
+        response, raw = pb_set_role_permissions()
+        self.assertEqual(response.status, 409, raw)
+        token = pb_business(raw)["confirmation"]["confirmationToken"]
+        run_psql(self.database.dsn, "UPDATE roles SET revision = 2 WHERE id = 'viewer';")
+        response, raw = pb_set_role_permissions(token=token)
+        self.assertEqual(response.status, 409, raw)
+        self.assertIsNotNone(response.getheader("x-request-id"))
+        business = pb_business(raw)
+        self.assertEqual(business["rpc"], 10)  # ABORTED
+        self.assertEqual(business["code"], 40902)
+        self.assertEqual(business["msg"], "revision_conflict")
+        self.assertIsNone(
+            business["confirmation"], "PB 40902 must not expose confirmation details"
+        )
+        self.assertEqual(self._role_state(), "2:user:read", "PB 40902 must not write")
+        self.assertEqual(self._confirmation_count(token), 1, "PB 40902 must not consume the token")
+
+    # ── HTTP/PB parity: 50301 ───────────────────────────────────────────────
+
+    def test_should_preserve_50301_over_http_and_pb_on_dependency_failure(self):
+        self._create_failing_confirmation_trigger()
+
+        response, raw = set_role_permissions(token="expired-token")
+        self.assertEqual(response.status, 503, raw)
+        self.assertIsNotNone(response.getheader("x-request-id"))
+        unavailable = envelope(raw)
+        self.assertEqual(unavailable["code"], 50301)
+        self.assertEqual(unavailable["msg"], "service_unavailable")
+        self.assertNotIn("data", unavailable, "50301 must not expose a partial confirmation")
+        self.assertEqual(self._role_state(), "1:user:read", "50301 must not write")
+        self.assertEqual(self._confirmation_count(), 0, "50301 must not persist a token")
+
+        response, raw = pb_set_role_permissions(token="expired-token")
+        self.assertEqual(response.status, 503, raw)
+        self.assertIsNotNone(response.getheader("x-request-id"))
+        business = pb_business(raw)
+        self.assertEqual(business["rpc"], 14)  # UNAVAILABLE
+        self.assertEqual(business["code"], 50301)
+        self.assertEqual(business["msg"], "service_unavailable")
+        self.assertIsNone(
+            business["confirmation"], "PB 50301 must not expose a partial confirmation"
+        )
+        self.assertEqual(self._role_state(), "1:user:read", "PB 50301 must not write")
+        self.assertEqual(self._confirmation_count(), 0, "PB 50301 must not persist a token")
+
+    # ── Existing SQL concurrency scenarios ──────────────────────────────────
+
+    def test_should_recover_full_40901_then_conflict_after_revision_change(self):
+        response, raw = set_role_permissions(token="expired-token")
+        self.assertEqual(response.status, 409, raw)
+        recovered = envelope(raw)
+        self.assertEqual(recovered["code"], 40901)
+        self.assertEqual(recovered["msg"], "confirmation_required")
+        data = recovered["data"]
+        self.assertTrue(data["confirmationToken"])
+        self.assertTrue(data["expiresAt"])
+        self.assertEqual(data["diff"]["target"], "viewer")
+        self.assertEqual(data["diff"]["before"], {"permissions": ["user:read"]})
+        self.assertEqual(
+            data["diff"]["after"], {"permissions": ["user:read", "role:read"]}
+        )
+
+        # Another connection changes the target revision and commits.
+        run_psql(self.database.dsn, "UPDATE roles SET revision = 2 WHERE id = 'viewer';")
+        response, raw = set_role_permissions(token=data["confirmationToken"])
+        self.assertEqual(response.status, 409, raw)
+        conflict = envelope(raw)
+        self.assertEqual(conflict["code"], 40902)
+        self.assertEqual(conflict["msg"], "revision_conflict")
+        self.assertNotIn("data", conflict)
+        self.assertEqual(self._role_state(), "2:user:read")
+
+    def test_should_reject_write_when_revocation_commits_while_blocked(self):
+        # A first preview creates a live confirmation token.
+        response, raw = set_role_permissions()
+        self.assertEqual(response.status, 409, raw)
+        token = envelope(raw)["data"]["confirmationToken"]
+
+        # Connection 2 takes the shared advisory lock, revokes the operator's
+        # write permission, holds the lock briefly, then commits. The HTTP write
+        # resolves the stale principal but blocks in authorize() on this lock.
+        revoke = psql_popen(
+            self.database.dsn,
+            f"BEGIN; SELECT pg_advisory_xact_lock({ADVISORY_KEY}); "
+            "DELETE FROM role_permissions WHERE role_id = 'admin' AND "
+            "permission_code = 'role:permission:write'; "
+            "SELECT pg_sleep(2); COMMIT;",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(revoke.wait, 10)
+        time.sleep(0.5)
+        response, raw = set_role_permissions(token=token)
+        revoke.communicate(timeout=10)
+        self.assertEqual(response.status, 403, raw)
+        denied = envelope(raw)
+        self.assertEqual(denied["code"], 40302)
+        self.assertEqual(denied["msg"], "permission_denied")
+        # The target, its revision, and the unconsumed confirmation are intact.
+        self.assertEqual(self._role_state(), "1:user:read")
+        self.assertEqual(
+            self._confirmation_count(token),
+            1,
+            "a denied write must not consume the confirmation token",
+        )
+
+    def test_should_hold_target_lock_until_confirmation_is_issued(self):
+        # The preview must read the target and issue the token inside one
+        # transaction. A slow token insert widens the old read-then-issue gap;
+        # a concurrent target update must stay blocked until the preview
+        # commits. If the update wins that race, the old implementation issued
+        # a 40901 built from a revision that was already gone.
+        self.database.verify_target()
+        run_psql(
+            self.database.dsn,
+            """
+            CREATE OR REPLACE FUNCTION slow_confirmation() RETURNS trigger AS $$
+            BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER slow_confirmation BEFORE INSERT ON admin_confirmations
+            FOR EACH ROW EXECUTE FUNCTION slow_confirmation();
+            """,
+        )
+        self.addCleanup(
+            run_psql,
+            self.database.dsn,
+            "DROP TRIGGER IF EXISTS slow_confirmation ON admin_confirmations; "
+            "DROP FUNCTION IF EXISTS slow_confirmation();",
+            False,
+        )
+
+        result = {}
+
+        def preview():
+            result["response"], result["raw"] = set_role_permissions(token="expired-token")
+
+        worker = threading.Thread(target=preview)
+        worker.start()
+        time.sleep(0.5)  # the preview is now inside the slow token insert
+
+        update = psql_popen(
+            self.database.dsn,
+            "UPDATE roles SET revision = 2 WHERE id = 'viewer';",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(update.wait, 10)
+        time.sleep(0.3)
+        self.assertIsNone(
+            update.poll(),
+            "the target update must block while the confirmation transaction holds the row",
+        )
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive(), "preview must finish after the slow insert")
+        update.communicate(timeout=10)
+        self.assertEqual(result["response"].status, 409, result["raw"])
+        self.assertEqual(envelope(result["raw"])["code"], 40901)
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'viewer';"), "2")
+
+    def test_should_keep_session_and_cookies_when_pb_logout_revocation_fails(self):
+        # A server-side revocation failure must be an error with no Set-Cookie:
+        # the client keeps the still-live credential for a retry, and the next
+        # authenticated call succeeds once the dependency recovers.
+        self.database.verify_target()
+        run_psql(
+            self.database.dsn,
+            """
+            CREATE OR REPLACE FUNCTION fail_session_delete() RETURNS trigger AS $$
+            BEGIN RAISE EXCEPTION 'session store unavailable'; END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER fail_session_delete BEFORE DELETE ON admin_sessions
+            FOR EACH ROW EXECUTE FUNCTION fail_session_delete();
+            """,
+        )
+        self.addCleanup(
+            run_psql,
+            self.database.dsn,
+            "DROP TRIGGER IF EXISTS fail_session_delete ON admin_sessions; "
+            "DROP FUNCTION IF EXISTS fail_session_delete();",
+            False,
+        )
+
+        connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+        try:
+            connection.request(
+                "POST",
+                "/pb/admin/v1/AuthService/Logout",
+                body=b"",
+                headers={
+                    "Cookie": f"wb_session={ADMIN_TOKEN}",
+                    "X-CSRF-Token": ADMIN_CSRF,
+                    "Origin": ORIGIN,
+                },
+            )
+            response = connection.getresponse()
+            raw = response.read()
+            set_cookies = [
+                value for name, value in response.getheaders() if name.lower() == "set-cookie"
+            ]
+        finally:
+            connection.close()
+        self.assertEqual(response.status, 503, raw)
+        self.assertEqual(set_cookies, [], "a failed revocation must keep the cookies")
+        status = parse(raw)
+        self.assertEqual(first_varint(status, 1), 14)  # UNAVAILABLE
+        business = parse(first_bytes(parse(first_bytes(status, 3)), 2))
+        self.assertEqual(first_varint(business, 1), 50301)
+        self.assertEqual(first_bytes(business, 2), b"service_unavailable")
+
+        # The session really survived the failed revocation.
+        connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+        try:
+            connection.request(
+                "POST",
+                "/pb/admin/v1/AuthService/GetSession",
+                body=b"",
+                headers={"Cookie": f"wb_session={ADMIN_TOKEN}"},
+            )
+            response = connection.getresponse()
+            response.read()
+        finally:
+            connection.close()
+        self.assertEqual(response.status, 200)
+
+    def test_should_preserve_service_unavailable_when_issuing_the_token_fails(self):
+        self._create_failing_confirmation_trigger()
+
+        response, raw = set_role_permissions(token="expired-token")
+        self.assertEqual(response.status, 503, raw)
+        unavailable = envelope(raw)
+        self.assertEqual(unavailable["code"], 50301)
+        self.assertEqual(unavailable["msg"], "service_unavailable")
+        self.assertNotIn("data", unavailable)
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'viewer';"),
+            "1",
+            "a failed preview must not change the target",
+        )
+
+    def test_should_return_40902_when_revision_change_commits_while_blocked(self):
+        response, raw = set_role_permissions()
+        self.assertEqual(response.status, 409, raw)
+        token = envelope(raw)["data"]["confirmationToken"]
+
+        bump = psql_popen(
+            self.database.dsn,
+            f"BEGIN; SELECT pg_advisory_xact_lock({ADVISORY_KEY}); "
+            "UPDATE roles SET revision = 2 WHERE id = 'viewer'; "
+            "SELECT pg_sleep(2); COMMIT;",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(bump.wait, 10)
+        time.sleep(0.5)
+        response, raw = set_role_permissions(token=token)
+        bump.communicate(timeout=10)
+        self.assertEqual(response.status, 409, raw)
+        conflict = envelope(raw)
+        self.assertEqual(conflict["code"], 40902)
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'viewer';"),
+            "2",
+        )
+        self.assertEqual(
+            self._confirmation_count(token),
+            1,
+            "a revision conflict must not consume the confirmation token",
+        )
+
+
+def _candidate_binary_problem():
+    """Returns why the configured candidate binary cannot run, or ``None``."""
+    if not BINARY_REQUESTED:
+        return (
+            "WEARBASE_BINARY (or the first argument) must name the candidate "
+            "binary when WEARBASE_TEST_PG_ADMIN_URL is set"
+        )
+    try:
+        mode = BINARY.stat().st_mode
+    except FileNotFoundError:
+        return f"candidate binary does not exist: {BINARY}"
+    except OSError as error:
+        return f"candidate binary cannot be inspected: {BINARY}: {_last_line(str(error))}"
+    if not stat.S_ISREG(mode):
+        return f"candidate binary is not a regular file: {BINARY}"
+    if not mode & 0o111:
+        return f"candidate binary is not executable: {BINARY}"
+    return None
+
+
+def _refuse_or_skip_missing_admin(force=False):
+    if force or LEGACY_DATABASE_URL or BINARY_REQUESTED:
+        print(
+            "refusing: WEARBASE_TEST_PG_ADMIN_URL is required; DATABASE_URL is never "
+            "used as a test target",
+            file=sys.stderr,
+        )
+        return 2
+    print(
+        "skipped: set WEARBASE_TEST_PG_ADMIN_URL to an empty maintenance database",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def main():
+    if "--preflight-only" in sys.argv:
+        if not ADMIN_URL:
+            return _refuse_or_skip_missing_admin(force=True)
+        try:
+            preflight(ADMIN_URL)
+        except TargetRefused as error:
+            print(f"refusing: {error}", file=sys.stderr)
+            return 2
+        except Exception as error:  # noqa: BLE001 - entry must fail closed
+            print(f"refusing: cannot verify the admin target: {_last_line(str(error))}", file=sys.stderr)
+            return 2
+        print("preflight accepted")
+        return 0
+    if not ADMIN_URL:
+        return _refuse_or_skip_missing_admin()
+    candidate_problem = _candidate_binary_problem()
+    if candidate_problem is not None:
+        print(
+            f"refusing: {candidate_problem}; PostgreSQL acceptance was not started",
+            file=sys.stderr,
+        )
+        return 2
+    suite = unittest.TestSuite()
+    loader = unittest.TestLoader()
+    suite.addTests(loader.loadTestsFromTestCase(IsolationGuardTest))
+    suite.addTests(loader.loadTestsFromTestCase(PgAcceptanceTest))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

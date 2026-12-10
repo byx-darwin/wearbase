@@ -1,0 +1,1908 @@
+//! In-memory persistence for the v0.1 backend.
+//!
+//! All mutable state is guarded by a single async mutex so read-modify-write
+//! sequences (approval with role grant, challenge consumption, confirmation
+//! consumption) are atomic. The production PostgreSQL schema lives in
+//! `database/migrations`; this store is the deterministic stand-in used by
+//! unit and integration tests and local single-instance runs.
+
+use std::{collections::HashMap, sync::Arc};
+
+use secrecy::{ExposeSecret, SecretString};
+use time::OffsetDateTime;
+use tokio::sync::Mutex;
+
+use crate::{
+    domain::{
+        ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
+        TotpVerifier, VerifyOutcome,
+    },
+    proto::admin::v1::{ApplicationStatus, ReviewDecision},
+};
+
+/// A shared, cloneable handle to the in-memory store.
+#[derive(Debug, Clone)]
+pub struct MemoryStore {
+    inner: Arc<Mutex<State>>,
+}
+
+#[derive(Debug)]
+struct State {
+    applications: HashMap<String, ApplicationRecord>,
+    users: HashMap<String, UserRecord>,
+    roles: HashMap<String, RoleRecord>,
+    totp: HashMap<String, TotpBinding>,
+    challenges: HashMap<String, ChallengeRecord>,
+    login_states: HashMap<String, LoginStateRecord>,
+    proofs: HashMap<String, ProofRecord>,
+    sessions: HashMap<String, SessionRecord>,
+    confirmations: ConfirmationService,
+}
+
+/// An access application record.
+#[derive(Debug, Clone)]
+pub struct ApplicationRecord {
+    /// Opaque application id.
+    pub id: String,
+    /// Enterprise subject that owns the application.
+    pub subject: String,
+    /// Applicant display name.
+    pub display_name: String,
+    /// Current lifecycle status.
+    pub status: ApplicationStatus,
+    /// Role granted on approval, if any.
+    pub role_id: Option<String>,
+    /// Reviewer note; never returned to the applicant.
+    pub note: Option<String>,
+    /// Monotonic revision.
+    pub revision: i64,
+}
+
+/// A backend user record.
+#[derive(Debug, Clone)]
+pub struct UserRecord {
+    /// Opaque user id.
+    pub id: String,
+    /// Enterprise subject this user was derived from.
+    pub subject: String,
+    /// Display name.
+    pub display_name: String,
+    /// Always `ACTIVE` for an approved, provisioned user.
+    pub status: String,
+    /// Role ids currently assigned, in insertion order.
+    pub role_ids: Vec<String>,
+    /// Monotonic revision for role assignment.
+    pub revision: i64,
+}
+
+/// A role record.
+#[derive(Debug, Clone)]
+pub struct RoleRecord {
+    /// Opaque role id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Permission set.
+    pub permissions: Vec<Permission>,
+    /// Monotonic revision for permission replacement.
+    pub revision: i64,
+}
+
+/// A TOTP binding for one user.
+#[derive(Debug, Clone)]
+pub struct TotpBinding {
+    /// Active base32 secret.
+    pub secret: SecretString,
+    /// Last verified time step, for replay prevention.
+    pub last_step: Option<u64>,
+}
+
+/// A login challenge record.
+#[derive(Debug, Clone)]
+pub struct ChallengeRecord {
+    /// Enterprise subject the challenge was issued to.
+    pub subject: String,
+    /// Login purpose.
+    pub purpose: ChallengePurpose,
+    /// Whether the user still needs first-time TOTP binding.
+    pub binding_required: bool,
+    /// Temporary binding secret, once `BeginTotpBinding` runs.
+    pub temp_secret: Option<TotpSecret>,
+    /// UTC expiry.
+    pub expires_at: OffsetDateTime,
+}
+
+/// The purpose a login state or challenge was created for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengePurpose {
+    /// `StartLogin` for the apply flow.
+    Apply,
+    /// `StartLogin` for the login flow.
+    Login,
+}
+
+/// A short-lived `StartLogin` state record.
+#[derive(Debug, Clone)]
+pub struct LoginStateRecord {
+    /// Login purpose bound to the state.
+    pub purpose: ChallengePurpose,
+    /// The browser nonce the state was issued to; the callback must present it.
+    pub browser_nonce: String,
+    /// UTC expiry.
+    pub expires_at: OffsetDateTime,
+}
+
+/// A short-lived application proof record.
+#[derive(Debug, Clone)]
+pub struct ProofRecord {
+    /// Enterprise subject the proof was issued to.
+    pub subject: String,
+    /// UTC expiry.
+    pub expires_at: OffsetDateTime,
+}
+
+/// An active authenticated session.
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    /// The opaque credential token stored in the `HttpOnly` cookie.
+    pub token: String,
+    /// Public, non-credential session identifier returned to the client.
+    pub public_id: String,
+    /// Authenticated user id.
+    pub user_id: String,
+    /// Effective permission snapshot.
+    pub permissions: Vec<Permission>,
+    /// UTC expiry.
+    pub expires_at: OffsetDateTime,
+    /// CSRF token bound to this session.
+    pub csrf_token: String,
+}
+
+/// The outcome of looking up a session credential.
+///
+/// Distinguishes an expired session from an unknown credential so the transport
+/// can emit the contract's `session_expired` (`40102`) versus `unauthenticated`
+/// (`40101`) reasons.
+#[derive(Debug, Clone)]
+pub enum SessionLookup {
+    /// The credential is valid and has not expired.
+    Active(SessionRecord),
+    /// The credential was valid but has expired and was revoked.
+    Expired,
+    /// The credential is unknown.
+    Missing,
+}
+
+/// The result of creating a pending application.
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    /// Application id.
+    pub application_id: String,
+    /// Application status.
+    pub status: ApplicationStatus,
+}
+
+/// The result of a review operation.
+#[derive(Debug, Clone)]
+pub struct ReviewOutcome {
+    /// New application status.
+    pub status: ApplicationStatus,
+    /// Whether a role was assigned in the same operation.
+    pub role_assigned: bool,
+    /// New revision.
+    pub revision: i64,
+}
+
+/// The result of an atomic TOTP verification that committed the binding,
+/// replay-prevention step, challenge consumption, and a fresh formal session
+/// under one critical section (memory) or one database transaction (SQL).
+#[derive(Debug, Clone)]
+pub struct TotpVerification {
+    /// The provisioned user id the challenge resolved to.
+    pub user_id: String,
+    /// Whether this verification performed the first-time binding.
+    pub binding_was_required: bool,
+    /// The opaque credential token for the newly issued session.
+    pub session_token: String,
+    /// The public, non-credential session identifier.
+    pub session_id: String,
+    /// The CSRF token bound to the new session.
+    pub csrf_token: String,
+    /// The new session's effective permission snapshot.
+    pub permissions: Vec<Permission>,
+    /// The new session's UTC expiry.
+    pub expires_at: OffsetDateTime,
+}
+
+/// The authorization a sensitive write must re-verify inside its critical
+/// section (memory lock) or database transaction (SQL): the presenting session
+/// is still active, the operator still holds every required permission, and
+/// (for role-granting writes) the target role stays inside the operator's
+/// current grantable scope.
+#[derive(Debug, Clone)]
+pub struct WriteAuth<'a> {
+    /// The formal session credential that must still be active.
+    pub session_token: &'a str,
+    /// The authenticated operator user id.
+    pub operator_user_id: &'a str,
+    /// Permissions the operator must currently hold for this write.
+    pub required: &'a [Permission],
+}
+
+/// Parameters for atomically validating and consuming a confirmation together
+/// with the write it authorizes.
+#[derive(Debug, Clone)]
+pub struct ConfirmationConsume<'a> {
+    /// The single-use token presented by the client.
+    pub token: &'a str,
+    /// The formal session credential the token must be bound to.
+    pub session: &'a str,
+    /// The write method (e.g. `iam.assign_role`).
+    pub method: &'a str,
+    /// The target object id.
+    pub target: &'a str,
+    /// The canonical change string the client previewed.
+    pub change: &'a str,
+    /// The revision the change was previewed against.
+    pub revision: i64,
+}
+
+/// A fully validated, transaction-issued confirmation preview.
+///
+/// The caller's live session, permissions, grantable scope, target revision,
+/// and visible diff were all re-read in the same critical section (memory) or
+/// database transaction (SQL) that issued the token, so the returned diff can
+/// never combine a stale revision with a newer target state.
+#[derive(Debug, Clone)]
+pub struct PreviewOutcome {
+    /// The single-use token bound to the validated change and revision.
+    pub confirmation: Confirmation,
+    /// The authorized-visible before/after view the client must confirm.
+    pub diff: crate::domain::ConfirmationDiff,
+}
+
+/// A page of users returned by [`Store::list_users`].
+#[derive(Debug, Clone)]
+pub struct UserPage {
+    /// User records for this page.
+    pub users: Vec<UserRecord>,
+    /// Opaque cursor for the next page, empty on the last page.
+    pub next_token: String,
+}
+
+/// A page of roles returned by [`Store::list_roles`].
+#[derive(Debug, Clone)]
+pub struct RolePage {
+    /// Role records for this page.
+    pub roles: Vec<RoleRecord>,
+    /// Opaque cursor for the next page, empty on the last page.
+    pub next_token: String,
+}
+
+/// Slices `items` (already sorted) into a page starting at `offset`, returning
+/// the page and the next opaque cursor (empty on the last page).
+fn paginate<T: Clone>(items: &[T], page_size: usize, offset: usize) -> (Vec<T>, String) {
+    if offset >= items.len() {
+        return (Vec::new(), String::new());
+    }
+    let end = (offset + page_size).min(items.len());
+    let page = items.get(offset..end).map_or_else(Vec::new, <[T]>::to_vec);
+    let next_token = if end < items.len() {
+        end.to_string()
+    } else {
+        String::new()
+    };
+    (page, next_token)
+}
+
+/// Resolves a user's effective permission set from the live role grants without
+/// taking the store lock, so authorization can be re-evaluated inside an
+/// already-held critical section.
+fn permissions_inner(state: &State, user_id: &str) -> Vec<Permission> {
+    let mut permissions = Vec::new();
+    if let Some(user) = state.users.get(user_id) {
+        for role_id in &user.role_ids {
+            if let Some(role) = state.roles.get(role_id) {
+                for permission in &role.permissions {
+                    if !permissions.contains(permission) {
+                        permissions.push(*permission);
+                    }
+                }
+            }
+        }
+    }
+    permissions
+}
+
+/// Whether `operator_user_id` may grant `role_id`, i.e. the operator currently
+/// holds every permission the target role would confer. This prevents a
+/// reviewer from escalating a grant beyond their own privileges.
+fn grantable_inner(state: &State, operator_user_id: &str, role_id: &str) -> bool {
+    let Some(role) = state.roles.get(role_id) else {
+        return false;
+    };
+    let operator_permissions = permissions_inner(state, operator_user_id);
+    role.permissions
+        .iter()
+        .all(|permission| operator_permissions.contains(permission))
+}
+
+/// Re-verifies a sensitive write's authorization against the live in-memory
+/// state, inside the single critical section the write holds: the session must
+/// still be active and bound to the operator, and the operator must still hold
+/// every required permission. This closes the race between the transport's
+/// session/permission resolution and the write itself.
+fn authorize_inner(
+    state: &State,
+    auth: &WriteAuth<'_>,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    let Some(session) = state.sessions.get(auth.session_token) else {
+        return Err(ApiError::new(BusinessCode::Unauthenticated));
+    };
+    if session.expires_at <= now {
+        return Err(ApiError::new(BusinessCode::SessionExpired));
+    }
+    if session.user_id != auth.operator_user_id {
+        return Err(ApiError::new(BusinessCode::Unauthenticated));
+    }
+    let permissions = permissions_inner(state, &session.user_id);
+    if !auth
+        .required
+        .iter()
+        .all(|permission| permissions.contains(permission))
+    {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    Ok(())
+}
+
+/// The provisioned user id for a subject that has been admitted, or [`None`]
+/// otherwise.
+///
+/// Admission is a provisioned `ACTIVE` user record. A user record is created
+/// only when an application is approved (or is seeded for the initial operator
+/// accounts), and terminal-state immutability guarantees an approved
+/// application can never become rejected, so a rejected subject never has a
+/// user record. User existence is therefore the authoritative admission gate
+/// for login and TOTP verification.
+fn admitted_user_id_inner(state: &State, subject: &str) -> Option<String> {
+    state
+        .users
+        .get(subject)
+        .filter(|user| user.status == "ACTIVE")
+        .map(|user| user.id.clone())
+}
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Maps a permission slice to its stable code list in display order.
+fn permission_codes(permissions: &[Permission]) -> Vec<String> {
+    Permission::all()
+        .into_iter()
+        .filter(|permission| permissions.contains(permission))
+        .map(|permission| permission.code().to_owned())
+        .collect()
+}
+
+impl MemoryStore {
+    /// Creates a store pre-seeded with the v0.1 roles and reviewer/admin users.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut roles = HashMap::new();
+        roles.insert(
+            "viewer".to_owned(),
+            RoleRecord {
+                id: "viewer".to_owned(),
+                name: "Viewer".to_owned(),
+                permissions: vec![Permission::UserRead],
+                revision: 1,
+            },
+        );
+        roles.insert(
+            "reviewer".to_owned(),
+            RoleRecord {
+                id: "reviewer".to_owned(),
+                name: "Reviewer".to_owned(),
+                permissions: vec![
+                    Permission::AccessReview,
+                    Permission::UserRead,
+                    Permission::RoleRead,
+                    Permission::UserRoleAssign,
+                ],
+                revision: 1,
+            },
+        );
+        roles.insert(
+            "admin".to_owned(),
+            RoleRecord {
+                id: "admin".to_owned(),
+                name: "Admin".to_owned(),
+                permissions: Permission::all().to_vec(),
+                revision: 1,
+            },
+        );
+
+        let mut users = HashMap::new();
+        users.insert(
+            "admin".to_owned(),
+            UserRecord {
+                id: "admin".to_owned(),
+                subject: "admin".to_owned(),
+                display_name: "管理员".to_owned(),
+                status: "ACTIVE".to_owned(),
+                role_ids: vec!["admin".to_owned()],
+                revision: 1,
+            },
+        );
+        users.insert(
+            "admin_reviewer".to_owned(),
+            UserRecord {
+                id: "admin_reviewer".to_owned(),
+                subject: "admin_reviewer".to_owned(),
+                display_name: "审批人".to_owned(),
+                status: "ACTIVE".to_owned(),
+                role_ids: vec!["reviewer".to_owned()],
+                revision: 1,
+            },
+        );
+
+        Self {
+            inner: Arc::new(Mutex::new(State {
+                applications: HashMap::new(),
+                users,
+                roles,
+                totp: HashMap::new(),
+                challenges: HashMap::new(),
+                login_states: HashMap::new(),
+                proofs: HashMap::new(),
+                sessions: HashMap::new(),
+                confirmations: ConfirmationService::new(),
+            })),
+        }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, State> {
+        self.inner.lock().await
+    }
+
+    /// Records a pending application, or returns the existing pending record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn apply(
+        &self,
+        subject: &str,
+        display_name: &str,
+    ) -> Result<ApplyOutcome, crate::domain::ApiError> {
+        let mut state = self.lock().await;
+        if let Some(existing) = state
+            .applications
+            .values()
+            .find(|app| app.subject == subject && app.status == ApplicationStatus::Pending)
+        {
+            return Ok(ApplyOutcome {
+                application_id: existing.id.clone(),
+                status: existing.status,
+            });
+        }
+        let id = crate::domain::totp::random_hex(16)?;
+        let application = ApplicationRecord {
+            id: id.clone(),
+            subject: subject.to_owned(),
+            display_name: display_name.to_owned(),
+            status: ApplicationStatus::Pending,
+            role_id: None,
+            note: None,
+            revision: 1,
+        };
+        state.applications.insert(id.clone(), application);
+        Ok(ApplyOutcome {
+            application_id: id,
+            status: ApplicationStatus::Pending,
+        })
+    }
+
+    /// Looks up an application by id.
+    pub async fn application_by_id(&self, id: &str) -> Option<ApplicationRecord> {
+        self.lock().await.applications.get(id).cloned()
+    }
+
+    /// Looks up the application owned by a subject.
+    pub async fn application_by_subject(&self, subject: &str) -> Option<ApplicationRecord> {
+        self.lock()
+            .await
+            .applications
+            .values()
+            .find(|app| app.subject == subject)
+            .cloned()
+    }
+
+    /// Applies a review decision with optimistic concurrency and, when a
+    /// confirmation is required, atomically validates and consumes the token.
+    ///
+    /// A review is only valid from the `PENDING` state: once an application has
+    /// been approved or rejected its lifecycle is terminal, and a second
+    /// decision would leave the provisioned user, binding, and sessions out of
+    /// step with the rejected status. The operator's grantable scope is
+    /// re-checked inside the lock so a privilege change between preview and
+    /// commit cannot escalate a grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns `not_found` when the application is missing, `revision_conflict`
+    /// when the expected revision does not match or the application has already
+    /// reached a terminal state, and `permission_denied` when a granted role is
+    /// outside the operator's current permissions. When a confirmation is
+    /// supplied it may also return `confirmation_required`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "review mirrors the proto RPC signature with confirmation binding"
+    )]
+    pub async fn review(
+        &self,
+        application_id: &str,
+        decision: ReviewDecision,
+        role_id: Option<&str>,
+        note: Option<&str>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<ReviewOutcome, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, now)?;
+        let status = match decision {
+            ReviewDecision::Approve => ApplicationStatus::Approved,
+            ReviewDecision::Reject => ApplicationStatus::Rejected,
+            ReviewDecision::Unspecified => {
+                return Err(ApiError::new(BusinessCode::InvalidField));
+            }
+        };
+
+        // Validate the target, lifecycle, and revision before consuming any
+        // confirmation, so a conflict or missing resource never burns the
+        // single-use token.
+        let Some(application) = state.applications.get(application_id) else {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        };
+        if application.status != ApplicationStatus::Pending {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        if application.revision != expected_revision {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+
+        if let Some(confirmation) = confirmation {
+            state.confirmations.consume(
+                confirmation.token,
+                confirmation.session,
+                confirmation.method,
+                confirmation.target,
+                confirmation.change,
+                confirmation.revision,
+                now,
+            )?;
+        }
+
+        // A role granted on approval must exist and stay inside the operator's
+        // grantable scope (re-checked here against live permissions).
+        let role_assigned = if decision == ReviewDecision::Approve {
+            if let Some(role) = role_id {
+                if !state.roles.contains_key(role) {
+                    return Err(ApiError::new(BusinessCode::NotFound));
+                }
+                if !grantable_inner(&state, auth.operator_user_id, role) {
+                    return Err(ApiError::new(BusinessCode::PermissionDenied));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let (subject, display_name, granted, revision) = {
+            let application = state
+                .applications
+                .get_mut(application_id)
+                .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+            application.status = status;
+            application.note = note.map(str::to_owned);
+            application.revision = application.revision.saturating_add(1);
+            if role_assigned {
+                application.role_id = role_id.map(str::to_owned);
+            }
+            (
+                application.subject.clone(),
+                application.display_name.clone(),
+                application.role_id.clone(),
+                application.revision,
+            )
+        };
+
+        // Provision the approved user, and attach the granted role.
+        if decision == ReviewDecision::Approve {
+            let user = state
+                .users
+                .entry(subject.clone())
+                .or_insert_with(|| UserRecord {
+                    id: subject.clone(),
+                    subject: subject.clone(),
+                    display_name,
+                    status: "ACTIVE".to_owned(),
+                    role_ids: Vec::new(),
+                    revision: 1,
+                });
+            if role_assigned
+                && let Some(role) = granted
+                && !user.role_ids.contains(&role)
+            {
+                user.role_ids.push(role);
+                user.revision = user.revision.saturating_add(1);
+            }
+        }
+
+        Ok(ReviewOutcome {
+            status,
+            role_assigned,
+            revision,
+        })
+    }
+
+    /// Lists users, ordered by id, returning the requested page.
+    ///
+    /// `offset` is the opaque cursor decoded by the service layer; `page_size`
+    /// is already bounded to server policy.
+    pub async fn list_users(&self, page_size: usize, offset: usize) -> UserPage {
+        let state = self.lock().await;
+        let mut users: Vec<UserRecord> = state.users.values().cloned().collect();
+        users.sort_by(|a, b| a.id.cmp(&b.id));
+        let (users, next_token) = paginate(&users, page_size, offset);
+        UserPage { users, next_token }
+    }
+
+    /// Lists roles, ordered by id, returning the requested page.
+    pub async fn list_roles(&self, page_size: usize, offset: usize) -> RolePage {
+        let state = self.lock().await;
+        let mut roles: Vec<RoleRecord> = state.roles.values().cloned().collect();
+        roles.sort_by(|a, b| a.id.cmp(&b.id));
+        let (roles, next_token) = paginate(&roles, page_size, offset);
+        RolePage { roles, next_token }
+    }
+
+    /// Returns the role with the given id.
+    pub async fn role(&self, id: &str) -> Option<RoleRecord> {
+        self.lock().await.roles.get(id).cloned()
+    }
+
+    /// Re-reads the live session, operator permissions, target revision, and
+    /// current permission set, then issues a confirmation token under one lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unauthenticated`, `permission_denied`, `not_found`,
+    /// `revision_conflict`, or `service_unavailable`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the preview binds the session, method, target, change, and revision"
+    )]
+    pub async fn preview_set_role_permissions(
+        &self,
+        role_id: &str,
+        permissions: &[Permission],
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        method: &str,
+        change: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<PreviewOutcome, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, now)?;
+        let Some(role) = state.roles.get(role_id).cloned() else {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        };
+        if role.revision != expected_revision {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        let confirmation = state.confirmations.issue(
+            auth.session_token,
+            method,
+            role_id,
+            change,
+            expected_revision,
+            expires_at,
+        )?;
+        Ok(PreviewOutcome {
+            confirmation,
+            diff: crate::domain::ConfirmationDiff {
+                target: role_id.to_owned(),
+                before: serde_json::json!({
+                    "permissions": permission_codes(&role.permissions),
+                }),
+                after: serde_json::json!({
+                    "permissions": permission_codes(permissions),
+                }),
+            },
+        })
+    }
+
+    /// Re-reads the live session, operator permissions, grantable role scope,
+    /// target user revision, and current roles, then issues a confirmation
+    /// token under one lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unauthenticated`, `permission_denied`, `not_found`,
+    /// `revision_conflict`, or `service_unavailable`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the preview binds the session, method, target, change, and revision"
+    )]
+    pub async fn preview_assign_role(
+        &self,
+        user_id: &str,
+        role_id: &str,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        method: &str,
+        change: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<PreviewOutcome, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, now)?;
+        if !state.roles.contains_key(role_id) {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        }
+        if !grantable_inner(&state, auth.operator_user_id, role_id) {
+            return Err(ApiError::new(BusinessCode::PermissionDenied));
+        }
+        let Some(user) = state.users.get(user_id).cloned() else {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        };
+        if user.revision != expected_revision {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        let mut after_roles = user.role_ids.clone();
+        if !after_roles.iter().any(|role| role == role_id) {
+            after_roles.push(role_id.to_owned());
+        }
+        let confirmation = state.confirmations.issue(
+            auth.session_token,
+            method,
+            user_id,
+            change,
+            expected_revision,
+            expires_at,
+        )?;
+        Ok(PreviewOutcome {
+            confirmation,
+            diff: crate::domain::ConfirmationDiff {
+                target: user_id.to_owned(),
+                before: serde_json::json!({ "roleIds": user.role_ids }),
+                after: serde_json::json!({ "roleIds": after_roles }),
+            },
+        })
+    }
+
+    /// Re-reads the live session, operator permissions, grantable role scope,
+    /// target application lifecycle/revision, and visible before/after view,
+    /// then issues a confirmation token under one lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unauthenticated`, `permission_denied`, `not_found`,
+    /// `revision_conflict`, or `service_unavailable`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the preview binds the session, method, target, change, and revision"
+    )]
+    pub async fn preview_review(
+        &self,
+        application_id: &str,
+        decision: ReviewDecision,
+        role_id: Option<&str>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        method: &str,
+        change: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<PreviewOutcome, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, now)?;
+        let status = match decision {
+            ReviewDecision::Approve => ApplicationStatus::Approved,
+            ReviewDecision::Reject => ApplicationStatus::Rejected,
+            ReviewDecision::Unspecified => {
+                return Err(ApiError::new(BusinessCode::InvalidField));
+            }
+        };
+        let Some(application) = state.applications.get(application_id).cloned() else {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        };
+        if application.status != ApplicationStatus::Pending {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        if application.revision != expected_revision {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        if decision == ReviewDecision::Approve
+            && let Some(role_id) = role_id
+        {
+            if !state.roles.contains_key(role_id) {
+                return Err(ApiError::new(BusinessCode::NotFound));
+            }
+            if !grantable_inner(&state, auth.operator_user_id, role_id) {
+                return Err(ApiError::new(BusinessCode::PermissionDenied));
+            }
+        }
+        let confirmation = state.confirmations.issue(
+            auth.session_token,
+            method,
+            application_id,
+            change,
+            expected_revision,
+            expires_at,
+        )?;
+        Ok(PreviewOutcome {
+            confirmation,
+            diff: crate::domain::ConfirmationDiff {
+                target: application_id.to_owned(),
+                before: serde_json::json!({
+                    "status": application.status.as_str_name(),
+                    "roleId": application.role_id,
+                }),
+                after: serde_json::json!({
+                    "status": status.as_str_name(),
+                    "roleId": if decision == ReviewDecision::Approve { role_id } else { None },
+                }),
+            },
+        })
+    }
+
+    /// Replaces a role's permission set with optimistic concurrency, atomically
+    /// validating and consuming a confirmation when one is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns `not_found`, `revision_conflict`, or `confirmation_required`.
+    pub async fn set_role_permissions(
+        &self,
+        role_id: &str,
+        permissions: Vec<Permission>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<RoleRecord, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, now)?;
+        {
+            let Some(role) = state.roles.get(role_id) else {
+                return Err(ApiError::new(BusinessCode::NotFound));
+            };
+            if role.revision != expected_revision {
+                return Err(ApiError::new(BusinessCode::RevisionConflict));
+            }
+        }
+        if let Some(confirmation) = confirmation {
+            state.confirmations.consume(
+                confirmation.token,
+                confirmation.session,
+                confirmation.method,
+                confirmation.target,
+                confirmation.change,
+                confirmation.revision,
+                now,
+            )?;
+        }
+        let Some(role) = state.roles.get_mut(role_id) else {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        };
+        role.permissions = permissions;
+        role.revision = role.revision.saturating_add(1);
+        Ok(role.clone())
+    }
+
+    /// Returns the user with the given id.
+    pub async fn user(&self, id: &str) -> Option<UserRecord> {
+        self.lock().await.users.get(id).cloned()
+    }
+
+    /// Adds a role to a user, preserving existing roles, atomically validating
+    /// and consuming a confirmation when one is required.
+    ///
+    /// The target role must stay inside the operator's grantable scope, which is
+    /// re-checked here against live permissions so a privilege change between
+    /// preview and commit cannot escalate the grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns `not_found` for an unknown user or role, `revision_conflict` on
+    /// a revision mismatch, `permission_denied` when the target role is outside
+    /// the operator's permissions, or `confirmation_required`.
+    pub async fn assign_role(
+        &self,
+        user_id: &str,
+        role_id: &str,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<UserRecord, ApiError> {
+        let mut state = self.lock().await;
+        authorize_inner(&state, auth, now)?;
+        if !state.roles.contains_key(role_id) {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        }
+        if !grantable_inner(&state, auth.operator_user_id, role_id) {
+            return Err(ApiError::new(BusinessCode::PermissionDenied));
+        }
+        {
+            let Some(user) = state.users.get(user_id) else {
+                return Err(ApiError::new(BusinessCode::NotFound));
+            };
+            if user.revision != expected_revision {
+                return Err(ApiError::new(BusinessCode::RevisionConflict));
+            }
+        }
+        if let Some(confirmation) = confirmation {
+            state.confirmations.consume(
+                confirmation.token,
+                confirmation.session,
+                confirmation.method,
+                confirmation.target,
+                confirmation.change,
+                confirmation.revision,
+                now,
+            )?;
+        }
+        let Some(user) = state.users.get_mut(user_id) else {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        };
+        if !user.role_ids.contains(&role_id.to_owned()) {
+            user.role_ids.push(role_id.to_owned());
+            user.revision = user.revision.saturating_add(1);
+        }
+        Ok(user.clone())
+    }
+
+    /// Returns the active TOTP binding for a user, if any.
+    pub async fn totp_binding(&self, user_id: &str) -> Option<TotpBinding> {
+        self.lock().await.totp.get(user_id).cloned()
+    }
+
+    /// Resolves a user's current effective permission set from its live role
+    /// grants, so authorization never relies on a stale login snapshot.
+    pub async fn permissions_for_user(&self, user_id: &str) -> Vec<Permission> {
+        let state = self.lock().await;
+        permissions_inner(&state, user_id)
+    }
+
+    /// The provisioned user id for a subject that has been admitted.
+    ///
+    /// This is the admission gate for login and TOTP verification: it returns
+    /// [`None`] for a subject with no provisioned `ACTIVE` user record, which is
+    /// exactly the set of subjects never approved (or currently rejected).
+    pub async fn admitted_user_id(&self, subject: &str) -> Option<String> {
+        let state = self.lock().await;
+        admitted_user_id_inner(&state, subject)
+    }
+
+    /// Returns or creates the temporary binding secret for a valid, unbound
+    /// challenge.
+    ///
+    /// The get-or-create is performed under a single lock so concurrent
+    /// `BeginTotpBinding` calls for the same challenge return the same secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn get_or_create_temp_secret(
+        &self,
+        challenge: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<TotpSecret>, ApiError> {
+        let mut state = self.lock().await;
+        let Some(challenge) = state.challenges.get_mut(challenge) else {
+            return Ok(None);
+        };
+        if challenge.expires_at <= now || !challenge.binding_required {
+            return Ok(None);
+        }
+        if let Some(secret) = challenge.temp_secret.as_ref() {
+            return Ok(Some(secret.clone()));
+        }
+        let secret = TotpSecret::generate(&challenge.subject)?;
+        challenge.temp_secret = Some(secret.clone());
+        Ok(Some(secret))
+    }
+
+    /// Atomically verifies a TOTP code and commits the first-binding activation,
+    /// replay-prevention step, challenge consumption, and a fresh formal session
+    /// under one lock.
+    ///
+    /// The admission re-check, secret selection, time-step comparison, challenge
+    /// consumption, binding write, and session creation all happen inside a
+    /// single critical section, so two first-binding challenges cannot overwrite
+    /// each other, the same time step cannot be replayed across concurrent
+    /// verifications, and a failure can never leave a consumed challenge without
+    /// its session.
+    ///
+    /// # Errors
+    ///
+    /// Returns `challenge_expired`, `application_not_approved`,
+    /// `invalid_totp_code`, or `internal_error` (RNG failure).
+    pub async fn verify_totp(
+        &self,
+        challenge: &str,
+        code: &str,
+        now: OffsetDateTime,
+        session_expires_at: OffsetDateTime,
+        _request_id: &str,
+    ) -> Result<TotpVerification, ApiError> {
+        let mut state = self.lock().await;
+        let challenge_record = state
+            .challenges
+            .get(challenge)
+            .cloned()
+            .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
+        if challenge_record.expires_at <= now {
+            state.challenges.remove(challenge);
+            return Err(ApiError::new(BusinessCode::ChallengeExpired));
+        }
+        let user_id = admitted_user_id_inner(&state, &challenge_record.subject)
+            .ok_or_else(|| ApiError::new(BusinessCode::ApplicationNotApproved))?;
+
+        // Verify against the temporary (first binding) or active secret.
+        let (step, activate) = if challenge_record.binding_required {
+            let secret = challenge_record
+                .temp_secret
+                .as_ref()
+                .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
+            match TotpVerifier::verify(secret.secret(), code, now) {
+                VerifyOutcome::Matched { step } => (step, Some(secret.clone())),
+                VerifyOutcome::Rejected => {
+                    return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+                }
+            }
+        } else {
+            let binding = state
+                .totp
+                .get(&user_id)
+                .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
+            match TotpVerifier::verify(binding.secret.expose_secret(), code, now) {
+                VerifyOutcome::Matched { step } => {
+                    if binding.last_step.is_some_and(|last| step <= last) {
+                        return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+                    }
+                    (step, None)
+                }
+                VerifyOutcome::Rejected => {
+                    return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+                }
+            }
+        };
+
+        // Re-check first-binding admission: a concurrent first binding may have
+        // already activated this user, in which case this challenge must not
+        // overwrite it.
+        if challenge_record.binding_required && state.totp.contains_key(&user_id) {
+            return Err(ApiError::new(BusinessCode::ChallengeExpired));
+        }
+
+        if let Some(secret) = activate {
+            state.totp.insert(
+                user_id.clone(),
+                TotpBinding {
+                    secret: SecretString::from(secret.secret().to_owned()),
+                    last_step: Some(step),
+                },
+            );
+        } else if let Some(binding) = state.totp.get_mut(&user_id) {
+            binding.last_step = Some(step);
+        }
+        state.challenges.remove(challenge);
+
+        // Issue the session within the same critical section so verification and
+        // session creation cannot diverge.
+        let session_token = crate::domain::totp::random_hex(32)?;
+        let public_id = crate::domain::totp::random_hex(16)?;
+        let csrf_token = crate::domain::totp::random_hex(16)?;
+        let permissions = permissions_inner(&state, &user_id);
+        state.sessions.insert(
+            session_token.clone(),
+            SessionRecord {
+                token: session_token.clone(),
+                public_id: public_id.clone(),
+                user_id: user_id.clone(),
+                permissions: permissions.clone(),
+                expires_at: session_expires_at,
+                csrf_token: csrf_token.clone(),
+            },
+        );
+
+        Ok(TotpVerification {
+            user_id,
+            binding_was_required: challenge_record.binding_required,
+            session_token,
+            session_id: public_id,
+            csrf_token,
+            permissions,
+            expires_at: session_expires_at,
+        })
+    }
+
+    /// Creates a login state and returns its token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn create_login_state(
+        &self,
+        purpose: ChallengePurpose,
+        browser_nonce: &str,
+        expires_at: OffsetDateTime,
+    ) -> Result<String, ApiError> {
+        let token = crate::domain::totp::random_hex(16)?;
+        let mut state = self.lock().await;
+        state.login_states.insert(
+            token.clone(),
+            LoginStateRecord {
+                purpose,
+                browser_nonce: browser_nonce.to_owned(),
+                expires_at,
+            },
+        );
+        Ok(token)
+    }
+
+    /// Consumes a login state bound to `browser_nonce`, returning its purpose.
+    ///
+    /// Returns [`None`] when the state is unknown, expired, or the presenting
+    /// browser does not match the one that started the login.
+    pub async fn consume_login_state(
+        &self,
+        token: &str,
+        browser_nonce: &str,
+        now: OffsetDateTime,
+    ) -> Option<ChallengePurpose> {
+        let mut state = self.lock().await;
+        let record = state.login_states.get(token)?;
+        if record.expires_at <= now || record.browser_nonce != browser_nonce {
+            state.login_states.remove(token);
+            return None;
+        }
+        let purpose = record.purpose;
+        state.login_states.remove(token);
+        Some(purpose)
+    }
+
+    /// Creates an application proof and returns its token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn create_proof(
+        &self,
+        subject: &str,
+        expires_at: OffsetDateTime,
+    ) -> Result<String, crate::domain::ApiError> {
+        let token = crate::domain::totp::random_hex(16)?;
+        let mut state = self.lock().await;
+        state.proofs.insert(
+            token.clone(),
+            ProofRecord {
+                subject: subject.to_owned(),
+                expires_at,
+            },
+        );
+        Ok(token)
+    }
+
+    /// Consumes a proof, returning its subject.
+    pub async fn consume_proof(&self, token: &str, now: OffsetDateTime) -> Option<String> {
+        let mut state = self.lock().await;
+        let record = state.proofs.get(token)?;
+        if record.expires_at <= now {
+            state.proofs.remove(token);
+            return None;
+        }
+        let subject = record.subject.clone();
+        state.proofs.remove(token);
+        Some(subject)
+    }
+
+    /// Creates a login challenge and returns its token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn create_challenge(
+        &self,
+        subject: &str,
+        purpose: ChallengePurpose,
+        binding_required: bool,
+        expires_at: OffsetDateTime,
+    ) -> Result<String, crate::domain::ApiError> {
+        let token = crate::domain::totp::random_hex(16)?;
+        let mut state = self.lock().await;
+        state.challenges.insert(
+            token.clone(),
+            ChallengeRecord {
+                subject: subject.to_owned(),
+                purpose,
+                binding_required,
+                temp_secret: None,
+                expires_at,
+            },
+        );
+        Ok(token)
+    }
+
+    /// Creates a session and returns its credential token, public id, and CSRF token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn create_session(
+        &self,
+        user_id: &str,
+        permissions: Vec<Permission>,
+        expires_at: OffsetDateTime,
+    ) -> Result<(String, String, String), crate::domain::ApiError> {
+        let token = crate::domain::totp::random_hex(32)?;
+        let public_id = crate::domain::totp::random_hex(16)?;
+        let csrf_token = crate::domain::totp::random_hex(16)?;
+        let mut state = self.lock().await;
+        state.sessions.insert(
+            token.clone(),
+            SessionRecord {
+                token: token.clone(),
+                public_id: public_id.clone(),
+                user_id: user_id.to_owned(),
+                permissions,
+                expires_at,
+                csrf_token: csrf_token.clone(),
+            },
+        );
+        Ok((token, public_id, csrf_token))
+    }
+
+    /// Reads an active session by its credential token, checking expiry.
+    pub async fn session(&self, token: &str, now: OffsetDateTime) -> Option<SessionRecord> {
+        match self.lookup_session(token, now).await {
+            SessionLookup::Active(session) => Some(session),
+            SessionLookup::Expired | SessionLookup::Missing => None,
+        }
+    }
+
+    /// Looks up a session credential, distinguishing expired from unknown.
+    pub async fn lookup_session(&self, token: &str, now: OffsetDateTime) -> SessionLookup {
+        let mut state = self.lock().await;
+        let Some(session) = state.sessions.get(token) else {
+            return SessionLookup::Missing;
+        };
+        if session.expires_at <= now {
+            state.sessions.remove(token);
+            return SessionLookup::Expired;
+        }
+        SessionLookup::Active(session.clone())
+    }
+
+    /// Revokes a session by its credential token.
+    pub async fn revoke_session(&self, token: &str) {
+        self.lock().await.sessions.remove(token);
+    }
+
+    /// Issues a confirmation token bound to the issuing session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the RNG fails.
+    pub async fn issue_confirmation(
+        &self,
+        session: &str,
+        method: &str,
+        target: &str,
+        change: &str,
+        revision: i64,
+        expires_at: OffsetDateTime,
+    ) -> Result<Confirmation, ApiError> {
+        let mut state = self.lock().await;
+        state
+            .confirmations
+            .issue(session, method, target, change, revision, expires_at)
+    }
+}
+
+/// The storage backend wired into the application state.
+///
+/// `Memory` is the deterministic test/local backend; `Sql` persists the durable
+/// domain data (and sessions/confirmations) to PostgreSQL. Every delegate
+/// returns a `Result` so a database outage maps to a fail-closed `503` in the
+/// transport, except the short-lived login-state and authorization helpers whose
+/// non-fallible shape is part of the hot request path.
+#[derive(Debug, Clone)]
+pub enum Store {
+    /// In-process backend.
+    Memory(MemoryStore),
+    /// PostgreSQL-backed backend.
+    Sql(crate::sql_store::SqlStore),
+}
+
+#[allow(
+    clippy::missing_errors_doc,
+    reason = "delegates forward each backend's own documented errors; the enum adds no new error \
+              cases"
+)]
+impl Store {
+    /// Creates the in-memory backend, the explicit test/local store.
+    #[must_use]
+    pub fn memory() -> Self {
+        Self::Memory(MemoryStore::new())
+    }
+
+    /// Creates the PostgreSQL-backed backend with the given short-term state
+    /// store (memory for tests, Redis for multi-instance deployments).
+    #[must_use]
+    pub fn sql(short_term: crate::short_term::ShortTermStore) -> Self {
+        Self::Sql(crate::sql_store::SqlStore::new(short_term))
+    }
+
+    /// Records a pending application, or returns the existing pending record.
+    pub async fn apply(&self, subject: &str, display_name: &str) -> Result<ApplyOutcome, ApiError> {
+        match self {
+            Self::Memory(store) => store.apply(subject, display_name).await,
+            Self::Sql(store) => store.apply(subject, display_name).await,
+        }
+    }
+
+    /// Looks up an application by id.
+    pub async fn application_by_id(&self, id: &str) -> Result<Option<ApplicationRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.application_by_id(id).await),
+            Self::Sql(store) => store.application_by_id(id).await,
+        }
+    }
+
+    /// Looks up the most recent application owned by a subject.
+    pub async fn application_by_subject(
+        &self,
+        subject: &str,
+    ) -> Result<Option<ApplicationRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.application_by_subject(subject).await),
+            Self::Sql(store) => store.application_by_subject(subject).await,
+        }
+    }
+
+    /// Applies a review decision.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "review mirrors the proto RPC signature with confirmation binding"
+    )]
+    pub async fn review(
+        &self,
+        application_id: &str,
+        decision: ReviewDecision,
+        role_id: Option<&str>,
+        note: Option<&str>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<ReviewOutcome, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .review(
+                        application_id,
+                        decision,
+                        role_id,
+                        note,
+                        expected_revision,
+                        auth,
+                        confirmation,
+                        now,
+                    )
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .review(
+                        application_id,
+                        decision,
+                        role_id,
+                        note,
+                        expected_revision,
+                        auth,
+                        confirmation,
+                        now,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Lists users, ordered by id.
+    pub async fn list_users(&self, page_size: usize, offset: usize) -> Result<UserPage, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.list_users(page_size, offset).await),
+            Self::Sql(store) => store.list_users(page_size, offset).await,
+        }
+    }
+
+    /// Lists roles, ordered by id.
+    pub async fn list_roles(&self, page_size: usize, offset: usize) -> Result<RolePage, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.list_roles(page_size, offset).await),
+            Self::Sql(store) => store.list_roles(page_size, offset).await,
+        }
+    }
+
+    /// Returns the role with the given id.
+    pub async fn role(&self, id: &str) -> Result<Option<RoleRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.role(id).await),
+            Self::Sql(store) => store.role(id).await,
+        }
+    }
+
+    /// Re-reads the live authorization and target revision, then issues a
+    /// confirmation token in the same backend transaction.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the preview binds the session, method, target, change, and revision"
+    )]
+    pub async fn preview_set_role_permissions(
+        &self,
+        role_id: &str,
+        permissions: &[Permission],
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        method: &str,
+        change: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<PreviewOutcome, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .preview_set_role_permissions(
+                        role_id,
+                        permissions,
+                        expected_revision,
+                        auth,
+                        method,
+                        change,
+                        expires_at,
+                        now,
+                    )
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .preview_set_role_permissions(
+                        role_id,
+                        permissions,
+                        expected_revision,
+                        auth,
+                        method,
+                        change,
+                        expires_at,
+                        now,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Re-reads the live authorization, grantable scope, and target revision,
+    /// then issues a confirmation token in the same backend transaction.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the preview binds the session, method, target, change, and revision"
+    )]
+    pub async fn preview_assign_role(
+        &self,
+        user_id: &str,
+        role_id: &str,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        method: &str,
+        change: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<PreviewOutcome, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .preview_assign_role(
+                        user_id,
+                        role_id,
+                        expected_revision,
+                        auth,
+                        method,
+                        change,
+                        expires_at,
+                        now,
+                    )
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .preview_assign_role(
+                        user_id,
+                        role_id,
+                        expected_revision,
+                        auth,
+                        method,
+                        change,
+                        expires_at,
+                        now,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Re-reads the live authorization, grantable scope, and target lifecycle,
+    /// then issues a confirmation token in the same backend transaction.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the preview binds the session, method, target, change, and revision"
+    )]
+    pub async fn preview_review(
+        &self,
+        application_id: &str,
+        decision: ReviewDecision,
+        role_id: Option<&str>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        method: &str,
+        change: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<PreviewOutcome, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .preview_review(
+                        application_id,
+                        decision,
+                        role_id,
+                        expected_revision,
+                        auth,
+                        method,
+                        change,
+                        expires_at,
+                        now,
+                    )
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .preview_review(
+                        application_id,
+                        decision,
+                        role_id,
+                        expected_revision,
+                        auth,
+                        method,
+                        change,
+                        expires_at,
+                        now,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Replaces a role's permission set.
+    pub async fn set_role_permissions(
+        &self,
+        role_id: &str,
+        permissions: Vec<Permission>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<RoleRecord, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .set_role_permissions(
+                        role_id,
+                        permissions,
+                        expected_revision,
+                        auth,
+                        confirmation,
+                        now,
+                    )
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .set_role_permissions(
+                        role_id,
+                        permissions,
+                        expected_revision,
+                        auth,
+                        confirmation,
+                        now,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Returns the user with the given id.
+    pub async fn user(&self, id: &str) -> Result<Option<UserRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.user(id).await),
+            Self::Sql(store) => store.user(id).await,
+        }
+    }
+
+    /// Adds a role to a user, preserving existing roles.
+    pub async fn assign_role(
+        &self,
+        user_id: &str,
+        role_id: &str,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+    ) -> Result<UserRecord, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .assign_role(user_id, role_id, expected_revision, auth, confirmation, now)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .assign_role(user_id, role_id, expected_revision, auth, confirmation, now)
+                    .await
+            }
+        }
+    }
+
+    /// Resolves a user's live effective permissions, failing closed with
+    /// `service_unavailable` when the SQL backend cannot answer.
+    pub async fn permissions_for_user(&self, user_id: &str) -> Result<Vec<Permission>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.permissions_for_user(user_id).await),
+            Self::Sql(store) => store.permissions_for_user(user_id).await,
+        }
+    }
+
+    /// The provisioned user id for a subject whose application is `APPROVED`.
+    pub async fn admitted_user_id(&self, subject: &str) -> Result<Option<String>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.admitted_user_id(subject).await),
+            Self::Sql(store) => store.admitted_user_id(subject).await,
+        }
+    }
+
+    /// Returns the active TOTP binding for a user, if any.
+    pub async fn totp_binding(&self, user_id: &str) -> Result<Option<TotpBinding>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.totp_binding(user_id).await),
+            Self::Sql(store) => store.totp_binding(user_id).await,
+        }
+    }
+
+    /// Returns or creates the temporary binding secret for a valid challenge.
+    pub async fn get_or_create_temp_secret(
+        &self,
+        challenge: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<TotpSecret>, ApiError> {
+        match self {
+            Self::Memory(store) => store.get_or_create_temp_secret(challenge, now).await,
+            Self::Sql(store) => store.get_or_create_temp_secret(challenge, now).await,
+        }
+    }
+
+    /// Verifies a TOTP code and atomically commits the first-binding activation
+    /// and a fresh formal session.
+    pub async fn verify_totp(
+        &self,
+        challenge: &str,
+        code: &str,
+        now: OffsetDateTime,
+        session_expires_at: OffsetDateTime,
+        request_id: &str,
+    ) -> Result<TotpVerification, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .verify_totp(challenge, code, now, session_expires_at, request_id)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .verify_totp(challenge, code, now, session_expires_at, request_id)
+                    .await
+            }
+        }
+    }
+
+    /// Creates a login state and returns its token.
+    pub async fn create_login_state(
+        &self,
+        purpose: ChallengePurpose,
+        browser_nonce: &str,
+        expires_at: OffsetDateTime,
+    ) -> Result<String, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .create_login_state(purpose, browser_nonce, expires_at)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .create_login_state(purpose, browser_nonce, expires_at)
+                    .await
+            }
+        }
+    }
+
+    /// Consumes a login state bound to `browser_nonce`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `service_unavailable` when the shared short-term backend cannot
+    /// answer.
+    pub async fn consume_login_state(
+        &self,
+        token: &str,
+        browser_nonce: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<ChallengePurpose>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.consume_login_state(token, browser_nonce, now).await),
+            Self::Sql(store) => store.consume_login_state(token, browser_nonce, now).await,
+        }
+    }
+
+    /// Creates an application proof and returns its token.
+    pub async fn create_proof(
+        &self,
+        subject: &str,
+        expires_at: OffsetDateTime,
+    ) -> Result<String, ApiError> {
+        match self {
+            Self::Memory(store) => store.create_proof(subject, expires_at).await,
+            Self::Sql(store) => store.create_proof(subject, expires_at).await,
+        }
+    }
+
+    /// Consumes a proof, returning its subject.
+    ///
+    /// # Errors
+    ///
+    /// Returns `service_unavailable` when the shared short-term backend cannot
+    /// answer.
+    pub async fn consume_proof(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.consume_proof(token, now).await),
+            Self::Sql(store) => store.consume_proof(token, now).await,
+        }
+    }
+
+    /// Creates a login challenge and returns its token.
+    pub async fn create_challenge(
+        &self,
+        subject: &str,
+        purpose: ChallengePurpose,
+        binding_required: bool,
+        expires_at: OffsetDateTime,
+    ) -> Result<String, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .create_challenge(subject, purpose, binding_required, expires_at)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .create_challenge(subject, purpose, binding_required, expires_at)
+                    .await
+            }
+        }
+    }
+
+    /// Creates a session and returns its credential token, public id, and CSRF token.
+    pub async fn create_session(
+        &self,
+        user_id: &str,
+        permissions: Vec<Permission>,
+        expires_at: OffsetDateTime,
+    ) -> Result<(String, String, String), ApiError> {
+        match self {
+            Self::Memory(store) => store.create_session(user_id, permissions, expires_at).await,
+            Self::Sql(store) => store.create_session(user_id, permissions, expires_at).await,
+        }
+    }
+
+    /// Reads an active session by its credential token.
+    pub async fn session(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<SessionRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.session(token, now).await),
+            Self::Sql(store) => store.session(token, now).await,
+        }
+    }
+
+    /// Looks up a session credential, distinguishing expired from unknown.
+    pub async fn lookup_session(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<SessionLookup, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.lookup_session(token, now).await),
+            Self::Sql(store) => store.lookup_session(token, now).await,
+        }
+    }
+
+    /// Revokes a session by its credential token.
+    ///
+    /// # Errors
+    ///
+    /// Returns `service_unavailable` when the SQL backend cannot confirm the
+    /// deletion; the caller must not report a successful logout in that case.
+    pub async fn revoke_session(&self, token: &str) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store.revoke_session(token).await;
+                Ok(())
+            }
+            Self::Sql(store) => store.revoke_session(token).await,
+        }
+    }
+
+    /// Issues a confirmation token bound to the issuing session.
+    pub async fn issue_confirmation(
+        &self,
+        session: &str,
+        method: &str,
+        target: &str,
+        change: &str,
+        revision: i64,
+        expires_at: OffsetDateTime,
+    ) -> Result<Confirmation, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .issue_confirmation(session, method, target, change, revision, expires_at)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .issue_confirmation(session, method, target, change, revision, expires_at)
+                    .await
+            }
+        }
+    }
+}
