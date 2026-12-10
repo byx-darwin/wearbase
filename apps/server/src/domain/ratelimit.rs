@@ -15,19 +15,49 @@ pub struct RateLimitDecision {
     pub retry_after_seconds: Option<u64>,
 }
 
-impl RateLimitDecision {
-    fn allowed() -> Self {
-        Self {
-            allowed: true,
-            retry_after_seconds: None,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bucket<'a> {
+    pub(crate) namespace: &'a str,
+    pub(crate) max_requests: u64,
+    pub(crate) window: TimeDuration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RateLimitScope {
+    Endpoint,
+    Personal,
+    Both,
+}
+
+impl RateLimitScope {
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Endpoint => "ENDPOINT",
+            Self::Personal => "PERSONAL",
+            Self::Both => "BOTH",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowWaits(u64, u64);
+
+impl WindowWaits {
+    fn single_decision(self) -> RateLimitDecision {
+        RateLimitDecision {
+            allowed: self.0 == 0,
+            retry_after_seconds: (self.0 > 0).then_some(self.0),
         }
     }
 
-    fn denied(retry_after_seconds: u64) -> Self {
-        Self {
-            allowed: false,
-            retry_after_seconds: Some(retry_after_seconds),
-        }
+    pub(crate) fn check(self) -> Result<(), ApiError> {
+        let scope = match (self.0 > 0, self.1 > 0) {
+            (false, false) => return Ok(()),
+            (true, false) => RateLimitScope::Endpoint,
+            (false, true) => RateLimitScope::Personal,
+            (true, true) => RateLimitScope::Both,
+        };
+        Err(ApiError::scoped_rate_limited(self.0.max(self.1), scope))
     }
 }
 
@@ -65,16 +95,24 @@ impl MemoryRateLimiter {
     /// Checks and records one request in `namespace` at instant `now`.
     #[must_use]
     pub fn check(&self, namespace: &str, now: OffsetDateTime) -> RateLimitDecision {
-        self.check_quota(namespace, self.limit, self.window, now)
+        self.check_buckets(
+            Bucket {
+                namespace,
+                max_requests: self.limit,
+                window: self.window,
+            },
+            None,
+            now,
+        )
+        .single_decision()
     }
 
-    fn check_quota(
+    fn check_buckets(
         &self,
-        namespace: &str,
-        limit: u64,
-        duration: TimeDuration,
+        endpoint: Bucket<'_>,
+        personal: Option<Bucket<'_>>,
         now: OffsetDateTime,
-    ) -> RateLimitDecision {
+    ) -> WindowWaits {
         let mut counters = self
             .counters
             .lock()
@@ -87,23 +125,40 @@ impl MemoryRateLimiter {
             counters.windows.retain(|_, window| window.deadline > now);
             counters.last_pruned = Some(now);
         }
-        let new_window = || Window {
-            deadline: now.saturating_add(duration),
-            count: 0,
+
+        let wait = |bucket: Bucket<'_>| {
+            let active = counters
+                .windows
+                .get(bucket.namespace)
+                .filter(|window| window.deadline > now);
+            let (count, deadline) = active
+                .map_or((0, now.saturating_add(bucket.window)), |window| {
+                    (window.count, window.deadline)
+                });
+            if count >= bucket.max_requests {
+                retry_after_from_duration(deadline - now)
+            } else {
+                0
+            }
         };
-        let window = counters
-            .windows
-            .entry(namespace.to_owned())
-            .or_insert_with(new_window);
-        if now >= window.deadline {
-            *window = new_window();
+        let waits = WindowWaits(wait(endpoint), personal.map_or(0, wait));
+        if waits.0 == 0 && waits.1 == 0 {
+            for bucket in [Some(endpoint), personal].into_iter().flatten() {
+                let new_window = || Window {
+                    deadline: now.saturating_add(bucket.window),
+                    count: 0,
+                };
+                let window = counters
+                    .windows
+                    .entry(bucket.namespace.to_owned())
+                    .or_insert_with(new_window);
+                if now >= window.deadline {
+                    *window = new_window();
+                }
+                window.count = window.count.saturating_add(1);
+            }
         }
-        if window.count < limit {
-            window.count = window.count.saturating_add(1);
-            RateLimitDecision::allowed()
-        } else {
-            RateLimitDecision::denied(retry_after_from_duration(window.deadline - now))
-        }
+        waits
     }
 }
 
@@ -115,25 +170,36 @@ pub struct RedisRateLimiter {
     connection: Option<laravel::redis::Connection>,
 }
 
-// Use Redis time for both the bucket and Retry-After. The key names the
-// rule revision, and every decision on that key runs atomically in Redis.
-const CHECK_WINDOW: &str = r"
+// Read all windows before debiting any. Keys retain their v0.2 endpoint
+// format, while the optional second key belongs to the verified user.
+const CHECK_WINDOWS: &str = r"
 local now = tonumber(redis.call('TIME')[1])
-local duration = tonumber(ARGV[2])
-local elapsed = now % duration
-local start = now - elapsed
-local wait = duration - elapsed
-local bucket = redis.call('HMGET', KEYS[1], 'start', 'count')
-local count = 0
-if tonumber(bucket[1]) == start then
-    count = tonumber(bucket[2])
+local rejected = {0, 0}
+local starts = {}
+local waits = {}
+local counts = {}
+for i, key in ipairs(KEYS) do
+    local limit = tonumber(ARGV[i * 2 - 1])
+    local duration = tonumber(ARGV[i * 2])
+    local elapsed = now % duration
+    starts[i] = now - elapsed
+    waits[i] = duration - elapsed
+    local bucket = redis.call('HMGET', key, 'start', 'count')
+    counts[i] = 0
+    if tonumber(bucket[1]) == starts[i] then
+        counts[i] = tonumber(bucket[2])
+    end
+    if counts[i] >= limit then
+        rejected[i] = waits[i]
+    end
 end
-if count >= tonumber(ARGV[1]) then
-    return {0, wait}
+if rejected[1] == 0 and rejected[2] == 0 then
+    for i, key in ipairs(KEYS) do
+        redis.call('HSET', key, 'start', starts[i], 'count', counts[i] + 1)
+        redis.call('EXPIRE', key, waits[i])
+    end
 end
-redis.call('HSET', KEYS[1], 'start', start, 'count', count + 1)
-redis.call('EXPIRE', KEYS[1], wait)
-return {1, wait}
+return rejected
 ";
 
 impl RedisRateLimiter {
@@ -160,32 +226,38 @@ impl RedisRateLimiter {
         namespace: &str,
         _now: OffsetDateTime,
     ) -> Result<RateLimitDecision, ApiError> {
-        self.check_quota(namespace, self.limit, self.window).await
+        Ok(self
+            .check_buckets(
+                Bucket {
+                    namespace,
+                    max_requests: self.limit,
+                    window: self.window,
+                },
+                None,
+            )
+            .await?
+            .single_decision())
     }
 
-    async fn check_quota(
+    async fn check_buckets(
         &self,
-        namespace: &str,
-        limit: u64,
-        duration: TimeDuration,
-    ) -> Result<RateLimitDecision, ApiError> {
+        endpoint: Bucket<'_>,
+        personal: Option<Bucket<'_>>,
+    ) -> Result<WindowWaits, ApiError> {
         let Some(connection) = &self.connection else {
             return Err(ApiError::new(BusinessCode::ServiceUnavailable));
         };
-        let window_seconds = duration.whole_seconds().max(1);
-        let key = format!("rate_limit:v2:{namespace}");
-        let (allowed, wait): (i64, u64) = connection
-            .eval(CHECK_WINDOW)
-            .key(&key)
-            .arg(limit)
-            .arg(window_seconds)
+        let mut script = connection.eval(CHECK_WINDOWS);
+        for bucket in [Some(endpoint), personal].into_iter().flatten() {
+            script = script
+                .key(format!("rate_limit:v2:{}", bucket.namespace))
+                .arg(bucket.max_requests)
+                .arg(bucket.window.whole_seconds().max(1));
+        }
+        let (endpoint, personal): (u64, u64) = script
             .await
             .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-        if allowed == 1 {
-            Ok(RateLimitDecision::allowed())
-        } else {
-            Ok(RateLimitDecision::denied(wait))
-        }
+        Ok(WindowWaits(endpoint, personal))
     }
 }
 
@@ -230,16 +302,15 @@ impl RateLimiter {
         }
     }
 
-    pub(crate) async fn check_quota(
+    pub(crate) async fn check_buckets(
         &self,
-        namespace: &str,
-        limit: u64,
-        duration: TimeDuration,
+        endpoint: Bucket<'_>,
+        personal: Option<Bucket<'_>>,
         now: OffsetDateTime,
-    ) -> Result<RateLimitDecision, ApiError> {
+    ) -> Result<WindowWaits, ApiError> {
         match self {
-            Self::Memory(limiter) => Ok(limiter.check_quota(namespace, limit, duration, now)),
-            Self::Redis(limiter) => limiter.check_quota(namespace, limit, duration).await,
+            Self::Memory(limiter) => Ok(limiter.check_buckets(endpoint, personal, now)),
+            Self::Redis(limiter) => limiter.check_buckets(endpoint, personal).await,
         }
     }
 }
@@ -279,6 +350,55 @@ mod tests {
             !limiter
                 .check("shared:ListRoles:r1", start + TimeDuration::seconds(4))
                 .allowed
+        );
+    }
+
+    #[test]
+    fn test_should_preserve_the_available_bucket_when_the_other_is_exhausted() {
+        let limiter = MemoryRateLimiter::new(1, TimeDuration::seconds(4));
+        let start = datetime!(2030-01-01 00:00:01 UTC);
+        let endpoint = Bucket {
+            namespace: "endpoint:users",
+            max_requests: 1,
+            window: TimeDuration::seconds(4),
+        };
+        let other = Bucket {
+            namespace: "endpoint:roles",
+            ..endpoint
+        };
+        let personal = Bucket {
+            namespace: "user:A",
+            max_requests: 1,
+            window: TimeDuration::seconds(9),
+        };
+        let second_user = Bucket {
+            namespace: "user:B",
+            ..personal
+        };
+        assert!(
+            limiter
+                .check_buckets(endpoint, Some(personal), start)
+                .check()
+                .is_ok()
+        );
+        let denied = limiter.check_buckets(endpoint, Some(personal), start);
+        assert_eq!((denied.0, denied.1), (4, 9));
+        let denied = limiter.check_buckets(endpoint, Some(second_user), start);
+        assert_eq!((denied.0, denied.1), (4, 0));
+        assert!(
+            limiter
+                .check_buckets(other, Some(second_user), start)
+                .check()
+                .is_ok()
+        );
+        let denied =
+            limiter.check_buckets(endpoint, Some(personal), start + TimeDuration::seconds(4));
+        assert_eq!((denied.0, denied.1), (0, 5));
+        assert!(
+            limiter
+                .check_buckets(endpoint, None, start + TimeDuration::seconds(4))
+                .check()
+                .is_ok()
         );
     }
 

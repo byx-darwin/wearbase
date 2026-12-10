@@ -5,16 +5,24 @@ use time::OffsetDateTime;
 
 use super::AppState;
 use crate::{
-    domain::{ApiError, BusinessCode, endpoint_limit::Endpoint},
+    domain::{ApiError, BusinessCode, quota::Endpoint},
     store::{SessionLookup, SessionRecord},
 };
 
 pub(crate) async fn check_rate_limit(
     state: &AppState,
     endpoint: Endpoint,
+    session_token: Option<&str>,
+    fetch_site: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
-    super::endpoint_limit::check(state, endpoint, now).await
+    // A cross-origin browser can attach a cookie without the user's intent.
+    // Count the interface request, then refuse it before it can spend the user's quota.
+    if session_token.is_some() && matches!(fetch_site, Some("cross-site" | "same-site")) {
+        super::quota::check(state, endpoint, None, now).await?;
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    super::quota::check(state, endpoint, session_token, now).await
 }
 
 pub(crate) async fn resolve_session(

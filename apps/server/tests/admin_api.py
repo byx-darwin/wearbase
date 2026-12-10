@@ -329,6 +329,65 @@ class AdminApiTest(unittest.TestCase):
         response, other = self.request("POST", "/api/admin/v1/IamService/ListRoles", {}, headers(admin))
         self.assertEqual(response.status, 200, other)
 
+    def test_should_share_personal_quota_across_endpoints_and_trust_only_the_session(self):
+        self.start_server()
+        reviewer_view, reviewer = self.login("reviewer-code")
+        admin_view, admin = self.login("admin-code")
+        user_id = reviewer_view["userId"]
+
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}",
+                    "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        base = "/api/admin/v1/"
+        rule = {"userId": user_id, "maxRequests": 2, "windowSeconds": 60, "expectedRevision": "0"}
+        for caller, body, status in (
+            (reviewer, rule, 403),
+            (admin, {**rule, "endpoint": "IamService/ListUsers"}, 400),
+            (admin, {**rule, "userId": "unregistered-user"}, 404),
+        ):
+            with self.subTest(status=status):
+                response, rejected = self.request("POST", base + "RateLimitService/SetRule", body, headers(caller))
+                self.assertEqual(response.status, status, rejected)
+        response, saved = self.request("POST", base + "RateLimitService/SetRule", rule, headers(admin))
+        self.assertEqual(response.status, 200, saved)
+        self.assertEqual(saved["data"]["userId"], user_id)
+        self.assertEqual(saved["data"]["revision"], "1")
+        response, found = self.request("POST", base + "RateLimitService/GetRule", {"userId": user_id}, headers(admin))
+        self.assertEqual(response.status, 200, found)
+        self.assertEqual(found["data"]["maxRequests"], 2)
+
+        response, result = self.request("GET", base + "session", headers={
+            **headers(reviewer), "Sec-Fetch-Site": "cross-site",
+        })
+        self.assertEqual(response.status, 403, result)
+        self.assertEqual(result["code"], 40302)
+
+        # Body and spoofable headers must not change who owns a counter.
+        reviewer_headers = {**headers(reviewer), "X-User-Id": admin_view["userId"]}
+        for method in ("ListUsers", "ListRoles"):
+            response, result = self.request("POST", base + "IamService/" + method,
+                                            {"userId": admin_view["userId"]}, reviewer_headers)
+            self.assertEqual(response.status, 200, result)
+        response, result = self.request("POST", base + "IamService/ListUsers", {}, reviewer_headers)
+        self.assertEqual(response.status, 429, result)
+        self.assertEqual(result["data"]["scope"], "PERSONAL")
+        self.assertEqual(int(response.getheader("Retry-After")), result["data"]["retryAfterSeconds"])
+
+        response, result = self.request("POST", base + "IamService/ListUsers", {"userId": user_id}, headers(admin))
+        self.assertEqual(response.status, 200, result)
+        response, result = self.request("GET", base + "session", headers={"X-User-Id": user_id})
+        self.assertEqual(response.status, 401, result)
+        self.assertEqual(result["code"], 40101)
+        response, result = self.request("POST", base + "RateLimitService/SetRule", {
+            "userId": user_id, "expectedRevision": "1", "resetToDefault": True,
+        }, headers(admin))
+        self.assertEqual(response.status, 200, result)
+        self.assertTrue(result["data"]["inherited"])
+        response, result = self.request("POST", base + "IamService/ListUsers", {}, reviewer_headers)
+        self.assertEqual(response.status, 200, result)
+
     def test_should_use_legacy_limit_as_a_default_per_interface(self):
         self.start_server(RATE_LIMIT="2")
         for _ in range(2):

@@ -8,8 +8,8 @@
 
 pub(crate) mod audit;
 mod confirmation;
-pub(crate) mod endpoint_limit;
 mod enterprise;
+pub(crate) mod quota;
 mod ratelimit;
 pub(crate) mod step_up;
 pub(crate) mod totp;
@@ -22,6 +22,7 @@ pub use enterprise::{
     DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerification,
     IdentityVerifier, MockEnterpriseProvider, NoopIdentityVerifier, WecomIdentityVerifier,
 };
+pub(crate) use ratelimit::Bucket;
 pub use ratelimit::RateLimiter;
 use serde::Serialize;
 pub use totp::{TotpSecret, TotpVerifier, VerifyOutcome};
@@ -352,21 +353,11 @@ impl ApiError {
             data,
         }
     }
-    pub(crate) fn endpoint_rate_limited(retry_after_seconds: Option<u64>) -> Self {
-        let mut error = Self::rate_limited(retry_after_seconds);
-        if let Some(data) = error
-            .data
-            .as_mut()
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            data.insert(
-                "scope".to_owned(),
-                serde_json::Value::String("ENDPOINT".to_owned()),
-            );
-        } else {
-            error.data = Some(serde_json::json!({"scope": "ENDPOINT"}));
-        }
-        error
+    pub(crate) fn scoped_rate_limited(wait: u64, scope: ratelimit::RateLimitScope) -> Self {
+        Self::new(BusinessCode::RateLimited).with_data(serde_json::json!({
+            "retryAfterSeconds": wait,
+            "scope": scope.wire(),
+        }))
     }
 }
 

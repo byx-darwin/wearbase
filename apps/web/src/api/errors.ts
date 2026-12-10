@@ -118,6 +118,7 @@ export class ApiError extends Error {
   readonly requestId?: string;
   readonly network: boolean;
   readonly rateLimitPath?: string;
+  readonly personalRetryUntil?: number;
 
   constructor(
     httpStatus: number,
@@ -134,6 +135,12 @@ export class ApiError extends Error {
     this.requestId = options.requestId;
     this.network = options.network ?? false;
     this.rateLimitPath = options.rateLimitPath;
+    const scope = this.rateLimitScope();
+    const seconds = this.retryAfterSeconds();
+    // Personal cooldown belongs to this response and cannot carry over to another session.
+    if ((scope === "PERSONAL" || scope === "BOTH") && seconds !== undefined && Number.isSafeInteger(seconds) && seconds > 0) {
+      this.personalRetryUntil = Date.now() + seconds * 1000;
+    }
   }
 
   /** 错误三元组是否与已批准的错误封套表完全一致。 */
@@ -148,9 +155,9 @@ export class ApiError extends Error {
         ? "服务暂时不可用，请稍后重试。"
         : "请求失败，请稍后重试。";
     }
-    if (this.isEndpointRateLimited()) {
-      return "此接口请求过多，请稍后重试。";
-    }
+    if (this.rateLimitScope() === "ENDPOINT") return "此接口请求过多，请稍后重试。";
+    if (this.rateLimitScope() === "PERSONAL") return "个人请求额度已用完，请稍后重试。";
+    if (this.rateLimitScope() === "BOTH") return "个人与接口请求额度均已用完，请稍后重试。";
     return USER_MESSAGES[this.code as BusinessCode] ?? "请求失败，请稍后重试。";
   }
 
@@ -205,8 +212,10 @@ export class ApiError extends Error {
     return this.code === 42901 && this.hasApprovedEnvelope();
   }
 
-  isEndpointRateLimited(): boolean {
-    return this.isRateLimited() && (this.data as { scope?: unknown } | undefined)?.scope === "ENDPOINT";
+  rateLimitScope(): "ENDPOINT" | "PERSONAL" | "BOTH" | undefined {
+    if (!this.isRateLimited()) return undefined;
+    const scope = (this.data as { scope?: unknown } | undefined)?.scope;
+    return scope === "ENDPOINT" || scope === "PERSONAL" || scope === "BOTH" ? scope : undefined;
   }
 
   isNotFound(): boolean {

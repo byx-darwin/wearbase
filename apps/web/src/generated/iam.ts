@@ -52,6 +52,7 @@ export interface RateLimitRuleItem {
   windowSeconds: number;
   revision: string;
   inherited: boolean;
+  userId: string | undefined;
 }
 
 export interface ListUsersRequest {
@@ -167,6 +168,7 @@ export interface ListRateLimitRulesResponse {
 
 export interface GetRateLimitRuleRequest {
   endpoint: string;
+  userId: string | undefined;
 }
 
 export interface SetRateLimitRuleRequest {
@@ -175,6 +177,7 @@ export interface SetRateLimitRuleRequest {
   windowSeconds: number;
   expectedRevision: string | undefined;
   resetToDefault: boolean;
+  userId: string | undefined;
 }
 
 export const ADMIN_ENDPOINTS = [

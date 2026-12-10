@@ -444,7 +444,7 @@ def seed(database, *, protect_role_permissions=False):
         TRUNCATE access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
                  admin_sessions, admin_confirmations, admin_audit_events,
-                 admin_endpoint_limits;
+                 admin_endpoint_limits, admin_personal_limits;
         UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
             required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
@@ -1189,6 +1189,119 @@ class PgAcceptanceTest(unittest.TestCase):
         restored = envelope(raw)["data"]
         self.assertEqual((restored["inherited"], restored["maxRequests"], restored["revision"]), (True, 1000, "3"))
         self.assertEqual(invoke(0)[1].status, 200)
+
+    def test_should_admit_both_quota_layers_atomically_across_processes(self):
+        redis_url = os.environ.get("REDIS_URL")
+        if not redis_url:
+            self.skipTest("set REDIS_URL to exercise two processes against local Redis")
+        self.assertIn(urlsplit(redis_url).hostname, ("127.0.0.1", "localhost"))
+        run_psql(self.database.dsn, """
+            INSERT INTO admin_sessions
+            (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES
+                ('sess-quotas-a', 'pub-quotas-a', 'uA', 'user:read,role:read', 'a-csrf', 4102444800),
+                ('sess-quotas-b', 'pub-quotas-b', 'uA', 'user:read,role:read', 'b-csrf', 4102444800),
+                ('sess-quotas-expired', 'pub-quotas-expired', 'uA', 'user:read', 'old-csrf', 1);
+            INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'role:read');
+        """)
+        a_json = {"Cookie": "wb_session=sess-quotas-a", "X-CSRF-Token": "a-csrf", "X-User-Id": "admin"}
+        a_pb = {"Cookie": "wb_session=sess-quotas-b", "X-CSRF-Token": "b-csrf"}
+        instances = []
+        for _ in range(2):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            process, address = start_server(
+                self.database, directory.name, RATE_LIMIT_STORE="redis",
+                RATE_LIMIT_NAMESPACE=f"{self.database.run_id}-personal",
+            )
+            self.addCleanup(self.stop_quota_process, process)
+            instances.append(address)
+        first, second = instances
+        json_base = "/api/admin/v1/"
+        pb_base = "/pb/admin/v1/"
+        users = "IamService/ListUsers"
+        roles = "IamService/ListRoles"
+        set_path = json_base + "RateLimitService/SetRule"
+        personal = {"userId": "uA", "expectedRevision": "0", "maxRequests": 2, "windowSeconds": 60}
+        response, raw = http_request("POST", set_path, personal, address=first)
+        self.assertEqual(response.status, 200, raw)
+        response, raw = pb_request(pb_base + "RateLimitService/GetRule", tag_bytes(2, b"uA"), address=second)
+        self.assertEqual(response.status, 200, raw)
+        item = parse(raw)
+        self.assertEqual((first_str(item, 6), first_varint(item, 2), first_varint(item, 3)), ("uA", 2, 60))
+
+        cross_site = {**a_pb, "Sec-Fetch-Site": "same-site"}
+        for _ in range(2):
+            response, raw = pb_request(pb_base + roles, session_headers=cross_site, address=second)
+            self.assertEqual(response.status, 403, raw)
+
+        remaining = 60 - time.time() % 60
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+
+        def invoke(number):
+            if number % 2:
+                return pb_request(pb_base + roles, session_headers=a_pb, address=second)[0].status
+            return http_request("POST", json_base + users, {"userId": "admin"}, a_json, address=first)[0].status
+
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            self.assertEqual(sorted(workers.map(invoke, range(8))), [200, 200] + [429] * 6)
+        response, raw = http_request("POST", json_base + users, {"userId": "uA"}, address=first)
+        self.assertEqual(response.status, 200, raw)
+        response, raw = http_request("GET", json_base + "session", session_headers={
+            "Cookie": "wb_session=sess-quotas-expired",
+        }, address=first)
+        self.assertEqual(response.status, 401, raw)
+        self.assertEqual(envelope(raw)["code"], 40102)
+
+        # A PB write and a JSON write are visible to both servers.
+        update = message([tag_bytes(6, b"uA"), tag_varint(2, 1), tag_varint(3, 6), tag_varint(4, 1)])
+        response, raw = pb_request(pb_base + "RateLimitService/SetRule", update, address=second)
+        self.assertEqual(response.status, 200, raw)
+        response, raw = http_request("POST", set_path, {
+            "endpoint": users, "expectedRevision": "0", "maxRequests": 1, "windowSeconds": 2,
+        }, address=first)
+        self.assertEqual(response.status, 200, raw)
+
+        # Start both aligned windows together so the personal wait is longer.
+        elapsed = time.time() % 6
+        if elapsed > 0.65:
+            time.sleep(6 - elapsed + 0.1)
+
+        def get_json(rpc, headers=None):
+            return http_request("POST", json_base + rpc, session_headers=headers, address=first)
+
+        def assert_wait(result, scope):
+            response, raw = result
+            self.assertEqual(response.status, 429, raw)
+            error = envelope(raw)
+            self.assertEqual(error["code"], 42901)
+            self.assertEqual(error["data"]["scope"], scope)
+            wait = error["data"]["retryAfterSeconds"]
+            self.assertEqual(response.getheader("Retry-After"), str(wait))
+            return wait
+
+        self.assertEqual(get_json(users, a_json)[0].status, 200)
+        personal_wait = assert_wait(get_json(roles, a_json), "PERSONAL")
+        endpoint_wait = assert_wait(get_json(users), "ENDPOINT")
+        self.assertGreater(personal_wait, endpoint_wait)
+        response, raw = pb_request(pb_base + users, session_headers=a_pb, address=second)
+        self.assertEqual(response.status, 429, raw)
+        status = parse(raw)
+        self.assertEqual(first_varint(status, 1), 8)
+        business = parse(first_bytes(parse(first_bytes(status, 3)), 2))
+        detail = parse(first_bytes(business, 5))
+        self.assertEqual((first_varint(business, 1), first_str(detail, 2)), (42901, "BOTH"))
+        wait = first_varint(detail, 1)
+        self.assertEqual(response.getheader("Retry-After"), str(wait))
+        self.assertIn(wait, (personal_wait, personal_wait - 1))
+        self.assertGreater(wait, endpoint_wait)
+
+        time.sleep(endpoint_wait)
+        remaining_personal = assert_wait(get_json(users, a_json), "PERSONAL")
+        self.assertEqual(get_json(users)[0].status, 200, "a personal denial consumed a shared slot")
+        time.sleep(remaining_personal)
+        self.assertEqual(pb_request(pb_base + users, session_headers=a_pb, address=second)[0].status, 200)
 
     @staticmethod
     def stop_quota_process(process):

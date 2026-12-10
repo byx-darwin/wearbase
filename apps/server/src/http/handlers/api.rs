@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 pub use crate::routes::api::register;
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, endpoint_limit::Endpoint},
+    domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
     proto::admin::v1,
     service::{self, AppState},
     store::SessionRecord,
@@ -97,10 +97,16 @@ async fn check_rate_limit(app: &AppState, request: &Request) -> Option<Response>
     let Some(endpoint) = Endpoint::from_json_path(request.path()) else {
         return Some(error(ApiError::new(BusinessCode::NotFound)));
     };
-    service::guards::check_rate_limit(app, endpoint, app.now())
-        .await
-        .err()
-        .map(error)
+    service::guards::check_rate_limit(
+        app,
+        endpoint,
+        request.cookie(SESSION_COOKIE).as_deref(),
+        request.header("sec-fetch-site"),
+        app.now(),
+    )
+    .await
+    .err()
+    .map(error)
 }
 
 /// Resolves the session from its cookie.
@@ -522,6 +528,7 @@ async fn audited_write<Req: DeserializeOwned + service::audit::AuditedInput, Out
             .header("x-csrf-token")
             .or_else(|| request.header("x-xsrf-token")),
         origin: request.header("origin"),
+        fetch_site: request.header("sec-fetch-site"),
         now: app.now(),
     };
     let response = match service::audit::execute(
@@ -661,7 +668,7 @@ pub(crate) async fn list_rate_limit_rules(app: Inject<AppState>, request: Reques
     if let Err(err) = parse_body::<v1::ListRateLimitRulesRequest>(&request) {
         return error(err);
     }
-    match service::endpoint_limit::list_rules(&app, &principal, &session.token).await {
+    match service::quota::list_rules(&app, &principal, &session.token).await {
         Ok(response) => success(
             json!({"items": response.items.iter().map(rate_limit_rule_json).collect::<Vec<_>>()}),
         ),
@@ -685,7 +692,7 @@ pub(crate) async fn get_rate_limit_rule(app: Inject<AppState>, request: Request)
         Ok(body) => body,
         Err(err) => return error(err),
     };
-    match service::endpoint_limit::get_rule(&app, &principal, &session.token, &body).await {
+    match service::quota::get_rule(&app, &principal, &session.token, &body).await {
         Ok(response) => success(rate_limit_rule_json(&response)),
         Err(err) => error(err),
     }
@@ -710,17 +717,21 @@ pub(crate) async fn set_rate_limit_rule(app: Inject<AppState>, request: Request)
         Ok(body) => body,
         Err(err) => return error(err),
     };
-    match service::endpoint_limit::set_rule(&app, &principal, &session.token, &body).await {
+    match service::quota::set_rule(&app, &principal, &session.token, &body).await {
         Ok(response) => success(rate_limit_rule_json(&response)),
         Err(err) => error(err),
     }
 }
 
 fn rate_limit_rule_json(item: &v1::RateLimitRuleItem) -> Value {
-    json!({
+    let mut value = json!({
         "endpoint": item.endpoint, "maxRequests": item.max_requests,
         "windowSeconds": item.window_seconds, "revision": item.revision.to_string(), "inherited": item.inherited,
-    })
+    });
+    if let (Some(user_id), Some(data)) = (&item.user_id, value.as_object_mut()) {
+        data.insert("userId".to_owned(), json!(user_id));
+    }
+    value
 }
 
 fn step_up_policy_json(item: &v1::StepUpPolicyItem) -> Value {

@@ -31,6 +31,7 @@ import type {
   StartLoginRequest,
   StartLoginResponse,
   ListStepUpPoliciesResponse,
+  GetRateLimitRuleRequest,
   ListRateLimitRulesResponse,
   RateLimitRuleItem,
   SetRateLimitRuleRequest,
@@ -83,13 +84,26 @@ function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
 
 function isRateLimitRule(value: unknown): value is RateLimitRuleItem {
   if (!isObject(value)) return false;
-  const { endpoint, maxRequests, windowSeconds, revision, inherited } = value;
-  return typeof endpoint === "string" && endpoint.length <= 128 && /^[A-Za-z]+Service\/[A-Za-z]+$/.test(endpoint) &&
-    typeof inherited === "boolean" && typeof revision === "string" && /^(0|[1-9]\d{0,18})$/.test(revision) &&
-    Number.isInteger(maxRequests) && typeof maxRequests === "number" && maxRequests >= (inherited ? 0 : 1) &&
+  const { endpoint, userId, maxRequests, windowSeconds, revision, inherited } = value;
+  if (typeof inherited !== "boolean" || typeof revision !== "string" || !/^(0|[1-9]\d{0,18})$/.test(revision)) {
+    return false;
+  }
+  const personal = userId !== undefined;
+  if (personal) {
+    if (typeof userId !== "string" || userId.length === 0 || userId.length > 510 ||
+        [...userId].length > 255 || /\p{Cc}/u.test(userId) || endpoint !== "") return false;
+    if (inherited) return maxRequests === 0 && windowSeconds === 0;
+  } else if (typeof endpoint !== "string" || endpoint.length > 128 || !/^[A-Za-z]+Service\/[A-Za-z]+$/.test(endpoint)) {
+    return false;
+  }
+  return Number.isInteger(maxRequests) && typeof maxRequests === "number" && maxRequests >= (inherited ? 0 : 1) &&
     maxRequests <= (inherited ? 0xffffffff : 1_000_000) &&
     Number.isInteger(windowSeconds) && typeof windowSeconds === "number" && windowSeconds >= 1 &&
     windowSeconds <= (inherited ? 0xffffffff : 3600);
+}
+
+function isMatchingRule(value: unknown, target: GetRateLimitRuleRequest): value is RateLimitRuleItem {
+  return isRateLimitRule(value) && value.endpoint === target.endpoint && value.userId === target.userId;
 }
 
 function invalidResponse(): ApiError {
@@ -455,18 +469,28 @@ export const api = {
       body: {}, manual: options.manual, csrf: false,
       validate(data) {
         if (!isObject(data) || !Array.isArray(data.items) || data.items.length === 0 || data.items.length > 256 ||
-            !data.items.every(isRateLimitRule) || new Set(data.items.map((item) => item.endpoint)).size !== data.items.length) {
+            !data.items.every(isRateLimitRule) || data.items.some((item) => item.userId !== undefined) ||
+            new Set(data.items.map((item) => item.endpoint)).size !== data.items.length) {
           throw invalidResponse();
         }
       },
     });
   },
 
-  setRateLimitRule(params: SetRateLimitRuleRequest): Promise<RateLimitRuleItem> {
+  getRateLimitRule(params: GetRateLimitRuleRequest, options: ManualOptions = {}): Promise<RateLimitRuleItem> {
+    return request<RateLimitRuleItem>("/RateLimitService/GetRule", {
+      body: params, manual: options.manual, csrf: false,
+      validate(data) {
+        if (!isMatchingRule(data, params)) throw invalidResponse();
+      },
+    });
+  },
+
+  setRateLimitRule(params: Omit<SetRateLimitRuleRequest, "userId"> & { userId?: string }): Promise<RateLimitRuleItem> {
     return request<RateLimitRuleItem>("/RateLimitService/SetRule", {
       body: params, manual: true,
       validate(data) {
-        if (!isRateLimitRule(data) || data.endpoint !== params.endpoint || data.inherited !== params.resetToDefault ||
+        if (!isMatchingRule(data, { endpoint: params.endpoint, userId: params.userId }) || data.inherited !== params.resetToDefault ||
             data.revision === params.expectedRevision) {
           throw invalidResponse();
         }

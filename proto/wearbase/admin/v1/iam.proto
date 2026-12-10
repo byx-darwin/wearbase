@@ -220,18 +220,21 @@ message ListRateLimitRulesResponse {
 }
 
 message GetRateLimitRuleRequest {
-  // The server-side RPC name, for example IamService/ListUsers.
+  // Set exactly one target. Endpoint is a server-side RPC name.
   string endpoint = 1;
+  optional string user_id = 2;
 }
 
 message SetRateLimitRuleRequest {
   string endpoint = 1;
   uint32 max_requests = 2;
   uint32 window_seconds = 3;
-  // Revision zero means this endpoint has never been configured.
+  // Revision zero means this target has never been configured.
   optional int64 expected_revision = 4;
-  // Restore the deployment defaults while advancing the rule revision.
+  // Restore the endpoint default or remove the personal quota.
   bool reset_to_default = 5;
+  optional string user_id = 6;
+
 }
 
 message RateLimitRuleItem {
@@ -240,4 +243,7 @@ message RateLimitRuleItem {
   uint32 window_seconds = 3;
   int64 revision = 4;
   bool inherited = 5;
+  // Personal rules return user_id and an empty endpoint. If inherited, they
+  // have no personal quota (both numeric fields are zero).
+  optional string user_id = 6;
 }

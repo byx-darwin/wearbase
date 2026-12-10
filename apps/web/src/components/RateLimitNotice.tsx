@@ -11,7 +11,8 @@ export function RateLimitNotice({ onRetry, error }: { onRetry?: () => void; erro
   const [now, setNow] = useState(Date.now);
   const path = error?.rateLimitPath;
   const scoped = path === undefined ? null : currentRateLimitState(now, path);
-  const deadline = scoped?.retryUntil;
+  const targetDeadline = scoped?.retryUntil ?? error?.personalRetryUntil;
+  const deadline = targetDeadline !== undefined && targetDeadline > now ? targetDeadline : undefined;
 
   useEffect(() => {
     if (deadline === undefined) return;
@@ -19,15 +20,15 @@ export function RateLimitNotice({ onRetry, error }: { onRetry?: () => void; erro
     return () => window.clearTimeout(timer);
   }, [deadline, now]);
 
-  const isEndpoint = error?.isEndpointRateLimited() === true;
-  const endpointWait = deadline === undefined ? 0 : Math.max(0, Math.ceil((deadline - now) / 1000));
-  const remaining = Math.max(global.remaining, endpointWait);
-  const blocked = global.blocked || endpointWait > 0;
-  const hasWait = global.retryAfterSeconds !== undefined || (isEndpoint && error?.retryAfterSeconds() !== undefined);
+  const scope = error?.rateLimitScope();
+  const scopedWait = deadline === undefined ? 0 : Math.max(0, Math.ceil((deadline - now) / 1000));
+  const remaining = Math.max(global.remaining, scopedWait);
+  const blocked = global.blocked || scopedWait > 0;
+  const hasWait = global.retryAfterSeconds !== undefined || (scope !== undefined && error?.retryAfterSeconds() !== undefined);
 
   return (
     <div className="state" role="alert">
-      <p className="state__title">{isEndpoint ? "此接口请求过多，请稍后重试" : "后台请求过多，请稍后重试"}</p>
+      <p className="state__title">{scope ? error?.userMessage() : "后台请求过多，请稍后重试"}</p>
       {hasWait ? (
         <p aria-live="off">{blocked ? `${remaining} 秒后可重试` : "可以重试了"}</p>
       ) : (

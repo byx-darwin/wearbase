@@ -1,4 +1,4 @@
-//! Canonical admin RPC identities and configured interface quotas.
+//! Canonical admin RPC identities and revisioned request quotas.
 
 use crate::domain::{ApiError, BusinessCode};
 
@@ -50,18 +50,30 @@ impl Endpoint {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct EndpointQuota {
+pub(crate) enum RuleTarget<'a> {
+    Endpoint(Endpoint),
+    User(&'a str),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Quota {
     pub(crate) max_requests: u32,
     pub(crate) window_seconds: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct EndpointRule {
+pub(crate) struct QuotaRule {
     pub(crate) revision: i64,
-    pub(crate) quota: Option<EndpointQuota>,
+    pub(crate) quota: Option<Quota>,
 }
 
-impl EndpointRule {
+#[derive(Debug)]
+pub(crate) struct RequestRules {
+    pub(crate) endpoint: QuotaRule,
+    pub(crate) personal: Option<(String, QuotaRule)>,
+}
+
+impl QuotaRule {
     pub(crate) fn next_revision(self, expected: i64) -> Result<i64, ApiError> {
         if self.revision != expected {
             return Err(ApiError::new(BusinessCode::RevisionConflict));

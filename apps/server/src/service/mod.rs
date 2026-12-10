@@ -8,9 +8,9 @@
 pub mod access;
 pub(crate) mod audit;
 pub mod auth;
-pub(crate) mod endpoint_limit;
 pub(crate) mod guards;
 pub mod iam;
+pub(crate) mod quota;
 pub mod security;
 
 use std::{fmt, sync::Arc};

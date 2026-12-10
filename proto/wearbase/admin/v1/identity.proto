@@ -96,7 +96,7 @@ message RateLimitDetail {
   // Whole seconds until the window resets. Absent when the server has no wait
   // information; when present it equals the HTTP `Retry-After` header.
   optional int64 retry_after_seconds = 1;
-  // ENDPOINT for a shared interface quota. Absent on older servers.
+  // ENDPOINT, PERSONAL, or BOTH. Older servers may omit the scope.
   optional string scope = 2;
 }
 

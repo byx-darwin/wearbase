@@ -105,6 +105,26 @@ describe("api client against mock contract", () => {
     }
   });
 
+  it("should report a personal limit without establishing a global cooldown", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({
+        code: 42901, msg: "rate_limited", data: { scope: "BOTH", retryAfterSeconds: 5 },
+      }, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ code: 200, msg: "ok", data: {} }));
+    const event = vi.fn();
+    window.addEventListener("wearbase:ratelimited", event);
+    try {
+      await expect(request("/IamService/ListUsers")).rejects.toMatchObject({
+        code: 42901, personalRetryUntil: expect.any(Number),
+      });
+      await expect(request("/AuthService/StartLogin")).resolves.toEqual({});
+      expect(event).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("wearbase:ratelimited", event);
+      fetch.mockRestore();
+    }
+  });
+
   it("should map network failures to a typed error", async () => {
     const original = globalThis.fetch;
     globalThis.fetch = () => Promise.reject(new TypeError("Failed to fetch"));

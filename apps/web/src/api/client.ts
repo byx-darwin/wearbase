@@ -195,7 +195,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       if (detail.scope === "ENDPOINT") {
         rateLimitPath = path;
         recordRateLimited(seconds, path);
-      } else {
+      } else if (detail.scope !== "PERSONAL" && detail.scope !== "BOTH") {
         recordRateLimited(seconds);
         window.dispatchEvent(new CustomEvent("wearbase:ratelimited", {
           detail: { retryAfterSeconds: seconds },

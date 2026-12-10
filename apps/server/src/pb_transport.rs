@@ -19,7 +19,7 @@
 use prost::Message;
 
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, endpoint_limit::Endpoint},
+    domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
     pb,
     proto::admin::v1,
     service::{self, AppState},
@@ -39,6 +39,8 @@ pub struct PbMetadata {
     pub browser_nonce: Option<String>,
     /// The request origin (HTTP `Origin` header equivalent).
     pub origin: Option<String>,
+    /// Browser Fetch Metadata used to refuse explicit cross-origin cookie requests.
+    pub fetch_site: Option<String>,
 }
 
 /// A successful PB dispatch.
@@ -170,6 +172,7 @@ async fn dispatch_audited(
         session_token: metadata.session_token.as_deref(),
         csrf_token: metadata.csrf_token.as_deref(),
         origin: metadata.origin.as_deref(),
+        fetch_site: metadata.fetch_site.as_deref(),
         now,
     };
     let request_id = request_id.to_owned();
@@ -266,7 +269,14 @@ async fn dispatch_inner(
     request_id: String,
     endpoint: Endpoint,
 ) -> Result<PbOutcome, ApiError> {
-    service::guards::check_rate_limit(state, endpoint, now).await?;
+    service::guards::check_rate_limit(
+        state,
+        endpoint,
+        metadata.session_token.as_deref(),
+        metadata.fetch_site.as_deref(),
+        now,
+    )
+    .await?;
 
     match method {
         // ── AuthService ──────────────────────────────────────────────────
@@ -438,8 +448,7 @@ async fn dispatch_inner(
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
             let _: v1::ListRateLimitRulesRequest = decode(body)?;
-            let response =
-                service::endpoint_limit::list_rules(state, &principal, &session.token).await?;
+            let response = service::quota::list_rules(state, &principal, &session.token).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/GetRule" => {
@@ -447,8 +456,7 @@ async fn dispatch_inner(
             let principal = principal_for(state, &session).await?;
             let request: v1::GetRateLimitRuleRequest = decode(body)?;
             let response =
-                service::endpoint_limit::get_rule(state, &principal, &session.token, &request)
-                    .await?;
+                service::quota::get_rule(state, &principal, &session.token, &request).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/SetRule" => {
@@ -457,8 +465,7 @@ async fn dispatch_inner(
             let principal = principal_for(state, &session).await?;
             let request: v1::SetRateLimitRuleRequest = decode(body)?;
             let response =
-                service::endpoint_limit::set_rule(state, &principal, &session.token, &request)
-                    .await?;
+                service::quota::set_rule(state, &principal, &session.token, &request).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AuditService/ListEvents" => {

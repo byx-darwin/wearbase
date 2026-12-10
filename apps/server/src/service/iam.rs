@@ -237,18 +237,21 @@ pub(crate) async fn assign_role_with_audit(
     }
 }
 
+// Provider-specific IDs can contain previously registered Unicode values.
+pub(super) fn valid_user_id(user_id: &str) -> bool {
+    !user_id.is_empty()
+        && user_id.len() <= 1020
+        && user_id.chars().count() <= 255
+        && !user_id.chars().any(char::is_control)
+}
+
 pub(crate) fn role_assignment<'a>(
     user_id: &'a str,
     role_id: &'a str,
     revision: i64,
 ) -> Result<RoleAssignment<'a>, ApiError> {
     let mut fields = Vec::new();
-    // User IDs can include previously registered provider-specific values.
-    if user_id.is_empty()
-        || user_id.len() > 1020
-        || user_id.chars().count() > 255
-        || user_id.chars().any(char::is_control)
-    {
+    if !valid_user_id(user_id) {
         fields.push(FieldError {
             field: "userId",
             reason: "invalid",

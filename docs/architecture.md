@@ -56,13 +56,15 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 
 审计默认保留 90 天。可通过 `AUDIT_RETENTION_DAYS` 配置 1 至 365 天。查询按保留期过滤，PostgreSQL 模式的 Laravel 调度器每日运行 `audit:prune` 删除过期记录。部署可由现有调度进程运行 `schedule:run` 或 `schedule:work`，也可用服务器二进制执行 `audit:prune`。升级时先运行数据库迁移。
 
-## 接口共享限流
+## 接口和个人限流
 
 拥有 `rate-limit:manage` 的运营管理员可在「限流配置」查看、保存或恢复接口额度。服务端按已注册的 RPC 名称识别接口。JSON 和 Protobuf 共用计数，JSON 的 `GET /api/admin/v1/session` 对应 `AuthService/GetSession`。已登录、未登录和鉴权失败的请求都计入实际调用的接口。
 
 旧配置 `RATE_LIMIT` 和 `RATE_WINDOW_SECONDS` 作为每个接口的部署默认值，未设置时为每 60 秒 100 次。升级前核对取值，`RATE_LIMIT` 接受 0 至 4,294,967,295，`RATE_WINDOW_SECONDS` 接受 1 至 4,294,967,295。无效配置会使启动报错。迁移后，每个接口独立计算。管理员可覆盖为每窗口 1 至 1,000,000 次，窗口为 1 至 3,600 秒。规则写入 PostgreSQL 并校验版本。迁移授予内置管理员管理限流的权限，并推进其角色版本。已有客户端提交角色修改时可以省略这项新增权限，服务端会为内置管理员保留。更新或恢复默认后，该接口从新规则版本的窗口重新计数。
 
-多实例部署须共用 PostgreSQL、Redis、`RATE_LIMIT_NAMESPACE` 及相同的部署默认值。Redis 以自身时钟对齐固定窗口，在同一次原子操作中检查和增加计数。升级时先应用数据库迁移，再统一更新同一部署的服务实例。超限时两种传输均返回业务码 `42901`、作用域 `ENDPOINT` 和 `Retry-After`，Web 仅暂停该接口的请求。
+多实例部署须共用 PostgreSQL、Redis、`RATE_LIMIT_NAMESPACE` 及相同的部署默认值。Redis 以自身时钟对齐固定窗口，在同一次原子操作中检查和增加计数。升级时先应用数据库迁移，再统一更新同一部署的服务实例。默认每个用户无个人额度。运营管理员可在「限流配置 → 个人额度」按用户 ID 查询、设置或移除个人额度。个人和接口规则共用 `RateLimitService.GetRule`、`SetRule`，每次选择一个目标。规则配置存入 `admin_personal_limits`，移除后保留版本。个人额度只按未过期且存在的服务端会话关联用户计算，同一用户的多个会话共用跨接口计数。携带会话 Cookie 且被浏览器 Fetch Metadata 明确标为跨源的请求只计接口额度，并在进入会话业务前被拒绝。没有该元数据的旧客户端继续按原会话规则处理。
+
+Redis 在同一次脚本中读取两个窗口，通过两层检查才扣减。任一层不足时不扣减另一层。JSON 和 Protobuf 超限均返回 `42901`、`Retry-After` 和作用域 `ENDPOINT`、`PERSONAL` 或 `BOTH`。两层都超限时返回较长的剩余等待时间。Web 按作用域显示提示，个人等待状态随当前失败请求保留。
 
 ## 本地验证
 

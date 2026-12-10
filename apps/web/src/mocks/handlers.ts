@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import type { AuditMethod, ListEventsRequest, RateLimitRuleItem, SetRateLimitRuleRequest } from "../api/types";
+import type { AuditMethod, GetRateLimitRuleRequest, ListEventsRequest, RateLimitRuleItem, SetRateLimitRuleRequest } from "../api/types";
 import { ApiError } from "../api/errors";
 import { ADMIN_ENDPOINTS } from "../generated";
 import {
@@ -234,37 +234,70 @@ function paginate<T>(
   return { items: page, nextPageToken: next };
 }
 
-function readQuota(endpoint: string): RateLimitRuleItem {
-  return state.rateLimitRules.get(endpoint) ?? {
-    endpoint, maxRequests: 100, windowSeconds: 60, revision: "0", inherited: true,
+function quotaKey(endpoint: string, userId?: string): string {
+  return userId === undefined ? `endpoint:${endpoint}` : `user:${userId}`;
+}
+
+function readQuota(endpoint: string, userId?: string): RateLimitRuleItem {
+  return state.rateLimitRules.get(quotaKey(endpoint, userId)) ?? {
+    endpoint, userId, maxRequests: userId === undefined ? 100 : 0,
+    windowSeconds: userId === undefined ? 60 : 0, revision: "0", inherited: true,
   };
 }
 
+function checkQuota(bucketKey: string, now: number) {
+  const rule = state.rateLimitRules.get(bucketKey);
+  if (!rule || rule.inherited) return null;
+  const elapsed = now % rule.windowSeconds;
+  const window = now - elapsed;
+  const previous = state.rateLimitCounts.get(bucketKey);
+  const count = previous?.window === window ? previous.count : 0;
+  const wait = count >= rule.maxRequests ? rule.windowSeconds - elapsed : 0;
+  return { bucketKey, window, count, wait };
+}
+
+function validateQuotaTarget(endpoint: string, userId?: string): Response | null {
+  const valid = userId === undefined
+    ? ADMIN_ENDPOINTS.some((name) => name === endpoint)
+    : !endpoint && typeof userId === "string" && userId.length > 0 && userId.length <= 510;
+  if (!valid) return errorJson(400, 40001, "invalid_field");
+  return userId === undefined || Object.prototype.hasOwnProperty.call(state.users, userId) ? null : errorJson(404, 40401, "not_found");
+}
+
 export const handlers = [
-  http.all("/api/admin/v1/*", ({ request }) => {
+  http.all("/api/admin/v1/*", ({ request, cookies }) => {
     const path = new URL(request.url).pathname.slice("/api/admin/v1/".length);
     const endpoint = path === "session" ? "AuthService/GetSession" : path;
-    const rule = state.rateLimitRules.get(endpoint);
-    if (!rule || rule.inherited) return;
-    const time = Math.floor(Date.now() / 1000);
-    const elapsed = time % rule.windowSeconds;
-    const window = time - elapsed;
-    const counter = state.rateLimitCounts.get(endpoint);
-    const count = counter?.window === window ? counter.count : 0;
-    if (count >= rule.maxRequests) {
-      const retryAfterSeconds = rule.windowSeconds - elapsed;
-      return errorJson(429, 42901, "rate_limited", { retryAfterSeconds, scope: "ENDPOINT" }, {
+    const session = sessionFromCookies(state, cookies);
+    const now = Math.floor(Date.now() / 1000);
+    const shared = checkQuota(quotaKey(endpoint), now);
+    const personal = session ? checkQuota(quotaKey("", session.userId), now) : null;
+    const retryAfterSeconds = Math.max(shared?.wait ?? 0, personal?.wait ?? 0);
+    if (retryAfterSeconds > 0) {
+      const scope = shared?.wait ? (personal?.wait ? "BOTH" : "ENDPOINT") : "PERSONAL";
+      return errorJson(429, 42901, "rate_limited", { retryAfterSeconds, scope }, {
         "Retry-After": String(retryAfterSeconds),
       });
     }
-    state.rateLimitCounts.set(endpoint, { window, count: count + 1 });
+    for (const bucket of [shared, personal]) {
+      if (bucket) state.rateLimitCounts.set(bucket.bucketKey, { window: bucket.window, count: bucket.count + 1 });
+    }
   }),
 
   http.post("/api/admin/v1/RateLimitService/ListRules", ({ cookies }) => {
     const guard = scenarioGuard();
     if (guard) return guard;
     const auth = requireSession(cookies, "rate-limit:manage");
-    return auth instanceof HttpResponse ? auth : okJson({ items: ADMIN_ENDPOINTS.map(readQuota) });
+    return auth instanceof HttpResponse ? auth : okJson({ items: ADMIN_ENDPOINTS.map((endpoint) => readQuota(endpoint)) });
+  }),
+
+  http.post("/api/admin/v1/RateLimitService/GetRule", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "rate-limit:manage");
+    if (!("sessionId" in auth)) return auth;
+    const { endpoint = "", userId } = await readBody<GetRateLimitRuleRequest>(request);
+    return validateQuotaTarget(endpoint, userId) ?? okJson(readQuota(endpoint, userId));
   }),
 
   http.post("/api/admin/v1/RateLimitService/SetRule", async ({ request, cookies }) => {
@@ -272,21 +305,25 @@ export const handlers = [
     if (guard) return guard;
     const auth = requireSession(cookies, "rate-limit:manage");
     if (!("sessionId" in auth)) return auth;
-    const { endpoint, maxRequests, windowSeconds, expectedRevision, resetToDefault } =
+    const { endpoint = "", userId, maxRequests = 0, windowSeconds = 0, expectedRevision, resetToDefault } =
       await readBody<SetRateLimitRuleRequest>(request);
-    if (!ADMIN_ENDPOINTS.some((name) => name === endpoint) ||
-        (!resetToDefault && (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 1_000_000 ||
-          !Number.isInteger(windowSeconds) || windowSeconds < 1 || windowSeconds > 3600))) {
+    const invalid = validateQuotaTarget(endpoint, userId);
+    if (invalid) return invalid;
+    const customValid = Number.isInteger(maxRequests) && maxRequests >= 1 && maxRequests <= 1_000_000 &&
+      Number.isInteger(windowSeconds) && windowSeconds >= 1 && windowSeconds <= 3600;
+    if (resetToDefault ? maxRequests !== 0 || windowSeconds !== 0 : !customValid) {
       return errorJson(400, 40001, "invalid_field");
     }
-    const current = readQuota(endpoint);
+    const current = readQuota(endpoint, userId);
     if (expectedRevision !== current.revision) return errorJson(409, 40902, "revision_conflict");
     const updated: RateLimitRuleItem = {
-      endpoint, maxRequests: resetToDefault ? 100 : maxRequests, windowSeconds: resetToDefault ? 60 : windowSeconds,
-      inherited: resetToDefault, revision: String(Number(current.revision) + 1),
+      endpoint, userId, maxRequests: resetToDefault ? (userId === undefined ? 100 : 0) : maxRequests,
+      windowSeconds: resetToDefault ? (userId === undefined ? 60 : 0) : windowSeconds,
+      inherited: resetToDefault === true, revision: String(Number(current.revision) + 1),
     };
-    state.rateLimitRules.set(endpoint, updated);
-    state.rateLimitCounts.delete(endpoint);
+    const key = quotaKey(endpoint, userId);
+    state.rateLimitRules.set(key, updated);
+    state.rateLimitCounts.delete(key);
     return okJson(updated);
   }),
 

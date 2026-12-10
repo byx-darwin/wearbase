@@ -50,6 +50,7 @@ pub(crate) async fn dispatch_pb(
             .map(str::to_owned),
         browser_nonce: request.cookie(api::LOGIN_NONCE_COOKIE),
         origin: request.header("origin").map(str::to_owned),
+        fetch_site: request.header("sec-fetch-site").map(str::to_owned),
     };
 
     let response =

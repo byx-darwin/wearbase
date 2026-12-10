@@ -1,12 +1,12 @@
-//! Resolves admin interface quotas and manages revisioned overrides.
+//! Resolves admin quota windows and manages revisioned endpoint and user rules.
 
 use time::{Duration, OffsetDateTime};
 
 use super::{AppConfig, AppState, Principal, security::write_auth};
 use crate::{
     domain::{
-        ApiError, BusinessCode, FieldError, Permission,
-        endpoint_limit::{ENDPOINTS, Endpoint, EndpointQuota, EndpointRule},
+        ApiError, Bucket, BusinessCode, FieldError, Permission,
+        quota::{ENDPOINTS, Endpoint, Quota, QuotaRule, RuleTarget},
     },
     proto::admin::v1,
 };
@@ -17,8 +17,19 @@ fn invalid(field: &'static str, reason: &'static str) -> ApiError {
     ApiError::invalid_field(vec![FieldError { field, reason }])
 }
 
-fn endpoint(name: &str) -> Result<Endpoint, ApiError> {
-    Endpoint::parse(name).ok_or_else(|| invalid("endpoint", "unknown_endpoint"))
+fn target<'a>(endpoint: &str, user_id: Option<&'a str>) -> Result<RuleTarget<'a>, ApiError> {
+    if let Some(id) = user_id {
+        if !endpoint.is_empty() {
+            return Err(invalid("userId", "conflicting_target"));
+        }
+        if !super::iam::valid_user_id(id) {
+            return Err(invalid("userId", "invalid"));
+        }
+        return Ok(RuleTarget::User(id));
+    }
+    Endpoint::parse(endpoint)
+        .map(RuleTarget::Endpoint)
+        .ok_or_else(|| invalid("endpoint", "unknown_endpoint"))
 }
 
 fn require_manager(principal: &Principal) -> Result<(), ApiError> {
@@ -28,18 +39,30 @@ fn require_manager(principal: &Principal) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn fallback(config: &AppConfig) -> EndpointQuota {
-    EndpointQuota {
+fn fallback(config: &AppConfig) -> Quota {
+    Quota {
         max_requests: u32::try_from(config.rate_limit).unwrap_or(u32::MAX),
         window_seconds: u32::try_from(config.rate_window.whole_seconds().max(1))
             .unwrap_or(u32::MAX),
     }
 }
 
-fn view(config: &AppConfig, endpoint: Endpoint, rule: EndpointRule) -> v1::RateLimitRuleItem {
-    let quota = rule.quota.unwrap_or_else(|| fallback(config));
+fn view(config: &AppConfig, target: RuleTarget<'_>, rule: QuotaRule) -> v1::RateLimitRuleItem {
+    let (endpoint, user_id, default) = match target {
+        RuleTarget::Endpoint(endpoint) => (endpoint.name().to_owned(), None, fallback(config)),
+        RuleTarget::User(id) => (
+            String::new(),
+            Some(id.to_owned()),
+            Quota {
+                max_requests: 0,
+                window_seconds: 0,
+            },
+        ),
+    };
+    let quota = rule.quota.unwrap_or(default);
     v1::RateLimitRuleItem {
-        endpoint: endpoint.name().to_owned(),
+        endpoint,
+        user_id,
         max_requests: quota.max_requests,
         window_seconds: quota.window_seconds,
         revision: rule.revision,
@@ -47,37 +70,64 @@ fn view(config: &AppConfig, endpoint: Endpoint, rule: EndpointRule) -> v1::RateL
     }
 }
 
+fn counter_namespace(
+    config: &AppConfig,
+    kind: &str,
+    id: &str,
+    revision: i64,
+    quota: Quota,
+) -> String {
+    format!(
+        "{}:{kind}:{id}:r{revision}:{}:{}",
+        config.rate_limit_namespace, quota.max_requests, quota.window_seconds
+    )
+}
+
+fn bucket(namespace: &str, quota: Quota) -> Bucket<'_> {
+    Bucket {
+        namespace,
+        max_requests: u64::from(quota.max_requests),
+        window: Duration::seconds(i64::from(quota.window_seconds)),
+    }
+}
+
 pub(crate) async fn check(
     state: &AppState,
     endpoint: Endpoint,
+    token: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
-    let rule = state.store.endpoint_rule(endpoint).await?;
-    let quota = rule.quota.unwrap_or_else(|| fallback(&state.config));
-    let namespace = format!(
-        "{}:endpoint:{}:r{}:{}:{}",
-        state.config.rate_limit_namespace,
+    let rules = state.store.request_rules(endpoint, token, now).await?;
+    let quota = rules
+        .endpoint
+        .quota
+        .unwrap_or_else(|| fallback(&state.config));
+    let namespace = counter_namespace(
+        &state.config,
+        "endpoint",
         endpoint.name(),
-        rule.revision,
-        quota.max_requests,
-        quota.window_seconds,
+        rules.endpoint.revision,
+        quota,
     );
-    let decision = state
+    let personal = rules.personal.and_then(|(user_id, rule)| {
+        rule.quota.map(|quota| {
+            (
+                counter_namespace(&state.config, "user", &user_id, rule.revision, quota),
+                quota,
+            )
+        })
+    });
+    state
         .ratelimiter
-        .check_quota(
-            &namespace,
-            u64::from(quota.max_requests),
-            Duration::seconds(i64::from(quota.window_seconds)),
+        .check_buckets(
+            bucket(&namespace, quota),
+            personal
+                .as_ref()
+                .map(|(namespace, quota)| bucket(namespace, *quota)),
             now,
         )
-        .await?;
-    if decision.allowed {
-        Ok(())
-    } else {
-        Err(ApiError::endpoint_rate_limited(
-            decision.retry_after_seconds,
-        ))
-    }
+        .await?
+        .check()
 }
 
 pub(crate) async fn list_rules(
@@ -97,7 +147,7 @@ pub(crate) async fn list_rules(
         .map(|endpoint| {
             view(
                 &state.config,
-                endpoint,
+                RuleTarget::Endpoint(endpoint),
                 rules.get(&endpoint).copied().unwrap_or_default(),
             )
         })
@@ -112,17 +162,13 @@ pub(crate) async fn get_rule(
     request: &v1::GetRateLimitRuleRequest,
 ) -> Result<v1::RateLimitRuleItem, ApiError> {
     require_manager(principal)?;
-    let endpoint = endpoint(&request.endpoint)?;
+    let target = target(&request.endpoint, request.user_id.as_deref())?;
     let auth = write_auth(principal, token, MANAGE);
-    let rules = state
+    let rule = state
         .store
-        .list_endpoint_rules(&auth, state.clock.as_ref())
+        .get_quota_rule(target, &auth, state.clock.as_ref())
         .await?;
-    Ok(view(
-        &state.config,
-        endpoint,
-        rules.get(&endpoint).copied().unwrap_or_default(),
-    ))
+    Ok(view(&state.config, target, rule))
 }
 
 pub(crate) async fn set_rule(
@@ -132,7 +178,7 @@ pub(crate) async fn set_rule(
     request: &v1::SetRateLimitRuleRequest,
 ) -> Result<v1::RateLimitRuleItem, ApiError> {
     require_manager(principal)?;
-    let endpoint = endpoint(&request.endpoint)?;
+    let target = target(&request.endpoint, request.user_id.as_deref())?;
     let expected = request
         .expected_revision
         .filter(|revision| *revision >= 0)
@@ -149,7 +195,7 @@ pub(crate) async fn set_rule(
         if !(1..=3600).contains(&request.window_seconds) {
             return Err(invalid("windowSeconds", "out_of_range"));
         }
-        Some(EndpointQuota {
+        Some(Quota {
             max_requests: request.max_requests,
             window_seconds: request.window_seconds,
         })
@@ -157,7 +203,7 @@ pub(crate) async fn set_rule(
     let auth = write_auth(principal, token, MANAGE);
     let rule = state
         .store
-        .set_endpoint_rule(endpoint, quota, expected, &auth, state.clock.as_ref())
+        .set_quota_rule(target, quota, expected, &auth, state.clock.as_ref())
         .await?;
-    Ok(view(&state.config, endpoint, rule))
+    Ok(view(&state.config, target, rule))
 }

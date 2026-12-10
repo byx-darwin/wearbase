@@ -17,7 +17,7 @@ use crate::{
         ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
         TotpVerifier, VerifyOutcome,
         audit::{AuditQuery, AuditRow, AuditWrite},
-        endpoint_limit::{Endpoint, EndpointQuota, EndpointRule},
+        quota::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
@@ -44,7 +44,8 @@ struct State {
     sessions: HashMap<String, SessionRecord>,
     confirmations: ConfirmationService,
     audit: MemoryAudit,
-    endpoint_rules: HashMap<Endpoint, EndpointRule>,
+    endpoint_rules: HashMap<Endpoint, QuotaRule>,
+    personal_rules: HashMap<String, QuotaRule>,
     step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
 }
 
@@ -386,6 +387,19 @@ fn grantable_inner(state: &State, operator_user_id: &str, role_id: &str) -> bool
         .all(|permission| operator_permissions.contains(permission))
 }
 
+fn quota_rule(state: &State, target: RuleTarget<'_>) -> Result<QuotaRule, ApiError> {
+    let rule = match target {
+        RuleTarget::Endpoint(endpoint) => state.endpoint_rules.get(&endpoint),
+        RuleTarget::User(id) => {
+            if !state.users.contains_key(id) {
+                return Err(ApiError::new(BusinessCode::NotFound));
+            }
+            state.personal_rules.get(id)
+        }
+    };
+    Ok(rule.copied().unwrap_or_default())
+}
+
 /// Re-verifies a sensitive write's authorization against the live in-memory
 /// state, inside the single critical section the write holds: the session must
 /// still be active and bound to the operator, and the operator must still hold
@@ -642,6 +656,7 @@ impl MemoryStore {
                 confirmations: ConfirmationService::new(),
                 audit: MemoryAudit::default(),
                 endpoint_rules: HashMap::new(),
+                personal_rules: HashMap::new(),
                 step_up_policies: STEP_UP_OPERATIONS
                     .into_iter()
                     .map(|operation| (operation, StepUpPolicy::initial(operation)))
@@ -1907,16 +1922,47 @@ impl Store {
         }
     }
 
-    pub(crate) async fn endpoint_rule(&self, endpoint: Endpoint) -> Result<EndpointRule, ApiError> {
+    pub(crate) async fn request_rules(
+        &self,
+        endpoint: Endpoint,
+        token: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<RequestRules, ApiError> {
         match self {
-            Self::Memory(store) => Ok(store
-                .lock()
-                .await
-                .endpoint_rules
-                .get(&endpoint)
-                .copied()
-                .unwrap_or_default()),
-            Self::Sql(store) => store.endpoint_rule(endpoint).await,
+            Self::Memory(store) => {
+                let state = store.lock().await;
+                let endpoint = state
+                    .endpoint_rules
+                    .get(&endpoint)
+                    .copied()
+                    .unwrap_or_default();
+                let personal = token.and_then(|token| {
+                    let session = state.sessions.get(token)?;
+                    if session.expires_at <= now {
+                        return None;
+                    }
+                    let rule = state.personal_rules.get(&session.user_id)?;
+                    rule.quota.map(|_| (session.user_id.clone(), *rule))
+                });
+                Ok(RequestRules { endpoint, personal })
+            }
+            Self::Sql(store) => store.request_rules(endpoint, token, now).await,
+        }
+    }
+
+    pub(crate) async fn get_quota_rule(
+        &self,
+        target: RuleTarget<'_>,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<QuotaRule, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let state = store.lock().await;
+                authorize_inner(&state, auth, clock.now_utc())?;
+                quota_rule(&state, target)
+            }
+            Self::Sql(store) => store.get_quota_rule(target, auth, clock).await,
         }
     }
 
@@ -1924,7 +1970,7 @@ impl Store {
         &self,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
-    ) -> Result<HashMap<Endpoint, EndpointRule>, ApiError> {
+    ) -> Result<HashMap<Endpoint, QuotaRule>, ApiError> {
         match self {
             Self::Memory(store) => {
                 let state = store.lock().await;
@@ -1935,31 +1981,33 @@ impl Store {
         }
     }
 
-    pub(crate) async fn set_endpoint_rule(
+    pub(crate) async fn set_quota_rule(
         &self,
-        endpoint: Endpoint,
-        quota: Option<EndpointQuota>,
+        target: RuleTarget<'_>,
+        quota: Option<Quota>,
         expected_revision: i64,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
-    ) -> Result<EndpointRule, ApiError> {
+    ) -> Result<QuotaRule, ApiError> {
         match self {
             Self::Memory(store) => {
                 let mut state = store.lock().await;
                 authorize_inner(&state, auth, clock.now_utc())?;
-                let current = state
-                    .endpoint_rules
-                    .get(&endpoint)
-                    .copied()
-                    .unwrap_or_default();
-                let revision = current.next_revision(expected_revision)?;
-                let rule = EndpointRule { revision, quota };
-                state.endpoint_rules.insert(endpoint, rule);
+                let revision = quota_rule(&state, target)?.next_revision(expected_revision)?;
+                let rule = QuotaRule { revision, quota };
+                match target {
+                    RuleTarget::Endpoint(endpoint) => {
+                        state.endpoint_rules.insert(endpoint, rule);
+                    }
+                    RuleTarget::User(id) => {
+                        state.personal_rules.insert(id.to_owned(), rule);
+                    }
+                }
                 Ok(rule)
             }
             Self::Sql(store) => {
                 store
-                    .set_endpoint_rule(endpoint, quota, expected_revision, auth, clock)
+                    .set_quota_rule(target, quota, expected_revision, auth, clock)
                     .await
             }
         }

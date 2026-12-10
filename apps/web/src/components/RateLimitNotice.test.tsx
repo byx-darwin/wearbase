@@ -29,3 +29,28 @@ it("should enable retry when the affected interface window ends", () => {
     vi.useRealTimers();
   }
 });
+
+it("should show the combined wait on the affected request", () => {
+  vi.useFakeTimers();
+  try {
+    const error = new ApiError(429, 42901, "rate_limited", {
+      data: { scope: "BOTH", retryAfterSeconds: 3 },
+    });
+    const { unmount } = render(
+      <RateLimitProvider><RateLimitNotice error={error} onRetry={() => {}} /></RateLimitProvider>,
+    );
+    expect(screen.getByText("个人与接口请求额度均已用完，请稍后重试。")).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: "重试" });
+    expect(retry).toBeDisabled();
+    expect(screen.getByText("3 秒后可重试")).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByText("2 秒后可重试")).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByText("1 秒后可重试")).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(retry).toBeEnabled();
+    unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
