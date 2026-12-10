@@ -148,9 +148,10 @@ class IntegrationApiTest(unittest.TestCase):
                   http_status=400, business_code=40001)
         self.post("NotificationService/PreviewTemplate", {**email_data, "variables": {"name": "Ada", "extra": "x"}},
                   headers, http_status=400, business_code=40001)
-        response, _ = self.request("POST", "/api/admin/v1/NotificationService/PreviewTemplate",
-                                   {**email_data, "templateId": "sms-test"}, headers)
-        self.assertIn(response.status, (400, 404))
+        _, mismatch = self.post("NotificationService/PreviewTemplate",
+                                {**email_data, "templateId": "sms-test"}, headers,
+                                http_status=400, business_code=40001)
+        self.assertEqual(mismatch["fields"], [{"field": "templateId", "reason": "unknown_for_channel"}])
 
         invalid_target = "recipient@example.invalid"
         self.post("NotificationService/SendTest", {**email_data, "target": invalid_target}, headers,
@@ -178,6 +179,13 @@ class IntegrationApiTest(unittest.TestCase):
         ):
             with self.subTest(provider=case["provider"], expected=expected):
                 live_record = self.assert_terminal_sandbox_result({**case, "target": target}, expected, headers)
+
+        _, unavailable = self.post("NotificationService/SendTest", {**sms_data, "target": "+14254147970"},
+                                  headers, http_status=503, business_code=50301)
+        _, recovered = self.post("NotificationService/GetResult", {
+            "recordId": unavailable["integrationRecordId"],
+        }, headers)
+        self.assertEqual(recovered["status"], "SUCCEEDED")
 
         _, reviewer = self.login("reviewer-code")
         reviewer_headers = session_headers(reviewer)

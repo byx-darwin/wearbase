@@ -1,6 +1,7 @@
 //! Deployment-owned test profiles and the external integration boundary.
 
 pub(crate) mod aws_sandbox;
+mod http_client;
 pub(crate) mod object_storage;
 
 use std::{
@@ -497,10 +498,28 @@ impl IntegrationRuntime {
         aws_sandbox::validate_target(&connection, target)
     }
 
+    pub(crate) async fn preflight(
+        &self,
+        profile: &IntegrationProfile,
+        target: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), SandboxError> {
+        let connection = profile.sandbox_connection()?;
+        if self.fixtures.is_some() {
+            return aws_sandbox::validate_target(&connection, target);
+        }
+        self.sandbox
+            .as_ref()
+            .ok_or(SandboxError::Unavailable)?
+            .preflight(&connection, target, now)
+            .await
+    }
+
     pub(crate) async fn send(
         &self,
         profile: &IntegrationProfile,
         target: &str,
+        record_id: &str,
         message: &Rendered<'_>,
         now: OffsetDateTime,
     ) -> Result<String, SandboxError> {
@@ -510,10 +529,13 @@ impl IntegrationRuntime {
                 .sandbox
                 .as_ref()
                 .ok_or(SandboxError::Unavailable)?
-                .send(&connection, target, message, now)
+                .send(&connection, target, record_id, message, now)
                 .await;
         };
         aws_sandbox::validate_target(&connection, target)?;
+        if !aws_sandbox::valid_record_id(record_id) {
+            return Err(SandboxError::InvalidTarget);
+        }
         let mut fixtures = fixtures.lock().map_err(|_| SandboxError::Unavailable)?;
         if fixtures.events.len() >= MAX_FIXTURE_EVENTS {
             return Err(SandboxError::Unavailable);
@@ -529,12 +551,18 @@ impl IntegrationRuntime {
         fixtures.events.push((
             profile.provider,
             SandboxEvent {
+                record_id: Some(record_id.to_owned()),
                 receipt_handle: message_id.clone(),
                 message_id: Some(message_id.clone()),
                 outcome: Some(outcome),
             },
         ));
-        Ok(message_id)
+        if target == "+14254147970" {
+            // Simulate AWS accepting a request before the client loses its response.
+            Err(SandboxError::Unavailable)
+        } else {
+            Ok(message_id)
+        }
     }
 
     pub(crate) async fn receive(
@@ -557,6 +585,7 @@ impl IntegrationRuntime {
             .filter(|(provider, _)| *provider == profile.provider)
             .take(3)
             .map(|(_, event)| SandboxEvent {
+                record_id: event.record_id.clone(),
                 message_id: event.message_id.clone(),
                 outcome: event.outcome,
                 receipt_handle: event.receipt_handle.clone(),

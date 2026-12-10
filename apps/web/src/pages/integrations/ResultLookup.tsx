@@ -22,6 +22,7 @@ const failureNames: Record<string, string> = {
   outside_test_space: "目标超出测试空间",
   provider_rejected: "提供方拒绝请求",
   provider_unavailable: "暂时无法确认提供方结果",
+  request_changed: "提交前权限或通道配置已变化",
   object_too_large: "对象超过测试大小上限",
   simulated_delivery_failed: "沙箱返回模拟投递失败",
 };

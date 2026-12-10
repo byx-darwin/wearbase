@@ -4,9 +4,44 @@ use reqwest::Method;
 use time::OffsetDateTime;
 
 use super::{
-    AwsApi, AwsCall, ParsedEvent, SandboxConnection, SandboxKind, SandboxOutcome, authorization,
-    event_from_message, queue_host, sms_origin_is_simulated, validate_target,
+    AwsApi, AwsCall, EMAIL_SIMULATORS, ParsedEvent, Rendered, SMS_SIMULATORS, SandboxConnection,
+    SandboxKind, SandboxOutcome, authorization, email_payload, event_from_message, queue_host,
+    sms_origin_is_simulated, validate_target,
 };
+
+const RECORD_ID: &str = "0168139de1640c2f6ea4436939b77494";
+
+#[test]
+fn test_should_disable_ses_tracking_with_aws_feature_status_values() {
+    let payload = email_payload(
+        &connection(SandboxKind::Email),
+        "success@simulator.amazonses.com",
+        RECORD_ID,
+        &Rendered {
+            subject: Some("Sandbox"),
+            text: Some("Fixture"),
+            html: None,
+        },
+    )
+    .expect("valid fixture payload");
+    for (pointer, value) in [
+        (
+            "/ConfigurationOverrides/Tracking/ClickTrackingEnabled",
+            "DISABLED",
+        ),
+        (
+            "/ConfigurationOverrides/Tracking/OpenTrackingEnabled",
+            "DISABLED",
+        ),
+        ("/EmailTags/0/Name", "wearbase_record_id"),
+        ("/EmailTags/0/Value", RECORD_ID),
+    ] {
+        assert_eq!(
+            payload.pointer(pointer).and_then(serde_json::Value::as_str),
+            Some(value)
+        );
+    }
+}
 
 fn connection(kind: SandboxKind) -> SandboxConnection<'static> {
     SandboxConnection {
@@ -133,11 +168,53 @@ fn test_should_record_terminal_delivery_and_skip_intermediate_events() {
     ] {
         let ParsedEvent {
             message_id,
+            record_id,
             outcome: actual,
         } = event_from_message(kind, payload).expect("final event");
         assert_eq!(message_id, id);
+        assert_eq!(record_id, None);
         assert_eq!(actual, outcome);
     }
     assert!(event_from_message(SandboxKind::Sms, sms_queued).is_none());
     assert!(event_from_message(SandboxKind::Email, sms_success).is_none());
+}
+
+#[test]
+fn test_should_accept_only_unambiguous_wearbase_receipt_correlation() {
+    let sms = |record| {
+        serde_json::json!({
+            "eventType": "TEXT_SUCCESSFUL", "isFinal": true, "messageId": "sms-1",
+            "destinationPhoneNumber": SMS_SIMULATORS[0], "context": {"wearbase_record_id": record}
+        })
+    };
+    let email = |tags| {
+        serde_json::json!({
+            "eventType": "Delivery", "mail": {"messageId": "ses-1",
+            "destination": [EMAIL_SIMULATORS[0]], "tags": {"wearbase_record_id": tags}}
+        })
+    };
+    for (kind, event) in [
+        (SandboxKind::Sms, sms(RECORD_ID)),
+        (SandboxKind::Email, email(vec![RECORD_ID])),
+    ] {
+        assert_eq!(
+            event_from_message(kind, &event.to_string())
+                .expect("terminal event")
+                .record_id
+                .as_deref(),
+            Some(RECORD_ID)
+        );
+    }
+    for (kind, event) in [
+        (SandboxKind::Sms, sms("0168139DE1640C2F6EA4436939B77494")),
+        (SandboxKind::Email, email(vec![RECORD_ID, RECORD_ID])),
+        (SandboxKind::Email, email(vec!["short"])),
+    ] {
+        assert_eq!(
+            event_from_message(kind, &event.to_string())
+                .expect("terminal event")
+                .record_id,
+            None
+        );
+    }
 }

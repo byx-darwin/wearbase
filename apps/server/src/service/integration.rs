@@ -201,11 +201,10 @@ pub(crate) async fn get_result(
     let mut record = get().await?;
     if family == IntegrationFamily::Notification
         && record.status == ResultStatus::Pending
-        && record.message_id.is_some()
-    {
-        reconcile_notification(state, record.provider, &record.credential_ref)
+        && reconcile_notification(state, record.provider, &record.credential_ref)
             .await
-            .map_err(|_| recorded_unavailable(&record.id))?;
+            .is_ok()
+    {
         record = get().await?;
     }
     result_view(record)
@@ -392,7 +391,7 @@ async fn render(
         .await?
         .into_iter()
         .find(|item| item.template_id == id)
-        .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+        .ok_or_else(|| invalid("templateId", "unknown_for_channel"))?;
     render_template(&template, variables)
 }
 
@@ -456,16 +455,38 @@ pub(crate) async fn send_test(
         .store
         .start_integration_result(&record, config.revision, &auth, state.clock.as_ref())
         .await?;
-    let unavailable = match state
+    let preflight = state
         .integrations
-        .send(profile, &request.target, &message, state.now())
-        .await
-    {
+        .preflight(profile, &request.target, state.now())
+        .await;
+    let submission_started = preflight.is_ok();
+    let submission = if let Err(error) = preflight {
+        Err(error)
+    } else {
+        if let Err(error) = recheck_notification_config(state, provider, &config, &auth).await {
+            record.status = ResultStatus::Failed;
+            record.reason = Some("request_changed".to_owned());
+            state
+                .store
+                .finish_integration_result(&record)
+                .await
+                .map_err(|_| recorded_unavailable(&record.id))?;
+            return Err(error);
+        }
+        state
+            .integrations
+            .send(profile, &request.target, &record.id, &message, state.now())
+            .await
+    };
+    let unavailable = match submission {
         Ok(message_id) => {
             record.message_id = Some(message_id);
             false
         }
         Err(SandboxError::Unavailable) => {
+            if !submission_started {
+                record.status = ResultStatus::Failed;
+            }
             record.reason = Some("provider_unavailable".to_owned());
             true
         }
@@ -484,6 +505,22 @@ pub(crate) async fn send_test(
         return Err(recorded_unavailable(&record.id));
     }
     result_view(record)
+}
+
+async fn recheck_notification_config(
+    state: &AppState,
+    provider: IntegrationProvider,
+    expected: &ChannelConfig,
+    auth: &WriteAuth<'_>,
+) -> Result<(), ApiError> {
+    let current = state
+        .store
+        .integration_config(provider, auth, state.clock.as_ref())
+        .await?;
+    if current.revision != expected.revision || current.credential_ref != expected.credential_ref {
+        return Err(ApiError::new(BusinessCode::RevisionConflict));
+    }
+    Ok(())
 }
 
 pub(crate) async fn reconcile_notification(
@@ -506,11 +543,16 @@ pub(crate) async fn reconcile_notification(
                 SandboxOutcome::Succeeded => (ResultStatus::Succeeded, None),
                 SandboxOutcome::Failed => (ResultStatus::Failed, Some("simulated_delivery_failed")),
             };
-            // Another process may be between receiving the provider ID and attaching it to the
-            // record.
             acknowledge = state
                 .store
-                .apply_integration_event(provider, credential_ref, message, status, reason)
+                .apply_integration_event(
+                    provider,
+                    credential_ref,
+                    event.record_id.as_deref(),
+                    message,
+                    status,
+                    reason,
+                )
                 .await?;
         }
         if acknowledge {

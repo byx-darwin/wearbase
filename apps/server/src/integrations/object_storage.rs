@@ -1,17 +1,18 @@
 //! Signed, prefix-scoped requests to Alibaba Cloud OSS and Tencent Cloud COS.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use data_encoding::HEXLOWER;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{
     Client, Method, RequestBuilder, Response, StatusCode,
     header::{AUTHORIZATION, HeaderValue},
-    redirect, retry,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset};
+
+use super::http_client;
 
 /// Maximum size of one test object, for both uploads and downloads.
 pub(crate) const MAX_OBJECT_BYTES: usize = 64 * 1024;
@@ -167,22 +168,8 @@ impl ObjectOperation {
 pub(crate) struct ObjectStorageClient(Client);
 
 impl ObjectStorageClient {
-    pub(crate) fn new() -> Result<Self, reqwest::Error> {
-        // Use the same provider as the SQL and enterprise identity clients.
-        #[allow(
-            deprecated,
-            reason = "reuse the workspace's configured Rustls provider"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map(Self)
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        http_client::build_client().map(Self)
     }
 
     pub(crate) async fn put(
@@ -196,6 +183,7 @@ impl ObjectStorageClient {
             return Err(ObjectError::TooLarge);
         }
         let request = self.signed_request(space, key, ObjectOperation::Put, now)?;
+        let _permit = http_client::try_permit().ok_or(ObjectError::Unavailable)?;
         send(request.body(body.to_vec())).await?;
         Ok(())
     }
@@ -207,6 +195,7 @@ impl ObjectStorageClient {
         now: OffsetDateTime,
     ) -> Result<Vec<u8>, ObjectError> {
         let request = self.signed_request(space, key, ObjectOperation::Get, now)?;
+        let _permit = http_client::try_permit().ok_or(ObjectError::Unavailable)?;
         let mut response = send(request).await?;
         let length = response.content_length().unwrap_or(0);
         if length > MAX_OBJECT_BYTES as u64 {

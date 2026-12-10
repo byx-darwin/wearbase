@@ -257,6 +257,7 @@ impl SqlStore {
         &self,
         provider: IntegrationProvider,
         credential_ref: &str,
+        record_id: Option<&str>,
         message_id: &str,
         status: ResultStatus,
         reason: Option<&str>,
@@ -264,9 +265,12 @@ impl SqlStore {
         let provider = i32::from(provider);
         let status = status.code();
         let updated = db::query!(
-            "UPDATE admin_integration_results SET status = {status}, reason = {reason}
-            WHERE provider = {provider} AND credential_ref = {credential_ref} AND message_id = \
-             {message_id} AND status = 'PENDING'"
+            "UPDATE admin_integration_results SET status = {status}, reason = {reason}, \
+             message_id = {message_id}
+            WHERE provider = {provider} AND credential_ref = {credential_ref} AND status = \
+             'PENDING'
+              AND (({record_id}::text IS NULL AND message_id = {message_id}) OR
+                   (id = {record_id} AND (message_id IS NULL OR message_id = {message_id})))"
         )
         .update()
         .await
@@ -276,7 +280,8 @@ impl SqlStore {
         }
         Ok(db::query!(
             "SELECT id FROM admin_integration_results WHERE provider = {provider}
-            AND credential_ref = {credential_ref} AND message_id = {message_id}"
+             AND credential_ref = {credential_ref} AND message_id = {message_id}
+             AND ({record_id}::text IS NULL OR id = {record_id})"
         )
         .use_write_connection()
         .select_one()

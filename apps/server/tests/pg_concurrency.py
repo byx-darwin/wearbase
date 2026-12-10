@@ -1186,6 +1186,18 @@ class PgAcceptanceTest(unittest.TestCase):
             self.assertNotIn(target, json.dumps(resolved))
             notification_results.append(resolved["recordId"])
 
+        _, unavailable = rpc("NotificationService/SendTest", {
+            "provider": "AWS_SMS", "templateId": "expiry", "target": "+14254147970",
+            "variables": {"name": "fixture"},
+        }, 503)
+        recovery_id = unavailable["integrationRecordId"]
+        self.assertEqual(fetch(self.database.dsn, "SELECT status || ':' || (message_id IS NULL) "
+            f"FROM admin_integration_results WHERE id = {sql_literal(recovery_id)};"), "PENDING:true")
+        _, recovered = rpc("NotificationService/GetResult", {"recordId": recovery_id})
+        self.assertEqual(recovered["status"], "SUCCEEDED")
+        self.assertEqual(fetch(self.database.dsn, "SELECT status || ':' || (message_id IS NOT NULL) "
+            f"FROM admin_integration_results WHERE id = {sql_literal(recovery_id)};"), "SUCCEEDED:true")
+
         old_storage, fresh_storage = storage_results
         old_notification, fresh_notification = notification_results
         adjustments = ((old_storage, 2), (old_notification, 91), (fresh_notification, 2))

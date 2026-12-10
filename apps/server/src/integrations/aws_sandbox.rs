@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     fmt::{self, Write as _},
-    time::Duration,
 };
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -13,6 +12,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
+use super::http_client;
+
 // AWS currently provisions simulator origination numbers only in the US.
 // These are the official US success, failure and random simulator destinations.
 const SMS_SIMULATORS: [&str; 3] = ["+14254147755", "+14254147167", "+14254147970"];
@@ -21,6 +22,7 @@ const EMAIL_SIMULATORS: [&str; 2] = [
     "bounce@simulator.amazonses.com",
 ];
 const MAX_AWS_RESPONSE: usize = 1024 * 1024;
+const RECORD_TAG: &str = "wearbase_record_id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SandboxKind {
@@ -104,6 +106,7 @@ pub(crate) enum SandboxOutcome {
 }
 
 pub(crate) struct SandboxEvent {
+    pub(crate) record_id: Option<String>,
     pub(crate) message_id: Option<String>,
     pub(crate) outcome: Option<SandboxOutcome>,
     pub(crate) receipt_handle: String,
@@ -124,31 +127,49 @@ pub(crate) struct SandboxClient {
 }
 
 impl SandboxClient {
-    pub(crate) fn new() -> Result<Self, reqwest::Error> {
-        #[allow(deprecated, reason = "use the same Rustls provider as the SQL client")]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
-            .build()?;
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        let client = http_client::build_client()?;
         Ok(Self { client })
+    }
+
+    pub(crate) async fn preflight(
+        &self,
+        connection: &SandboxConnection<'_>,
+        target: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), SandboxError> {
+        let _permit = http_client::try_permit().ok_or(SandboxError::Unavailable)?;
+        validate_target(connection, target)?;
+        connection.validate()?;
+        match connection.kind {
+            SandboxKind::Sms => self.check_sms_identity(connection, now).await,
+            SandboxKind::Email => self.check_email_feedback(connection, now).await,
+        }
     }
 
     pub(crate) async fn send(
         &self,
         connection: &SandboxConnection<'_>,
         target: &str,
+        record_id: &str,
         message: &Rendered<'_>,
         now: OffsetDateTime,
     ) -> Result<String, SandboxError> {
+        let _permit = http_client::try_permit().ok_or(SandboxError::Unavailable)?;
         validate_target(connection, target)?;
         connection.validate()?;
+        if !valid_record_id(record_id) {
+            return Err(SandboxError::InvalidTarget);
+        }
         let response = match connection.kind {
-            SandboxKind::Sms => self.send_sms(connection, target, message, now).await?,
-            SandboxKind::Email => self.send_email(connection, target, message, now).await?,
+            SandboxKind::Sms => {
+                self.send_sms(connection, target, record_id, message, now)
+                    .await?
+            }
+            SandboxKind::Email => {
+                self.send_email(connection, target, record_id, message, now)
+                    .await?
+            }
         };
         let message: SubmittedMessage = read_json(response).await?;
         if !is_identifier(&message.message_id, 256) {
@@ -157,15 +178,12 @@ impl SandboxClient {
         Ok(message.message_id)
     }
 
-    async fn send_sms(
+    async fn check_sms_identity(
         &self,
         connection: &SandboxConnection<'_>,
-        target: &str,
-        message: &Rendered<'_>,
         now: OffsetDateTime,
-    ) -> Result<Response, SandboxError> {
+    ) -> Result<(), SandboxError> {
         let sender = connection.sender;
-        let text = nonempty_content(message.text).ok_or(SandboxError::InvalidTarget)?;
         let describe = self
             .call(
                 connection,
@@ -177,16 +195,28 @@ impl SandboxClient {
         if !sms_origin_is_simulated(sender, &read_json(describe).await?) {
             return Err(SandboxError::InvalidTarget);
         }
+        Ok(())
+    }
 
+    async fn send_sms(
+        &self,
+        connection: &SandboxConnection<'_>,
+        target: &str,
+        record_id: &str,
+        message: &Rendered<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Response, SandboxError> {
+        let text = nonempty_content(message.text).ok_or(SandboxError::InvalidTarget)?;
         self.call(
             connection,
             &AwsCall::json(AwsApi::Sms, "PinpointSMSVoiceV2.SendTextMessage"),
             Some(&json!({
-                "OriginationIdentity": sender,
+                "OriginationIdentity": connection.sender,
                 "DestinationPhoneNumber": target,
                 "ConfigurationSetName": connection.configuration_set,
                 "MessageBody": text,
                 "MessageType": "TRANSACTIONAL",
+                "Context": {(RECORD_TAG): record_id},
             })),
             now,
         )
@@ -197,11 +227,11 @@ impl SandboxClient {
         &self,
         connection: &SandboxConnection<'_>,
         target: &str,
+        record_id: &str,
         message: &Rendered<'_>,
         now: OffsetDateTime,
     ) -> Result<Response, SandboxError> {
-        let payload = email_payload(connection, target, message)?;
-        self.check_email_feedback(connection, now).await?;
+        let payload = email_payload(connection, target, record_id, message)?;
         self.call(
             connection,
             &AwsCall::rest(AwsApi::Ses, Method::POST, "/v2/email/outbound-emails"),
@@ -261,6 +291,7 @@ impl SandboxClient {
         connection: &SandboxConnection<'_>,
         now: OffsetDateTime,
     ) -> Result<Vec<SandboxEvent>, SandboxError> {
+        let _permit = http_client::try_permit().ok_or(SandboxError::Unavailable)?;
         queue_host(connection)?;
         let response = self
             .call(
@@ -284,10 +315,11 @@ impl SandboxClient {
                     return None;
                 }
                 let parsed = event_from_message(connection.kind, &message.body);
-                let (message_id, outcome) = parsed.map_or((None, None), |event| {
-                    (Some(event.message_id), Some(event.outcome))
+                let (record_id, message_id, outcome) = parsed.map_or((None, None, None), |event| {
+                    (event.record_id, Some(event.message_id), Some(event.outcome))
                 });
                 Some(SandboxEvent {
+                    record_id,
                     message_id,
                     outcome,
                     receipt_handle: message.receipt_handle,
@@ -302,6 +334,7 @@ impl SandboxClient {
         receipt_handle: &str,
         now: OffsetDateTime,
     ) -> Result<(), SandboxError> {
+        let _permit = http_client::try_permit().ok_or(SandboxError::Unavailable)?;
         queue_host(connection)?;
         if receipt_handle.is_empty() || receipt_handle.len() > 2048 {
             return Err(SandboxError::InvalidTarget);
@@ -441,6 +474,7 @@ fn nonempty_content(value: Option<&str>) -> Option<&str> {
 fn email_payload(
     connection: &SandboxConnection<'_>,
     target: &str,
+    record_id: &str,
     message: &Rendered<'_>,
 ) -> Result<Value, SandboxError> {
     let subject = nonempty_content(message.subject).ok_or(SandboxError::InvalidTarget)?;
@@ -460,7 +494,8 @@ fn email_payload(
         "FromEmailAddress": connection.sender,
         "Destination": {"ToAddresses": [target]},
         "ConfigurationSetName": connection.configuration_set,
-        "ConfigurationOverrides": {"Tracking": {"ClickTrackingEnabled": false, "OpenTrackingEnabled": false}},
+        "EmailTags": [{"Name": RECORD_TAG, "Value": record_id}],
+        "ConfigurationOverrides": {"Tracking": {"ClickTrackingEnabled": "DISABLED", "OpenTrackingEnabled": "DISABLED"}},
         "Content": {"Simple": {"Subject": {"Charset": "UTF-8", "Data": subject}, "Body": body}},
     }))
 }
@@ -576,6 +611,13 @@ struct SmsEvent<'a> {
     event_type: &'a str,
     is_final: bool,
     destination_phone_number: &'a str,
+    #[serde(borrow)]
+    context: Option<SmsContext<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SmsContext<'a> {
+    wearbase_record_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -592,9 +634,18 @@ struct SesEvent<'a> {
 struct SesMail<'a> {
     message_id: &'a str,
     destination: Vec<&'a str>,
+    #[serde(borrow)]
+    tags: Option<SesTags<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SesTags<'a> {
+    #[serde(borrow)]
+    wearbase_record_id: Option<Vec<&'a str>>,
 }
 
 struct ParsedEvent {
+    record_id: Option<String>,
     message_id: String,
     outcome: SandboxOutcome,
 }
@@ -605,7 +656,7 @@ fn event_from_message(kind: SandboxKind, body: &str) -> Option<ParsedEvent> {
         Some(SnsEnvelope::Notification { message }) => message.as_ref(),
         None => body,
     };
-    let (message_id, outcome) = match kind {
+    let (record_id, message_id, outcome) = match kind {
         SandboxKind::Sms => {
             let event: SmsEvent<'_> = serde_json::from_str(payload).ok()?;
             if !event.is_final || !SMS_SIMULATORS.contains(&event.destination_phone_number) {
@@ -625,7 +676,11 @@ fn event_from_message(kind: SandboxKind, body: &str) -> Option<ParsedEvent> {
                 | "TEXT_PROTECT_BLOCKED" => SandboxOutcome::Failed,
                 _ => return None,
             };
-            (event.message_id, outcome)
+            (
+                event.context.and_then(|context| context.wearbase_record_id),
+                event.message_id,
+                outcome,
+            )
         }
         SandboxKind::Email => {
             let event: SesEvent<'_> = serde_json::from_str(payload).ok()?;
@@ -638,13 +693,31 @@ fn event_from_message(kind: SandboxKind, body: &str) -> Option<ParsedEvent> {
                 "Bounce" | "Reject" | "Rendering Failure" => SandboxOutcome::Failed,
                 _ => return None,
             };
-            (event.mail.message_id, outcome)
+            let record_id = event
+                .mail
+                .tags
+                .and_then(|tags| tags.wearbase_record_id)
+                .and_then(|values| match values.as_slice() {
+                    [id] => Some(*id),
+                    _ => None,
+                });
+            (record_id, event.mail.message_id, outcome)
         }
     };
     is_identifier(message_id, 256).then(|| ParsedEvent {
+        record_id: record_id
+            .filter(|id| valid_record_id(id))
+            .map(str::to_owned),
         message_id: message_id.to_owned(),
         outcome,
     })
+}
+
+pub(super) fn valid_record_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 async fn read_json<T: DeserializeOwned>(mut response: Response) -> Result<T, SandboxError> {

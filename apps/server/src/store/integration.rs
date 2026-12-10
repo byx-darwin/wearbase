@@ -200,7 +200,9 @@ impl Store {
         match self {
             Self::Memory(store) => {
                 let mut state = store.lock().await;
-                if let Some(current) = state.integrations.results.get_mut(&record.id) {
+                if let Some(current) = state.integrations.results.get_mut(&record.id)
+                    && current.status == ResultStatus::Pending
+                {
                     *current = record.clone();
                 }
                 Ok(())
@@ -243,6 +245,7 @@ impl Store {
         &self,
         provider: IntegrationProvider,
         credential_ref: &str,
+        record_id: Option<&str>,
         message_id: &str,
         status: ResultStatus,
         reason: Option<&str>,
@@ -253,7 +256,16 @@ impl Store {
                 let record = state.integrations.results.values_mut().find(|record| {
                     record.provider == provider
                         && record.credential_ref == credential_ref
-                        && record.message_id.as_deref() == Some(message_id)
+                        && match record_id {
+                            Some(id) => {
+                                record.id == id
+                                    && record
+                                        .message_id
+                                        .as_deref()
+                                        .is_none_or(|stored| stored == message_id)
+                            }
+                            None => record.message_id.as_deref() == Some(message_id),
+                        }
                 });
                 let Some(record) = record else {
                     return Ok(false);
@@ -261,12 +273,20 @@ impl Store {
                 if record.status == ResultStatus::Pending {
                     record.status = status;
                     record.reason = reason.map(str::to_owned);
+                    record.message_id = Some(message_id.to_owned());
                 }
                 Ok(true)
             }
             Self::Sql(store) => {
                 store
-                    .apply_integration_event(provider, credential_ref, message_id, status, reason)
+                    .apply_integration_event(
+                        provider,
+                        credential_ref,
+                        record_id,
+                        message_id,
+                        status,
+                        reason,
+                    )
                     .await
             }
         }
