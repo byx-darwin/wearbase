@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+pub use crate::routes::api::register;
 use crate::{
     domain::{ApiError, BusinessCode, FieldError},
     proto::admin::v1,
@@ -27,30 +28,6 @@ pub(crate) const SESSION_COOKIE: &str = "wb_session";
 pub(crate) const CSRF_COOKIE: &str = "XSRF-TOKEN";
 /// The browser-bound login nonce cookie name.
 pub(crate) const LOGIN_NONCE_COOKIE: &str = "wb_login_nonce";
-
-/// Registers the admin API routes under the `/api` prefix.
-pub fn register(routes: &mut laravel::routing::Router) {
-    routes.post("/admin/v1/AuthService/StartLogin", start_login);
-    routes.post(
-        "/admin/v1/AuthService/CompleteEnterpriseLogin",
-        complete_enterprise_login,
-    );
-    routes.post("/admin/v1/AccessService/Apply", apply);
-    routes.post("/admin/v1/AccessService/GetApplication", get_application);
-    routes.post("/admin/v1/AccessService/Review", review);
-    routes.post("/admin/v1/AuthService/BeginTotpBinding", begin_totp_binding);
-    routes.post("/admin/v1/AuthService/VerifyTotp", verify_totp);
-    routes.post("/admin/v1/AuthService/Logout", logout);
-    routes.post("/admin/v1/IamService/ListUsers", list_users);
-    routes.post("/admin/v1/IamService/ListRoles", list_roles);
-    routes.post("/admin/v1/IamService/ListPermissions", list_permissions);
-    routes.post(
-        "/admin/v1/IamService/SetRolePermissions",
-        set_role_permissions,
-    );
-    routes.post("/admin/v1/IamService/AssignRole", assign_role);
-    routes.get("/admin/v1/session", get_session);
-}
 
 // ── Response shaping ───────────────────────────────────────────────────────
 
@@ -232,7 +209,7 @@ pub(crate) fn login_nonce_cookie(value: &str) -> Cookie {
 
 // ── AuthService ────────────────────────────────────────────────────────────
 
-async fn start_login(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn start_login(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -249,7 +226,7 @@ async fn start_login(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn complete_enterprise_login(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn complete_enterprise_login(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -274,7 +251,7 @@ async fn complete_enterprise_login(app: Inject<AppState>, request: Request) -> R
     }
 }
 
-async fn begin_totp_binding(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn begin_totp_binding(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -289,7 +266,7 @@ async fn begin_totp_binding(app: Inject<AppState>, request: Request) -> Response
     }
 }
 
-async fn verify_totp(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn verify_totp(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -318,7 +295,7 @@ async fn verify_totp(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn logout(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn logout(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app).await {
         return response;
     }
@@ -339,7 +316,7 @@ async fn logout(app: Inject<AppState>, request: Request) -> Response {
         .without_cookie(csrf_removal_cookie())
 }
 
-async fn get_session(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn get_session(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app).await {
         return response;
     }
@@ -361,7 +338,7 @@ async fn get_session(app: Inject<AppState>, request: Request) -> Response {
 
 // ── AccessService ──────────────────────────────────────────────────────────
 
-async fn apply(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn apply(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -376,7 +353,7 @@ async fn apply(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn get_application(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn get_application(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -416,7 +393,7 @@ async fn get_application(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn review(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn review(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -468,7 +445,7 @@ async fn review(app: Inject<AppState>, request: Request) -> Response {
 
 // ── IamService ─────────────────────────────────────────────────────────────
 
-async fn list_users(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn list_users(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app).await {
         return response;
     }
@@ -493,7 +470,7 @@ async fn list_users(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn list_roles(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn list_roles(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app).await {
         return response;
     }
@@ -518,7 +495,7 @@ async fn list_roles(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn list_permissions(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn list_permissions(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app).await {
         return response;
     }
@@ -543,7 +520,7 @@ async fn list_permissions(app: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-async fn set_role_permissions(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn set_role_permissions(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;
@@ -587,7 +564,7 @@ async fn set_role_permissions(app: Inject<AppState>, request: Request) -> Respon
     }
 }
 
-async fn assign_role(app: Inject<AppState>, request: Request) -> Response {
+pub(crate) async fn assign_role(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
     if let Some(response) = check_rate_limit(&app).await {
         return response;

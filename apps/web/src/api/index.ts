@@ -276,6 +276,7 @@ export const api = {
     const body: ApplyRequest = { applicationProof, displayName };
     return request<ApplyResponse>("/AccessService/Apply", {
       body,
+      usesApplicationProof: true,
       manual: true,
       validate: assertApplyResponse,
     });
@@ -287,6 +288,7 @@ export const api = {
   ): Promise<Application> {
     return request<Application>("/AccessService/GetApplication", {
       body: params,
+      usesApplicationProof: Boolean(params.applicationProof),
       manual: options.manual === true,
       validate: assertApplication,
     });

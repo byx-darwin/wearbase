@@ -1,124 +1,59 @@
-# Architecture
+# WearBase 架构
 
-This document describes the workspace layout of `wearbase` and the rationale behind it.
+WearBase 在同一工作区维护 Laravel Rust + Volo-HTTP 服务端、后台 Web 和两端共用的 Protobuf 契约。
 
-## Workspace Layout
+| 位置 | 职责 |
+| --- | --- |
+| [apps/server](../apps/server) | Laravel 应用、Volo-HTTP 进程、后台 API 和 Rust 测试 |
+| [apps/web](../apps/web) | 后台 Web，使用同源 HTTP/JSON 访问服务端 |
+| [proto/wearbase/admin/v1](../proto/wearbase/admin/v1) | 登录、准入和 IAM 的共享消息及服务定义 |
+| [database/migrations](../database/migrations) | WearBase 业务表和初始数据迁移 |
+| [crates/core](../crates/core) | 工作区共享的 Rust 代码 |
 
-```
-wearbase/
-├── apps/
-│   └── cli/          # Binary crate — CLI entry point
-├── crates/
-│   └── core/         # Library crate — public API, domain types
-├── docs/             # Project documentation
-├── specs/            # Feature specifications
-├── Cargo.toml        # Workspace manifest
-├── Makefile          # Automation targets
-└── CLAUDE.md         # Agent guide
-```
+## 启动和请求路径
 
-## Crate Roles
+[main.rs](../apps/server/src/main.rs) 读取进程环境、装配进程日志并运行 Laravel 命令。生产进程和进程内 HTTP 测试共用 [app::configure](../apps/server/src/app.rs)，它注册业务及队列迁移，装配 AppState，并交给 [routes/mod.rs](../apps/server/src/routes/mod.rs) 注册路由组。[config.rs](../apps/server/src/config.rs) 解析 WearBase 运行配置，[deployment.rs](../apps/server/src/deployment.rs) 提供部署版本。
 
-### `crates/` — Libraries
+```text
+main.rs → app::configure
+             └─ Laravel Application（配置、迁移、AppState、路由组）
 
-Library crates hold the public API, domain types, business logic, and core abstractions. They are:
-
-- **Reusable**: other tools and libraries can depend on them.
-- **Testable**: unit tests and doc tests cover the logic without needing a binary.
-- **Versioned**: each library crate has its own semver, changelog entry, and API stability guarantees.
-
-The main library crate is `crates/core`. It exposes:
-
-- Domain types (with `Debug`, `Serialize`/`Deserialize`, conversion traits).
-- `thiserror`-based error enums.
-- Pure functions and async workflows for core operations.
-
-### `apps/` — Binaries
-
-Binary crates are thin entry points. They:
-
-- Parse CLI arguments via `clap`.
-- Load and merge configuration.
-- Set up logging and signal handlers.
-- Wire libraries together and call into `crates/core`.
-- Handle process exit codes.
-
-Binaries should contain minimal logic. If a function is complex enough to unit-test, it belongs in a library crate.
-
-## Dependency Flow
-
-```
-apps/cli  ──depends on──>  crates/core
+Volo-HTTP → volo_adapter.rs → Laravel 路由
+                                 ├─ /api/admin/v1 → JSON handler ─────────────┐
+                                 └─ /pb/admin/v1  → PB handler → PB dispatch ┤
+                                                                             ↓
+                                                        service/ → domain/ 和 store.rs
+                                                                          ├─ sql_store.rs → PostgreSQL
+                                                                          └─ short_term.rs → Redis
 ```
 
-The dependency arrow is one-way: binaries depend on libraries, never the reverse. `crates/core` must not depend on any `apps/` crate. This enforces:
+[console.rs](../apps/server/src/console.rs) 实现 `serve` 的监听和启动。[volo_adapter.rs](../apps/server/src/volo_adapter.rs) 处理连接信息、HTTP body 和流式响应与 Laravel 的适配。运维路由由路由组入口注册，健康检查、流式演示和 Laravel 会话演示的处理函数在 [operations.rs](../apps/server/src/http/handlers/operations.rs)。
 
-- **Compile-time isolation**: changing a binary does not recompile libraries.
-- **API boundaries**: the library has no knowledge of CLI flags, config file paths, or logging backends.
-- **Testability**: library tests are fast and deterministic; they do not need a CLI harness.
+## 修改入口
 
-## When to Add a New Crate vs a New Module
+| 要改的内容 | 从这里开始 | 对应验证 |
+| --- | --- | --- |
+| 应用装配、路由组、启动参数 | [app.rs](../apps/server/src/app.rs)、[routes/mod.rs](../apps/server/src/routes/mod.rs)、[console.rs](../apps/server/src/console.rs) | [application_routes.rs](../apps/server/tests/application_routes.rs)、[smoke.py](../apps/server/tests/smoke.py) |
+| JSON 接口、HTTP 状态、浏览器 Cookie | [routes/api.rs](../apps/server/src/routes/api.rs)、[http/handlers/api.rs](../apps/server/src/http/handlers/api.rs)、[Web API 客户端](../apps/web/src/api/client.ts) | [admin_api.py](../apps/server/tests/admin_api.py) |
+| 二进制 Protobuf 接口、错误和元数据 | [routes/pb.rs](../apps/server/src/routes/pb.rs)、[http/handlers/pb_http.rs](../apps/server/src/http/handlers/pb_http.rs)、[pb_transport.rs](../apps/server/src/pb_transport.rs) | [pb_api.py](../apps/server/tests/pb_api.py)、[pb_replay.rs](../apps/server/tests/pb_replay.rs) |
+| 企业微信登录、准入审批、权限、TOTP | [service](../apps/server/src/service) 下的 `auth.rs`、`access.rs`、`iam.rs` 和 [domain](../apps/server/src/domain) | [access_flow.rs](../apps/server/tests/access_flow.rs)、对应的 HTTP/PB 测试 |
+| 持久化、事务和短期认证状态 | [store.rs](../apps/server/src/store.rs)、[sql_store.rs](../apps/server/src/sql_store.rs)、[short_term.rs](../apps/server/src/short_term.rs)、[业务迁移](../database/migrations) | [pg_concurrency.py](../apps/server/tests/pg_concurrency.py)、相关 Rust 测试 |
+| 请求或响应字段、共享服务定义 | [Proto 源文件](../proto/wearbase/admin/v1)、[Rust 生成配置](../apps/server/build.rs)、[Web 生成命令](../apps/web/package.json) | 两端契约、生成漂移及调用测试 |
 
-| Situation                                      | Action                                    |
-|------------------------------------------------|-------------------------------------------|
-| New domain type or pure logic                  | Add a `pub mod` to `crates/core`.         |
-| Functionality reused by multiple binaries      | New library crate under `crates/`.        |
-| New binary (CLI, daemon, migration tool)       | New crate under `apps/`.                  |
-| Private implementation detail                  | `mod` (non-`pub`) in the relevant crate.  |
-| Third-party integration (e.g., database)       | New library crate if it pulls in many deps; otherwise a module in `core` behind a feature flag. |
+- JSON 路由交给 Laravel 的 `api` 组添加 `/api` 前缀。Protobuf 声明完整的 `/pb` 路径，并通过自身的传输检查进入服务层。`/session` 属于 Laravel 的 `web` 组，演示框架会话。WearBase 后台登录和会话由后台处理函数及共享认证服务负责。
+- 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
+- 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
 
-### Crate splitting guidelines
+## 本地验证
 
-Split to a new library crate when:
+从工作区根目录执行。
 
-1. The module has significantly different dependencies (e.g., `crates/db` with `sqlx`).
-2. The module has an independent release cadence.
-3. Multiple binaries need it but `core` does not.
-4. The compilation unit is large enough to benefit from parallel builds.
-
-Keep modules together when:
-
-1. They share the same dependency graph.
-2. They evolve together and share types.
-3. The API surface is small and the crate-count overhead is not justified.
-
-## Workspace Cargo.toml
-
-The root `Cargo.toml` is a workspace manifest:
-
-```toml
-[workspace]
-members = ["crates/*", "apps/*"]
-resolver = "3"
-
-[workspace.package]
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-repository = "https://github.com/byx-darwin/rust-lib-template"
-
-[workspace.lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
-missing_debug_implementations = "warn"
+```sh
+make fmt
+cargo test --locked --workspace --all-features
+cargo build --locked -p wearbase-server
+python3 apps/server/tests/admin_api.py target/debug/wearbase-server
+python3 apps/server/tests/pb_api.py target/debug/wearbase-server
 ```
 
-All crates inherit `[workspace.package]` and `[workspace.lints]` via:
-
-```toml
-[package]
-name = "core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[lints]
-workspace = true
-```
-
-## Compile Time Strategy
-
-- Library crates compile in parallel.
-- A binary change only re-links the final binary; library crates remain cached.
-- CI pipelines can build and test libraries before building binaries.
-- Feature flags in library crates allow consumers to pull in only what they need.
+JSON/PB 进程测试使用内存驱动和模拟身份。检查真实 Redis 会话时给 `smoke.py` 提供隔离的测试 `REDIS_URL`。使用 PostgreSQL 验证迁移及并发时先读 [pg_concurrency.py](../apps/server/tests/pg_concurrency.py) 的环境和隔离约定。

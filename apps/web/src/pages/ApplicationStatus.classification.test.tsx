@@ -16,10 +16,6 @@ import {
 import { RateLimitProvider } from "../auth/ratelimit";
 import { ApplicationStatus } from "./ApplicationStatus";
 
-// 第 10 次复评 B1：进度页同样必须使用统一三元组分类。维护性 503 即使携带
-// 40103/challenge_expired，也不得清除 proof 或跳过「待核对 + 请求 ID」；
-// 只有已批准 401/40103/challenge_expired 才允许清 proof 并要求重新核验。
-
 function errorResponse(
   status: number,
   code: number,
@@ -77,11 +73,15 @@ describe("ApplicationStatus query error classification (B1)", () => {
     expect(screen.queryByText(/需重新核验企业身份/)).not.toBeInTheDocument();
   });
 
-  it("should keep pending and request id when a pending self-check returns 503/40103", async () => {
+  it.each([
+    [503, 40103, "challenge_expired"],
+    [503, 40101, "unauthenticated"],
+    [401, 40101, "session_expired"],
+  ])("should keep pending, proof and request id on %i/%i/%s", async (status, code, msg) => {
     setApplicationProof("p1", "sub-a");
     setApplicationDraft({ displayName: "测试 A", status: "pending", ownerSubjectId: "sub-a" });
     vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-      errorResponse(503, 40103, "challenge_expired"),
+      errorResponse(status, code, msg),
     );
 
     renderStatus();
@@ -93,11 +93,14 @@ describe("ApplicationStatus query error classification (B1)", () => {
     expect(screen.getByRole("button", { name: "重新核对" })).toBeInTheDocument();
   });
 
-  it("should still clear the proof on a canonical 401/40103/challenge_expired", async () => {
+  it.each([
+    [40101, "unauthenticated"],
+    [40103, "challenge_expired"],
+  ])("should clear the proof on a canonical 401/%i/%s", async (code, msg) => {
     setApplicationProof("p1", "sub-a");
     setLastApplicationId("a1", "sub-a");
     vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-      errorResponse(401, 40103, "challenge_expired"),
+      errorResponse(401, code, msg),
     );
 
     renderStatus();
@@ -106,6 +109,23 @@ describe("ApplicationStatus query error classification (B1)", () => {
       expect(screen.getByText(/需重新核验企业身份/)).toBeInTheDocument(),
     );
     expect(getApplicationProof()).toBeNull();
+    expect(screen.getByText(/req-status/)).toBeInTheDocument();
+  });
+
+  it("should require a new proof before reconciling a pending application", async () => {
+    setApplicationProof("p1", "sub-a");
+    setApplicationDraft({ displayName: "测试 A", status: "pending", ownerSubjectId: "sub-a" });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      errorResponse(401, 40101, "unauthenticated"),
+    );
+
+    renderStatus();
+
+    expect(await screen.findByRole("button", { name: "重新核验企业身份" })).toBeInTheDocument();
+    expect(screen.getByText(/重新核验后再核对本次申请/)).toBeInTheDocument();
+    expect(screen.getByText(/req-status/)).toBeInTheDocument();
+    expect(getApplicationProof()).toBeNull();
+    expect(getApplicationDraft()?.status).toBe("pending");
   });
 
   it("should keep the authoritative 404 recovery path intact", async () => {

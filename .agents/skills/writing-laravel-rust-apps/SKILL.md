@@ -17,7 +17,8 @@ New server and combined projects resolve dependencies for their selected feature
 
 ## Work with the generated server
 
-- `apps/server/src/main.rs` builds the Laravel application and registers routes, selected modules, and the Volo implementation of `serve`. Use `routing.api` or `routing.web` as appropriate. The API group supplies the `/api` prefix. The web group is where the selected session middleware runs.
+- `apps/server/src/app.rs` assembles the Laravel application. `apps/server/src/main.rs` sets up the process and registers the Volo `serve` command from `console.rs`.
+- Register routes in `apps/server/src/routes/` and place handlers in `apps/server/src/http/handlers/`. The `routing.api` group provides the `/api` prefix, `routing.web` runs Laravel's web session middleware, and the Protobuf routes use `routing.routes` with their full `/pb` paths.
 - `apps/server/src/volo_adapter.rs` adapts the completed Laravel router to Volo. Keep connection metadata, body conversion, and streaming in the adapter. Keep routing, validation, and middleware with Laravel.
 - Keep handlers resource-oriented. Decode input, authorize the action, call the domain operation, and return a Laravel response. Extract shared work into its owning module when a route, job, or command also needs it.
 - Check the server manifest and application configuration before using a database driver, guard, view engine, or frontend stack.

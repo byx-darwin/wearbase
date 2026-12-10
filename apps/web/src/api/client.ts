@@ -12,7 +12,7 @@ import {
 // 统一成 `data` 或抛出类型化的 `ApiError`（含业务码、请求 ID 与结构数据）。
 
 const API_BASE = "/api/admin/v1";
-// 与当前 HTTP 入口（apps/server/src/api.rs CSRF_COOKIE）及契约夹具一致：
+// 与服务端 JSON 处理函数（apps/server/src/http/handlers/api.rs 的 CSRF_COOKIE）及契约夹具一致：
 // 服务端签发可读的 `XSRF-TOKEN` Cookie，客户端以 `X-CSRF-Token` 请求头回传。
 // Mock 直接复用本文件的常量，避免两套映射漂移。
 export const CSRF_COOKIE = "XSRF-TOKEN";
@@ -65,6 +65,8 @@ export interface RequestOptions {
   method?: "GET" | "POST";
   body?: unknown;
   csrf?: boolean;
+  /** 使用申请凭证的请求由申请流程处理 401。 */
+  usesApplicationProof?: boolean;
   /** 手动请求（用户显式点击重试/查询/提交）绕过无等待 429 的限流门控。 */
   manual?: boolean;
   /** 接口特有成功校验：在通用封套校验通过后、解除限流门控前执行；抛错即按可恢复失败处理。 */
@@ -180,7 +182,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     errorBody.msg,
   );
   if (typeof window !== "undefined" && approvedEnvelope) {
-    if (errorBody.code === 40101 || errorBody.code === 40102) {
+    if (!options.usesApplicationProof && (errorBody.code === 40101 || errorBody.code === 40102)) {
       window.dispatchEvent(new Event("wearbase:unauthorized"));
     }
     if (errorBody.code === 42901) {

@@ -88,11 +88,8 @@ export function ApplicationStatus() {
         setApplication(null);
         setStatus("notfound");
       } else {
-        // 统一按 HTTP 状态 + 业务码 + msg 三元组分类；只有已批准的 401/40103
-        // 才清除 proof，错配的 503/40103 保留凭据并按可恢复失败展示请求 ID。
-        const kind = err instanceof ApiError ? err.classify() : "other";
         setErrorRequestId(err instanceof ApiError ? err.requestId : undefined);
-        if (kind === "challenge_expired") {
+        if (err instanceof ApiError && err.isApplicationProofRejected()) {
           clearApplicationProof();
           setProof(null);
           setErrorMessage("企业身份核验已过期，请重新核验后再查询。");
@@ -137,15 +134,14 @@ export function ApplicationStatus() {
         setCheckedSubmission(true);
         setApplicationDraft({ displayName: attempt.displayName, status: "none", ownerSubjectId: subjectId });
       } else {
-        // 读失败（含 503 携带 40103 或 40401 的错配错误）不等于未受理或凭据失效：
-        // 保持待核对并保留请求 ID。只有已批准 401/40103 才清除 proof 并要求重新核验。
-        const kind = err instanceof ApiError ? err.classify() : "other";
-        setErrorMessage(err instanceof ApiError ? err.userMessage() : "查询失败，请稍后重试。");
+        // 保留待核对的申请，重新核验后可凭新的 proof 查询。
         setErrorRequestId(err instanceof ApiError ? err.requestId : undefined);
-        if (kind === "challenge_expired") {
+        if (err instanceof ApiError && err.isApplicationProofRejected()) {
           clearApplicationProof();
           setProof(null);
           setErrorMessage("企业身份核验已过期，请重新核验后再核对本次申请。");
+        } else {
+          setErrorMessage(err instanceof ApiError ? err.userMessage() : "查询失败，请稍后重试。");
         }
         setStatus("error");
       }
@@ -197,6 +193,7 @@ export function ApplicationStatus() {
     }
     setVerifying(true);
     setErrorMessage(null);
+    setErrorRequestId(undefined);
     try {
       await beginEnterpriseAuth("APPLY", DEFAULT_MOCK_CODE, navigate, { resumeToStatus: true });
     } catch (err) {
@@ -236,6 +233,11 @@ export function ApplicationStatus() {
         <div className="card">
           <div className="card__body">
             {errorMessage ? <Alert kind="error">{errorMessage}</Alert> : null}
+            {errorRequestId ? (
+              <p className="mono" style={{ fontSize: 12, overflowWrap: "anywhere" }}>
+                请求 ID：{errorRequestId}
+              </p>
+            ) : null}
             <EmptyState
               title="需重新核验企业身份"
               description="查询本人申请需先核验企业身份，申请编号本身不能代替身份核验。"

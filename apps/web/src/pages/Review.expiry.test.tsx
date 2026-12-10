@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
@@ -16,6 +16,11 @@ const REVIEWER_SESSION = {
   expiresAt: "2030-01-01T01:00:00Z",
 };
 
+const ROLE_ASSIGNER_SESSION = {
+  ...REVIEWER_SESSION,
+  permissions: ["access:review", "role:read", "user:role:assign"],
+};
+
 const PENDING: Application = {
   applicationId: "a-pending",
   status: "PENDING",
@@ -24,21 +29,28 @@ const PENDING: Application = {
   revision: "1",
 };
 
-function SignIn() {
+const OTHER_PENDING: Application = {
+  ...PENDING,
+  applicationId: "a-other",
+  displayName: "另一位待审员工",
+  revision: "7",
+};
+
+function SignIn({ session }: { session: typeof REVIEWER_SESSION }) {
   const { signIn } = useSession();
   useEffect(() => {
-    signIn(REVIEWER_SESSION);
-  }, [signIn]);
+    signIn(session);
+  }, [signIn, session]);
   return null;
 }
 
-function renderReview() {
+function renderReview(session = REVIEWER_SESSION) {
   const queryClient = new QueryClient();
   return render(
     <QueryClientProvider client={queryClient}>
       <RateLimitProvider>
         <SessionProvider>
-          <SignIn />
+          <SignIn session={session} />
           <Review />
         </SessionProvider>
       </RateLimitProvider>
@@ -46,10 +58,10 @@ function renderReview() {
   );
 }
 
-async function queryPendingApplication() {
-  fireEvent.change(screen.getByLabelText(/申请编号/), { target: { value: "a-pending" } });
+async function queryPendingApplication(id = PENDING.applicationId) {
+  fireEvent.change(screen.getByLabelText(/申请编号/), { target: { value: id } });
   fireEvent.click(screen.getByRole("button", { name: "查询" }));
-  await waitFor(() => expect(screen.getByRole("button", { name: "批准" })).toBeInTheDocument());
+  await screen.findByText(id);
 }
 
 function confirmationRequired(expiresAt: string): ApiError {
@@ -66,11 +78,11 @@ function confirmationRequired(expiresAt: string): ApiError {
   });
 }
 
-describe("Review confirmation expiry", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
+describe("Review confirmation expiry", () => {
   it("should discard the expired token, close the old diff dialog and reconcile once", async () => {
     const getSpy = vi
       .spyOn(api, "getApplication")
@@ -133,5 +145,111 @@ describe("Review confirmation expiry", () => {
     fireEvent.click(confirm);
     // 重复点击只提交一次（首次无令牌 + 一次带令牌确认）。
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("Review application switching", () => {
+  it("should submit a fresh draft for a different application", async () => {
+    vi.spyOn(api, "getApplication")
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce(OTHER_PENDING);
+    vi.spyOn(api, "listRoles").mockResolvedValue({
+      items: [{ roleId: "viewer", name: "Viewer", permissions: [], revision: "1" }],
+      nextPageToken: "",
+    });
+    const reviewSpy = vi
+      .spyOn(api, "review")
+      .mockRejectedValue(new ApiError(400, 40001, "invalid_field"));
+
+    renderReview(ROLE_ASSIGNER_SESSION);
+    await queryPendingApplication();
+    await screen.findByRole("option", { name: "Viewer" });
+    fireEvent.change(screen.getByLabelText(/初始角色/), { target: { value: "viewer" } });
+    fireEvent.change(screen.getByLabelText("审批决定"), { target: { value: "REJECT" } });
+    fireEvent.change(screen.getByLabelText("审批备注"), { target: { value: "第一位申请人的备注" } });
+
+    await queryPendingApplication(OTHER_PENDING.applicationId);
+    fireEvent.click(screen.getByRole("button", { name: /^(批准|拒绝)$/ }));
+    await screen.findByText("提交内容有误，请检查后重试。");
+    expect(reviewSpy).toHaveBeenCalledWith({
+      applicationId: "a-other",
+      decision: "APPROVE",
+      roleId: undefined,
+      note: undefined,
+      expectedRevision: "7",
+      confirmationToken: undefined,
+    });
+  });
+
+  it("should discard an earlier application's confirmation when a different application is queried", async () => {
+    vi.spyOn(api, "getApplication")
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce(OTHER_PENDING);
+    const reviewSpy = vi
+      .spyOn(api, "review")
+      .mockRejectedValue(confirmationRequired("2030-01-01T00:02:00Z"));
+
+    renderReview();
+    await queryPendingApplication();
+    fireEvent.click(screen.getByRole("button", { name: "批准" }));
+    await screen.findByRole("dialog");
+
+    await queryPendingApplication(OTHER_PENDING.applicationId);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("should preserve the draft when reconciling the same pending application", async () => {
+    vi.spyOn(api, "getApplication")
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce({ ...PENDING, revision: "2" });
+    const reviewSpy = vi.spyOn(api, "review")
+      .mockRejectedValueOnce(new ApiError(409, 40902, "revision_conflict"))
+      .mockRejectedValueOnce(new ApiError(400, 40001, "invalid_field"));
+
+    renderReview();
+    await queryPendingApplication();
+    fireEvent.change(screen.getByLabelText("审批决定"), { target: { value: "REJECT" } });
+    fireEvent.change(screen.getByLabelText("审批备注"), { target: { value: "需要补充资料" } });
+    fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
+    await screen.findByText(/请重新预览后提交/);
+
+    fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
+    await screen.findByText("提交内容有误，请检查后重试。");
+    expect(reviewSpy).toHaveBeenLastCalledWith({
+      applicationId: "a-pending",
+      decision: "REJECT",
+      roleId: undefined,
+      note: "需要补充资料",
+      expectedRevision: "2",
+      confirmationToken: undefined,
+    });
+  });
+
+  it("should defer a different application query while the current review is in flight", async () => {
+    const getSpy = vi
+      .spyOn(api, "getApplication")
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce(OTHER_PENDING);
+    let returnConfirmation!: (error: ApiError) => void;
+    vi.spyOn(api, "review").mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          returnConfirmation = reject;
+        }),
+    );
+
+    renderReview();
+    await queryPendingApplication();
+    fireEvent.click(screen.getByRole("button", { name: "批准" }));
+    fireEvent.change(screen.getByLabelText(/申请编号/), { target: { value: "a-other" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => returnConfirmation(confirmationRequired("2030-01-01T00:02:00Z")));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+    await screen.findByText("a-other");
   });
 });

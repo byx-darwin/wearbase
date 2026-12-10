@@ -22,6 +22,13 @@ import { ForbiddenPage } from "./errors/ForbiddenPage";
 
 type Decision = "APPROVE" | "REJECT";
 
+interface ReviewDraft {
+  applicationId: string;
+  decision: Decision;
+  roleId: string;
+  note: string;
+}
+
 interface ReviewIntent {
   applicationId: string;
   decision: Decision;
@@ -62,9 +69,7 @@ export function Review() {
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [decision, setDecision] = useState<Decision>("APPROVE");
-  const [roleId, setRoleId] = useState("");
-  const [note, setNote] = useState("");
+  const [draft, setDraft] = useState<ReviewDraft | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   // 写入结果未明（网络/5xx/40902）或「已保存但未核对」时：禁写，仅提供只读「重新核对」。
@@ -74,7 +79,8 @@ export function Review() {
   const [confirmation, setConfirmation] = useState<ConfirmationRequiredData | null>(null);
   const [intent, setIntent] = useState<ReviewIntent | null>(null);
   const [forbidden, setForbidden] = useState(false);
-  // 单飞标记：防止确认过期/冲突/响应丢失后重复点击触发并发提交或并发核对。
+  // 查询、提交与核对不能交错切换目标，避免旧请求更新新申请。
+  const queryInFlightRef = useRef(false);
   const submitInFlightRef = useRef(false);
   const reconcileInFlightRef = useRef(false);
 
@@ -84,16 +90,35 @@ export function Review() {
 
   const roles = rolesQuery.data ?? [];
 
-  function clearReviewState() {
+  function clearConfirmation() {
     setConfirmation(null);
     setIntent(null);
+  }
+
+  function showApplication(result: Application) {
+    setApplication(result);
+    setDraft((current) => {
+      if (result.status !== "PENDING") {
+        return null;
+      }
+      if (current?.applicationId === result.applicationId) {
+        return current;
+      }
+      return { applicationId: result.applicationId, decision: "APPROVE", roleId: "", note: "" };
+    });
+    setStatus("success");
+  }
+
+  function updateDraft(changes: Partial<Omit<ReviewDraft, "applicationId">>) {
+    setDraft((current) => (current ? { ...current, ...changes } : current));
   }
 
   // 查询与写入共用：服务端新近撤权时保留会话、清受限内容、进入无权页并刷新可见权限。
   function handlePermissionDenied() {
     setForbidden(true);
-    clearReviewState();
+    clearConfirmation();
     setApplication(null);
+    setDraft(null);
     setStatus("idle");
     queryClient.removeQueries({ queryKey: rolesKey });
     void refresh();
@@ -105,20 +130,24 @@ export function Review() {
     return api.getApplication({ applicationId: id }, { manual });
   }
 
-  async function query(id = applicationId): Promise<Application | null> {
-    const target = id.trim();
-    if (!target) {
-      return null;
+  async function query() {
+    const target = applicationId.trim();
+    if (
+      !target ||
+      queryInFlightRef.current ||
+      submitInFlightRef.current ||
+      reconcileInFlightRef.current
+    ) {
+      return;
     }
+    queryInFlightRef.current = true;
+    clearConfirmation();
     setStatus("loading");
     setErrorMessage(null);
     setResultMessage(null);
     setReconcileNeeded(false);
     try {
-      const result = await fetchApplication(target, true);
-      setApplication(result);
-      setStatus("success");
-      return result;
+      showApplication(await fetchApplication(target, true));
     } catch (err) {
       if (err instanceof ApiError && err.isPermissionDenied()) {
         handlePermissionDenied();
@@ -129,14 +158,20 @@ export function Review() {
         setErrorMessage(err instanceof ApiError ? err.userMessage() : "查询失败，请稍后重试。");
         setStatus("error");
       }
-      return null;
+    } finally {
+      queryInFlightRef.current = false;
     }
   }
 
   function currentIntent(): ReviewIntent | null {
-    if (!application) {
+    if (
+      !draft ||
+      application?.applicationId !== draft.applicationId ||
+      application.status !== "PENDING"
+    ) {
       return null;
     }
+    const { decision, roleId, note } = draft;
     return {
       applicationId: application.applicationId,
       decision,
@@ -150,17 +185,16 @@ export function Review() {
   // 先废弃旧确认凭据并关闭旧差异弹窗，用冻结目标单飞读取，避免重复读取与过期差异残留。
   async function reconcile(explicitId?: string, manual = false) {
     const id = explicitId ?? application?.applicationId;
-    if (!id || reconcileInFlightRef.current) {
+    if (!id || queryInFlightRef.current || reconcileInFlightRef.current) {
       return;
     }
     reconcileInFlightRef.current = true;
-    clearReviewState(); // 废弃确认令牌并关闭旧差异弹窗。
+    clearConfirmation();
     setReconciling(true);
     setReconcileNeeded(false);
     try {
       const fresh = await fetchApplication(id, manual);
-      setApplication(fresh);
-      setStatus("success");
+      showApplication(fresh);
       if (fresh.status !== "PENDING") {
         setResultKind("success");
         setResultMessage(describeOutcome(fresh));
@@ -191,7 +225,7 @@ export function Review() {
     }
   }
 
-  async function handleWriteError(err: unknown) {
+  async function handleWriteError(err: unknown, base: ReviewIntent) {
     if (!(err instanceof ApiError)) {
       setResultKind("error");
       setResultMessage("提交失败，请重试。");
@@ -204,13 +238,11 @@ export function Review() {
     if (err.isConfirmationRequired()) {
       const data = err.confirmationData();
       setConfirmation(data ?? null);
-      if (data) {
-        setIntent(currentIntent());
-      }
+      setIntent(data ? base : null);
       return;
     }
     if (err.isRevisionConflict() || err.isUncertainOutcome()) {
-      await reconcile();
+      await reconcile(base.applicationId);
       return;
     }
     setResultKind("error");
@@ -219,7 +251,12 @@ export function Review() {
 
   async function submitReview(confirmationToken?: string, frozen?: ReviewIntent) {
     const base = frozen ?? currentIntent();
-    if (!base || submitInFlightRef.current) {
+    if (
+      !base ||
+      queryInFlightRef.current ||
+      submitInFlightRef.current ||
+      reconcileInFlightRef.current
+    ) {
       return;
     }
     submitInFlightRef.current = true;
@@ -236,7 +273,7 @@ export function Review() {
         confirmationToken,
       });
       // 写入已成功：先用响应结果告知用户，再只读核对权威状态。
-      clearReviewState();
+      clearConfirmation();
       setResultKind("success");
       setResultMessage(
         result.roleAssigned
@@ -247,7 +284,7 @@ export function Review() {
       );
       await reconcileAfterSave(base.applicationId);
     } catch (err) {
-      await handleWriteError(err);
+      await handleWriteError(err, base);
     } finally {
       setSubmitting(false);
       submitInFlightRef.current = false;
@@ -263,8 +300,7 @@ export function Review() {
     setReconciling(true);
     try {
       const fresh = await fetchApplication(id);
-      setApplication(fresh);
-      setStatus("success");
+      showApplication(fresh);
       setReconcileNeeded(false);
     } catch (err) {
       if (err instanceof ApiError && err.isPermissionDenied()) {
@@ -288,16 +324,16 @@ export function Review() {
   }
 
   async function handleConfirm() {
-    if (!confirmation) {
+    if (!confirmation || !intent || intent.applicationId !== application?.applicationId) {
       return;
     }
     if (isConfirmationExpired(confirmation)) {
       // 过期：废弃令牌并关闭旧差异弹窗，用冻结目标单飞核对；核对完成后需重新预览。
-      await reconcile(intent?.applicationId ?? application?.applicationId);
+      await reconcile(intent.applicationId);
       return;
     }
     // 确认提交冻结的意图，不使用活动表单构造请求，避免期间表单变化。
-    await submitReview(confirmation.confirmationToken, intent ?? undefined);
+    await submitReview(confirmation.confirmationToken, intent);
   }
 
   return (
@@ -323,7 +359,11 @@ export function Review() {
                 placeholder="a1 / a-pending"
               />
             </Field>
-            <Button type="submit" loading={status === "loading"} disabled={blocked}>
+            <Button
+              type="submit"
+              loading={status === "loading"}
+              disabled={blocked || submitting || reconciling}
+            >
               查询
             </Button>
           </form>
@@ -416,7 +456,7 @@ export function Review() {
               </div>
             </dl>
 
-            {application.status === "PENDING" ? (
+            {draft && application.status === "PENDING" ? (
               <div
                 style={{
                   borderTop: "1px solid var(--border)",
@@ -428,15 +468,15 @@ export function Review() {
                   <select
                     id="review-decision"
                     className="select"
-                    value={decision}
-                    onChange={(event) => setDecision(event.target.value as Decision)}
+                    value={draft.decision}
+                    onChange={(event) => updateDraft({ decision: event.target.value as Decision })}
                   >
                     <option value="APPROVE">批准</option>
                     <option value="REJECT">拒绝</option>
                   </select>
                 </Field>
 
-                {decision === "APPROVE" && canAssign ? (
+                {draft.decision === "APPROVE" && canAssign ? (
                   canReadRoles ? (
                     <Field
                       label="初始角色（可选）"
@@ -446,9 +486,9 @@ export function Review() {
                       <select
                         id="review-role"
                         className="select"
-                        value={roleId}
+                        value={draft.roleId}
                         disabled={rolesQuery.isLoading || Boolean(rolesQuery.error)}
-                        onChange={(event) => setRoleId(event.target.value)}
+                        onChange={(event) => updateDraft({ roleId: event.target.value })}
                       >
                         <option value="">不分配角色</option>
                         {roles.map((role) => (
@@ -468,18 +508,18 @@ export function Review() {
                     id="review-note"
                     className="textarea"
                     rows={3}
-                    value={note}
-                    onChange={(event) => setNote(event.target.value)}
+                    value={draft.note}
+                    onChange={(event) => updateDraft({ note: event.target.value })}
                   />
                 </Field>
 
                 <Button
-                  variant={decision === "REJECT" ? "danger" : "primary"}
+                  variant={draft.decision === "REJECT" ? "danger" : "primary"}
                   onClick={() => void submitReview()}
                   loading={submitting}
                   disabled={blocked || reconcileNeeded || reconciling}
                 >
-                  {decision === "APPROVE" ? "批准" : "拒绝"}
+                  {draft.decision === "APPROVE" ? "批准" : "拒绝"}
                 </Button>
               </div>
             ) : (
@@ -496,10 +536,7 @@ export function Review() {
         danger={intent?.decision === "REJECT"}
         busy={submitting || reconciling}
         onConfirm={() => void handleConfirm()}
-        onCancel={() => {
-          setConfirmation(null);
-          setIntent(null);
-        }}
+        onCancel={clearConfirmation}
       >
         {confirmation ? <DiffView diff={confirmation.diff} /> : null}
       </ConfirmDialog>

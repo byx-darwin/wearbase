@@ -5,8 +5,12 @@ WearBase 是面向多 App 智能穿戴业务的运营后台。本仓库从 Rust 
 ## 工程结构
 
 - `apps/server` 提供基于 Laravel Rust 和 Volo-HTTP 的服务入口。
+- `apps/web` 提供后台 Web 应用。
 - `crates/core` 存放共享逻辑。
 - `database/migrations` 存放数据库迁移。
+
+服务端装配、路由、业务层和验证入口见[架构说明](docs/architecture.md)。
+完整后台的同源 HTTPS 部署与空库初始化见[部署说明](docs/deployment.md)。
 
 ## 本地开发
 

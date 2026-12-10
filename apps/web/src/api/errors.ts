@@ -163,6 +163,11 @@ export class ApiError extends Error {
     return this.code === 40103 && this.hasApprovedEnvelope();
   }
 
+  /** 当申请接口使用 proof 时，由该接口的调用方处理核验失效。 */
+  isApplicationProofRejected(): boolean {
+    return (this.code === 40101 || this.code === 40103) && this.hasApprovedEnvelope();
+  }
+
   isInvalidTotp(): boolean {
     return this.code === 40104 && this.hasApprovedEnvelope();
   }

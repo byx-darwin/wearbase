@@ -1,22 +1,15 @@
 # Release Process
 
-This document describes the release workflow for `wearbase`.
+Each WearBase release includes Linux server archives and a matching admin Web archive. The [deployment guide](./deployment.md) describes how to run the pair behind one HTTPS origin.
 
 ## Prerequisites
 
-- Push access to the main repository.
-- `cargo-release` and `git-cliff` installed (run `make install-tools`).
-- `GITHUB_TOKEN` set for GitHub API access (changelog generation, release uploads).
+- Permission to push release tags to the project repository.
+- `git-cliff` for checking release notes locally.
 
 ## Release Checklist
 
-1. **Ensure the branch is clean and up to date**
-
-   ```bash
-   git checkout main
-   git pull --rebase origin main
-   git status  # should be clean
-   ```
+1. **Confirm the approved release commit.** Verify that its tree contains the server and Web changes and that the commit has passed the PR checks.
 
 2. **Run the full CI gate locally**
 
@@ -36,24 +29,11 @@ This document describes the release workflow for `wearbase`.
 
    Verify all merged changes are represented and well-phrased.
 
-4. **Bump version and update changelog**
-
-   Use `cargo-release` to handle version bump, tag, and push:
-
-   ```bash
-   make release
-   ```
-
-   This runs `cargo release patch` (or `minor`/`major` as appropriate), which:
-   - Bumps the version in `Cargo.toml` files.
-   - Updates inter-crate dependency versions.
-   - Commits the version bump.
-   - Creates a signed tag.
-   - Pushes the commit and tag.
+4. **Tag the approved commit.** Include version and changelog changes in the reviewed commit first. Create a `v*` tag at that commit and push the tag to start the release workflow.
 
 5. **Verify CI release build**
 
-   The CI pipeline triggers on tags matching `v*`. Verify the build passes and binaries are attached to the GitHub Release.
+   Confirm GitHub Release contains `wearbase-server-<version>-<target>.tar.gz`, `wearbase-web-<version>.tar.gz`, and `checksums.sha256`. The Web archive contains `dist/`, the Nginx routing fragment, and the deployment guide. Test the matching archives in the approved test environment.
 
 6. **Publish to crates.io (if applicable)**
 

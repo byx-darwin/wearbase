@@ -1,22 +1,26 @@
 //! `WearBase` admin server library.
 //!
-//! Exposes the transport-independent domain, store, and service layers plus
-//! the HTTP transport, so integration tests can drive the v0.1 backend without
-//! a running process. The binary in `main.rs` wires these into Laravel +
-//! Volo-HTTP.
+//! The Laravel application builder is shared by the binary and HTTP tests.
+//! The domain and service modules also support tests without a running process.
 
 #![allow(
     clippy::multiple_crate_versions,
     reason = "Laravel, Volo, prost, and pbjson use different transitive versions"
 )]
 
-pub mod api;
+mod admin_bootstrap;
+pub mod app;
+mod config;
+mod deployment;
 pub mod domain;
+mod http;
 pub mod pb;
-pub mod pb_http;
 pub mod pb_transport;
 pub mod proto;
+mod routes;
 pub mod service;
 pub mod short_term;
 pub mod sql_store;
 pub mod store;
+
+pub use http::handlers::{api, pb_http};

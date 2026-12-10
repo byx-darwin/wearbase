@@ -128,6 +128,50 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(verified["code"], 200, verified)
         return verified["data"], self.cookies_of(response)
 
+    def test_should_allow_correcting_display_name_without_spending_proof(self):
+        self.start_server()
+        response, start = self.request(
+            "POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "APPLY"},
+        )
+        nonce = self.cookies_of(response)["wb_login_nonce"]
+        _, completed = self.request(
+            "POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": "fixture-code"},
+            headers={"Cookie": f"wb_login_nonce={nonce}"},
+        )
+        proof = completed["data"]["applicationProof"]
+        apply_route = "/api/admin/v1/AccessService/Apply"
+        response, invalid = self.request(
+            "POST", apply_route, {"applicationProof": proof, "displayName": "甲" * 34},
+        )
+        self.assertEqual(response.status, 400)
+        self.assertEqual(invalid, {
+            "code": 40001, "msg": "invalid_field",
+            "data": {"fields": [{"field": "displayName", "reason": "max_length"}]},
+        })
+
+        corrected = {"applicationProof": proof, "displayName": "  测试 A  "}
+        response, applied = self.request("POST", apply_route, corrected)
+        self.assertEqual(response.status, 200, applied)
+        self.assertEqual(applied["data"]["status"], "PENDING")
+
+        response, replay = self.request("POST", apply_route, corrected)
+        self.assertEqual(response.status, 401)
+        unauthenticated = {"code": 40101, "msg": "unauthenticated"}
+        self.assertEqual(replay, unauthenticated)
+
+        lookup_route = "/api/admin/v1/AccessService/GetApplication"
+        response, found = self.request("POST", lookup_route, {"applicationProof": proof})
+        self.assertEqual(response.status, 200, found)
+        self.assertEqual(found["data"]["applicationId"], applied["data"]["applicationId"])
+        self.assertEqual(found["data"]["displayName"], "测试 A")
+
+        response, invalid_proof = self.request(
+            "POST", lookup_route, {"applicationProof": "unknown-proof"},
+        )
+        self.assertEqual(response.status, 401)
+        self.assertEqual(invalid_proof, unauthenticated)
+
     def test_admin_flow(self):
         self.start_server()
 

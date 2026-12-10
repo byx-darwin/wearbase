@@ -69,9 +69,13 @@ release-dry-run: ## Preview release without executing
 update-submodule: ## Update git submodules recursively
 	@git submodule update --init --recursive --remote
 
-check-agent-sync: ## Verify CLAUDE.md exists
-	@test -f CLAUDE.md || { \
-		echo "CLAUDE.md is required for project-level agent instructions."; \
+check-agent-sync: ## Verify shared agent instructions and the Claude import
+	@test -s AGENTS.md || { \
+		echo "AGENTS.md must contain the shared project instructions." >&2; \
+		exit 1; \
+	}
+	@test -f CLAUDE.md && grep -Fxq '@AGENTS.md' CLAUDE.md || { \
+		echo "CLAUDE.md must import the shared guide with @AGENTS.md." >&2; \
 		exit 1; \
 	}
 

@@ -21,13 +21,13 @@ pub async fn apply(
     display_name: &str,
     now: OffsetDateTime,
 ) -> Result<v1::ApplyResponse, ApiError> {
+    let display_name = validate_display_name(display_name)?;
     let subject = state
         .store
         .consume_proof(proof, now)
         .await?
         .ok_or_else(|| ApiError::new(BusinessCode::Unauthenticated))?;
 
-    let display_name = validate_display_name(display_name)?;
     let outcome = state.store.apply(&subject, &display_name).await?;
 
     Ok(v1::ApplyResponse {

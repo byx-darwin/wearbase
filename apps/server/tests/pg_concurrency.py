@@ -48,6 +48,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
@@ -814,6 +815,86 @@ class IsolationGuardTest(unittest.TestCase):
 # ── Isolated real-PostgreSQL acceptance ─────────────────────────────────────
 
 
+class PgBootstrapTest(unittest.TestCase):
+    def setUp(self):
+        self.database = IsolatedDatabase.create(ADMIN_URL)
+        self.addCleanup(self.database.drop)
+        migrate(self.database)
+
+    def bootstrap(self, user_id, display_name="首位管理员", **overrides):
+        self.database.verify_target()
+        env = server_environment(self.database.dsn)
+        env.update(
+            ENTERPRISE_PROVIDER="wecom",
+            WECOM_CORP_ID="test-corp",
+            WECOM_AGENT_ID="1000004",
+            WECOM_APP_SECRET="test-secret-no-network",
+        )
+        env.update(overrides)
+        return subprocess.run(
+            [str(BINARY), "admin:bootstrap", "--wecom-user-id", user_id,
+             "--display-name", display_name],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_should_bootstrap_one_wecom_admin_without_creating_a_login(self):
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
+        self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
+        self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
+        self.assertNotEqual(self.bootstrap("invalid\nadmin").returncode, 0)
+        result = self.bootstrap("first-admin")
+        self.assertEqual(result.returncode, 0, _last_line(result.stderr))
+
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT subject || ':' || display_name || ':' || status "
+                  "FROM users;"),
+            "wecom:test-corp:first-admin:首位管理员:ACTIVE",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT role_id FROM user_roles JOIN users "
+                  "ON users.id = user_roles.user_id;"),
+            "admin",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT id FROM roles ORDER BY id;"),
+            "admin\nreviewer\nviewer",
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT count(*) FROM permissions;"),
+            str(len(ADMIN_PERMISSIONS)),
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT permission_code FROM role_permissions "
+                  "WHERE role_id = 'admin' ORDER BY permission_code;"),
+            "\n".join(sorted(ADMIN_PERMISSIONS)),
+        )
+        self.assertEqual(
+            fetch(self.database.dsn, "SELECT count(*) FROM totp_bindings UNION ALL "
+                  "SELECT count(*) FROM admin_sessions;"),
+            "0\n0",
+        )
+
+        # A successful retry must preserve changes made by subsequent administration.
+        run_psql(self.database.dsn, "DELETE FROM user_roles WHERE role_id = 'admin'; "
+                 "UPDATE users SET display_name = 'Updated' WHERE subject = "
+                 "'wecom:test-corp:first-admin';")
+        self.assertEqual(self.bootstrap("first-admin").returncode, 0)
+        self.assertNotEqual(self.bootstrap("another-admin").returncode, 0)
+        self.assertEqual(fetch(self.database.dsn, "SELECT display_name FROM users;"), "Updated")
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM user_roles;"), "0")
+
+    def test_should_allow_only_one_concurrent_first_admin(self):
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(self.bootstrap, ("first-admin", "another-admin")))
+        self.assertEqual(sum(result.returncode == 0 for result in results), 1,
+                         [_last_line(result.stderr) for result in results])
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "1")
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM user_roles;"), "1")
+
+
 class PgAcceptanceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1291,6 +1372,7 @@ def main():
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
     suite.addTests(loader.loadTestsFromTestCase(IsolationGuardTest))
+    suite.addTests(loader.loadTestsFromTestCase(PgBootstrapTest))
     suite.addTests(loader.loadTestsFromTestCase(PgAcceptanceTest))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1

@@ -1389,7 +1389,7 @@ impl SqlStore {
     ///
     /// Returns `service_unavailable` when the lock cannot be acquired, so a
     /// degraded coordination path fails closed.
-    async fn lock_sensitive_write(&self) -> Result<(), ApiError> {
+    pub(crate) async fn lock_sensitive_write(&self) -> Result<(), ApiError> {
         use laravel::db;
         let _: Option<bool> =
             db::query!("SELECT pg_advisory_xact_lock({SENSITIVE_WRITE_LOCK_KEY}) IS NULL")

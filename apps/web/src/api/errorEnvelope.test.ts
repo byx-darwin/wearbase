@@ -101,6 +101,30 @@ describe("error envelope validation before global side effects (B1.2-followup)",
     unauthorized.stop();
   });
 
+  it("should preserve the admin session when an application proof is rejected", async () => {
+    const unauthorized = watch("wearbase:unauthorized");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse(401, 40101, "unauthenticated", "req-proof"),
+    );
+
+    try {
+      await expect(api.apply("expired-proof", "测试 A")).rejects.toMatchObject({
+        code: 40101,
+        requestId: "req-proof",
+      });
+      await expect(api.getApplication({ applicationProof: "expired-proof" })).rejects.toMatchObject({
+        code: 40101,
+        requestId: "req-proof",
+      });
+      expect(unauthorized.events).toHaveLength(0);
+
+      await expect(api.getApplication({ applicationId: "a1" })).rejects.toMatchObject({ code: 40101 });
+      expect(unauthorized.events).toHaveLength(1);
+    } finally {
+      unauthorized.stop();
+    }
+  });
+
   it("should still establish the gate for a canonical 429/42901/rate_limited", async () => {
     const rateLimited = watch("wearbase:ratelimited");
     vi.spyOn(globalThis, "fetch").mockResolvedValue(

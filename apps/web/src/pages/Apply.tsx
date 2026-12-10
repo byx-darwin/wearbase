@@ -88,11 +88,11 @@ export function Apply() {
         return;
       }
 
-      const expired = kind === "challenge_expired";
-      if (!finish(expired ? { displayName: trimmed, status: "none", ownerSubjectId: subjectId } : null) ||
+      const proofRejected = err instanceof ApiError && err.isApplicationProofRejected();
+      if (!finish(proofRejected ? { displayName: trimmed, status: "none", ownerSubjectId: subjectId } : null) ||
           !isCurrentProof()) return;
 
-      if (expired) clearApplicationProof();
+      if (proofRejected) clearApplicationProof();
       if (!mounted.current) return;
       setErrorRequestId(requestId);
       if (kind === "invalid_field" && err instanceof ApiError) {
@@ -100,7 +100,7 @@ export function Apply() {
         setFieldErrors(fields);
         if (Object.keys(fields).length === 0) setError(err.userMessage());
       } else {
-        setError(expired
+        setError(proofRejected
           ? "企业身份核验已过期，请重新核验后再提交。"
           : err instanceof ApiError ? err.userMessage() : "提交失败，请稍后重试。");
       }

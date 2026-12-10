@@ -16,58 +16,21 @@ use laravel::{
 };
 use prost::Message;
 
+pub use crate::routes::pb::register;
 use crate::{
     api,
     pb_transport::{self, PbMetadata, PbOutcome},
     service::AppState,
 };
 
-/// Registers the PB admin routes (no `/api` prefix, no middleware group — the
-/// dispatcher performs its own same-origin and CSRF checks).
-pub fn register(routes: &mut laravel::routing::Router) {
-    macro_rules! pb_route {
-        ($path:literal, $method:literal) => {
-            routes.post(
-                $path,
-                move |app: Inject<AppState>, request: Request| async move {
-                    dispatch_pb(app, request, $method).await
-                },
-            );
-        };
-    }
-
-    pb_route!("/pb/admin/v1/AuthService/StartLogin", "StartLogin");
-    pb_route!(
-        "/pb/admin/v1/AuthService/CompleteEnterpriseLogin",
-        "CompleteEnterpriseLogin"
-    );
-    pb_route!("/pb/admin/v1/AccessService/Apply", "Apply");
-    pb_route!(
-        "/pb/admin/v1/AccessService/GetApplication",
-        "GetApplication"
-    );
-    pb_route!("/pb/admin/v1/AccessService/Review", "Review");
-    pb_route!(
-        "/pb/admin/v1/AuthService/BeginTotpBinding",
-        "BeginTotpBinding"
-    );
-    pb_route!("/pb/admin/v1/AuthService/VerifyTotp", "VerifyTotp");
-    pb_route!("/pb/admin/v1/AuthService/Logout", "Logout");
-    pb_route!("/pb/admin/v1/AuthService/GetSession", "GetSession");
-    pb_route!("/pb/admin/v1/IamService/ListUsers", "ListUsers");
-    pb_route!("/pb/admin/v1/IamService/ListRoles", "ListRoles");
-    pb_route!("/pb/admin/v1/IamService/ListPermissions", "ListPermissions");
-    pb_route!(
-        "/pb/admin/v1/IamService/SetRolePermissions",
-        "SetRolePermissions"
-    );
-    pb_route!("/pb/admin/v1/IamService/AssignRole", "AssignRole");
-}
-
 /// Dispatches one PB request through the shared guard and service pipeline and
 /// shapes the wire response: the serialized message on success, the serialized
 /// `google.rpc.Status` on failure, with the equivalent HTTP status and cookies.
-async fn dispatch_pb(app: Inject<AppState>, request: Request, method: &'static str) -> Response {
+pub(crate) async fn dispatch_pb(
+    app: Inject<AppState>,
+    request: Request,
+    method: &'static str,
+) -> Response {
     let now = app.now();
     // The request id is server-assigned (kernel); never trusted from the client.
     let request_id = request.id().unwrap_or_default().to_owned();

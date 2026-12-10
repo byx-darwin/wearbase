@@ -13,11 +13,6 @@ import {
 import { RateLimitProvider } from "../auth/ratelimit";
 import { Apply } from "./Apply";
 
-// 第 10 次复评 B1：申请写入必须统一按 HTTP 状态 + 业务码 + msg 三元组分类。
-// 只有已批准的 400/40001/invalid_field 才走字段错误；只有已批准的 401/40103/
-// challenge_expired 才清除 proof。任何错配（如维护性 503 携带 40001/40103）
-// 都属于写入结果未知：保留 proof 与请求 ID，草稿进入待核对，禁用重复提交。
-
 function errorResponse(
   status: number,
   code: number,
@@ -80,10 +75,14 @@ describe("Apply write error classification (B1)", () => {
     expect(getApplicationProof()).toBe("fixture-code-new");
   });
 
-  it("should keep the proof and pending state when 503 carries 40103/challenge_expired", async () => {
+  it.each([
+    [503, 40103, "challenge_expired"],
+    [503, 40101, "unauthenticated"],
+    [401, 40101, "session_expired"],
+  ])("should keep the proof and pending state on %i/%i/%s", async (status, code, msg) => {
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
-      .mockResolvedValue(errorResponse(503, 40103, "challenge_expired"));
+      .mockResolvedValue(errorResponse(status, code, msg));
 
     renderApply();
     await submitAs("新员工");
@@ -115,9 +114,12 @@ describe("Apply write error classification (B1)", () => {
     expect(getApplicationProof()).toBe("fixture-code-new");
   });
 
-  it("should still clear the proof on a canonical 401/40103/challenge_expired", async () => {
+  it.each([
+    [40101, "unauthenticated"],
+    [40103, "challenge_expired"],
+  ])("should clear the proof on a canonical 401/%i/%s", async (code, msg) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      errorResponse(401, 40103, "challenge_expired"),
+      errorResponse(401, code, msg),
     );
 
     renderApply();
@@ -126,6 +128,7 @@ describe("Apply write error classification (B1)", () => {
     await waitFor(() => expect(screen.getByText(/核验已过期/)).toBeInTheDocument());
     expect(getApplicationProof()).toBeNull();
     expect(screen.getByRole("button", { name: "核验企业身份" })).toBeInTheDocument();
-    expect(getApplicationDraft()?.status).toBe("none");
+    expect(screen.getByText(/req-write/)).toBeInTheDocument();
+    expect(getApplicationDraft()).toMatchObject({ status: "none", displayName: "新员工" });
   });
 });

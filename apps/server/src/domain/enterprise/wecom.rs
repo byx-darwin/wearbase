@@ -82,6 +82,17 @@ impl WecomIdentityVerifier {
         })
     }
 
+    pub(crate) fn subject_for_user_id(&self, user_id: &str) -> Option<String> {
+        let subject = format!("wecom:{}:{user_id}", self.corp_id);
+        if user_id.trim().is_empty()
+            || subject.chars().count() > 255
+            || user_id.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(subject)
+    }
+
     async fn access_token(&self, now: OffsetDateTime) -> Result<SecretString, ApiError> {
         let mut cache = self.token.lock().await;
         if let Some((token, expires)) = &*cache
@@ -165,13 +176,12 @@ impl WecomIdentityVerifier {
             }
             _ => return Err(unavailable()),
         }
-        let Some(user_id) = response.userid.filter(|id| !id.trim().is_empty()) else {
+        let Some(user_id) = response.userid else {
             return Ok(None);
         };
-        let subject = format!("wecom:{}:{user_id}", self.corp_id);
-        if subject.chars().count() > 255 || user_id.chars().any(char::is_control) {
+        let Some(subject) = self.subject_for_user_id(&user_id) else {
             return Ok(None);
-        }
+        };
         Ok(Some(EnterpriseIdentity {
             subject,
             // Avoid requesting sensitive directory attributes for login.
