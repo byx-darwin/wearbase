@@ -1,7 +1,8 @@
 //! Shared short-term authentication state for the SQL store.
 //!
-//! Login states, application proofs, and login challenges are single-use and
-//! short-lived. The [`Memory`](ShortTermStore::Memory) backend keeps them in
+//! Login states and login challenges are single-use and short-lived. Application
+//! proofs permit one submission and subject lookups until expiry. The
+//! [`Memory`](ShortTermStore::Memory) backend keeps them in
 //! process memory for tests and single-instance runs; the
 //! [`Redis`](ShortTermStore::Redis) backend stores them under a namespaced key
 //! with a TTL so multiple instances sharing one Redis observe the same state.
@@ -184,6 +185,7 @@ impl ShortTermStore {
                     ProofRecord {
                         subject: subject.to_owned(),
                         expires_at,
+                        used_for_apply: false,
                     },
                 );
                 Ok(token)
@@ -196,6 +198,7 @@ impl ShortTermStore {
                 let value = serde_json::to_string(&ProofWire {
                     subject: subject.to_owned(),
                     expires_at: expires_at.unix_timestamp(),
+                    used_for_apply: false,
                 })
                 .map_err(|_| ApiError::internal())?;
                 set_with_ttl(
@@ -210,7 +213,19 @@ impl ShortTermStore {
         }
     }
 
-    /// Consumes a proof, returning its subject.
+    /// Reads the proof's subject until expiry, including after submission.
+    ///
+    /// # Errors
+    /// Returns `service_unavailable` when Redis is unavailable.
+    pub async fn lookup_proof(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, ApiError> {
+        self.resolve_proof(token, now, false).await
+    }
+
+    /// Claims the proof's single submission, retaining the subject for lookups.
     ///
     /// # Errors
     ///
@@ -220,28 +235,54 @@ impl ShortTermStore {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<Option<String>, ApiError> {
+        self.resolve_proof(token, now, true).await
+    }
+
+    async fn resolve_proof(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+        claim_submission: bool,
+    ) -> Result<Option<String>, ApiError> {
         match self {
-            Self::Memory(state) => {
-                let mut state = state.lock().await;
-                let record = state.proofs.get(token);
-                let Some(record) = record else {
-                    return Ok(None);
-                };
-                if record.expires_at <= now {
-                    state.proofs.remove(token);
-                    return Ok(None);
-                }
-                let subject = record.subject.clone();
-                state.proofs.remove(token);
-                Ok(Some(subject))
-            }
+            Self::Memory(state) => Ok(ProofRecord::resolve(
+                &mut state.lock().await.proofs,
+                token,
+                now,
+                claim_submission,
+            )),
             Self::Redis {
                 connection,
                 namespace,
             } => {
                 let mut connection = require_redis(connection.as_ref())?;
-                let Some(raw) = consume(&mut connection, &proof_key(namespace, token)).await?
-                else {
+                let key = proof_key(namespace, token);
+                let raw: Option<String> = if claim_submission {
+                    connection
+                        .eval(
+                            "
+                            local value = redis.call('GET', KEYS[1])
+                            if not value then return nil end
+                            local proof = cjson.decode(value)
+                            if proof.used_for_apply or proof.expires_at <= tonumber(ARGV[1]) then
+                                return nil
+                            end
+                            proof.used_for_apply = true
+                            redis.call('SET', KEYS[1], cjson.encode(proof), 'KEEPTTL')
+                            return value
+                            ",
+                        )
+                        .key(&key)
+                        .arg(now.unix_timestamp())
+                        .await
+                        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?
+                } else {
+                    connection
+                        .get(&key)
+                        .await
+                        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?
+                };
+                let Some(raw) = raw else {
                     return Ok(None);
                 };
                 let record: ProofWire = serde_json::from_str(&raw)
@@ -488,6 +529,8 @@ struct LoginStateWire {
 struct ProofWire {
     subject: String,
     expires_at: i64,
+    #[serde(default)]
+    used_for_apply: bool,
 }
 
 /// A `serde` wire form for a login challenge. The temporary binding secret is

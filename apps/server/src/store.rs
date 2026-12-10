@@ -139,6 +139,27 @@ pub struct ProofRecord {
     pub subject: String,
     /// UTC expiry.
     pub expires_at: OffsetDateTime,
+    pub(crate) used_for_apply: bool,
+}
+
+impl ProofRecord {
+    pub(crate) fn resolve(
+        proofs: &mut HashMap<String, Self>,
+        token: &str,
+        now: OffsetDateTime,
+        claim_submission: bool,
+    ) -> Option<String> {
+        let record = proofs.get_mut(token)?;
+        if record.expires_at <= now {
+            proofs.remove(token);
+            return None;
+        }
+        if claim_submission && record.used_for_apply {
+            return None;
+        }
+        record.used_for_apply |= claim_submission;
+        Some(record.subject.clone())
+    }
 }
 
 /// An active authenticated session.
@@ -1204,22 +1225,20 @@ impl MemoryStore {
             ProofRecord {
                 subject: subject.to_owned(),
                 expires_at,
+                used_for_apply: false,
             },
         );
         Ok(token)
     }
 
-    /// Consumes a proof, returning its subject.
+    /// Reads the proof's subject until expiry, including after submission.
+    pub async fn lookup_proof(&self, token: &str, now: OffsetDateTime) -> Option<String> {
+        ProofRecord::resolve(&mut self.lock().await.proofs, token, now, false)
+    }
+
+    /// Claims the proof's single submission, retaining the subject for lookups.
     pub async fn consume_proof(&self, token: &str, now: OffsetDateTime) -> Option<String> {
-        let mut state = self.lock().await;
-        let record = state.proofs.get(token)?;
-        if record.expires_at <= now {
-            state.proofs.remove(token);
-            return None;
-        }
-        let subject = record.subject.clone();
-        state.proofs.remove(token);
-        Some(subject)
+        ProofRecord::resolve(&mut self.lock().await.proofs, token, now, true)
     }
 
     /// Creates a login challenge and returns its token.
@@ -1790,7 +1809,22 @@ impl Store {
         }
     }
 
-    /// Consumes a proof, returning its subject.
+    /// Reads the proof's subject until expiry, including after submission.
+    ///
+    /// # Errors
+    /// Returns `service_unavailable` when the shared short-term backend cannot answer.
+    pub async fn lookup_proof(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.lookup_proof(token, now).await),
+            Self::Sql(store) => store.lookup_proof(token, now).await,
+        }
+    }
+
+    /// Claims the proof's single submission, retaining the subject for lookups.
     ///
     /// # Errors
     ///

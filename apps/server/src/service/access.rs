@@ -65,7 +65,7 @@ pub async fn get_application(
     if let Some(proof) = proof {
         let subject = state
             .store
-            .consume_proof(proof, now)
+            .lookup_proof(proof, now)
             .await?
             .ok_or_else(|| ApiError::new(BusinessCode::Unauthenticated))?;
 

@@ -133,6 +133,40 @@ async fn login_as_applicant(state: &AppState) -> (v1::VerifyTotpResponse, String
 }
 
 #[tokio::test]
+async fn test_should_read_application_before_and_after_the_proofs_single_submission() {
+    let (state, _clock) = test_state(1000);
+    let (_start, complete) =
+        complete_login(&state, v1::LoginPurpose::Apply, "fixture-code", now()).await;
+    let proof = complete.application_proof.expect("application proof");
+
+    // The browser checks the applicant's status immediately after the callback.
+    let before = service::access::get_application(&state, None, Some(&proof), None, now()).await;
+    assert_code(&before, BusinessCode::NotFound);
+
+    let applied = service::access::apply(&state, &proof, "测试 A", now())
+        .await
+        .expect("apply");
+    assert_eq!(applied.status, v1::ApplicationStatus::Pending as i32);
+
+    let stored = service::access::get_application(&state, None, Some(&proof), None, now())
+        .await
+        .expect("read the submitted application using the same proof");
+    assert_eq!(stored.application_id, applied.application_id);
+    assert_eq!(stored.status, v1::ApplicationStatus::Pending as i32);
+    let repeated = service::access::apply(&state, &proof, "测试 A", now()).await;
+    assert_code(&repeated, BusinessCode::Unauthenticated);
+    let expired = service::access::get_application(
+        &state,
+        None,
+        Some(&proof),
+        None,
+        now() + state.config.proof_ttl,
+    )
+    .await;
+    assert_code(&expired, BusinessCode::Unauthenticated);
+}
+
+#[tokio::test]
 async fn test_should_run_approval_login_and_iam_flow() {
     let (state, _clock) = test_state(1000);
 

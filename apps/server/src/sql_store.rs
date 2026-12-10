@@ -1095,7 +1095,16 @@ impl SqlStore {
         self.short_term.create_proof(subject, expires_at).await
     }
 
-    /// Consumes a proof, returning its subject.
+    /// Reads the proof's subject until expiry, including after submission.
+    pub async fn lookup_proof(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, ApiError> {
+        self.short_term.lookup_proof(token, now).await
+    }
+
+    /// Claims the proof's single submission, retaining the subject for lookups.
     ///
     /// # Errors
     ///
