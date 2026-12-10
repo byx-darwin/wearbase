@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
-import type { Role, User } from "../api/types";
+import type { AssignRoleRequest, Role, User } from "../api/types";
 import { useSessionQueryKey } from "../auth/queryKeys";
 import { useRateLimit } from "../auth/ratelimit";
 import { hasPermission, useSession } from "../auth/session";
@@ -30,6 +30,11 @@ import { ForbiddenPage } from "./errors/ForbiddenPage";
 interface AssignState {
   user: User;
   roleId: string;
+}
+
+interface AssignConfirmation {
+  preview: ConfirmationRequiredData;
+  assignment: AssignRoleRequest;
 }
 
 // 冻结的待核对意图（组件态缓存，权威源为 pendingWrites 内存存储，跨路由重挂保留）。
@@ -72,7 +77,10 @@ export function Users() {
 
   const [assignState, setAssignState] = useState<AssignState | null>(null);
   const [pending, setPending] = useState<PendingAssign | null>(null);
-  const [confirmation, setConfirmation] = useState<ConfirmationRequiredData | null>(null);
+  const [confirmation, setConfirmation] = useState<AssignConfirmation | null>(null);
+  const [stepUp, setStepUp] = useState<AssignRoleRequest | null>(null);
+  const [stepUpCode, setStepUpCode] = useState("");
+  const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [assignError, setAssignError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -91,6 +99,7 @@ export function Users() {
   function openAssign(user: User) {
     const frozen = sessionId ? getPendingWrite(sessionId, "assign", user.userId) : undefined;
     setConfirmation(null);
+    closeStepUp();
     if (frozen && frozen.kind === "assign") {
       setAssignState({ user, roleId: frozen.roleId });
       setPending({ roleId: frozen.roleId, phase: frozen.phase });
@@ -106,7 +115,14 @@ export function Users() {
   function closeAssign() {
     setAssignState(null);
     setConfirmation(null);
+    closeStepUp();
     setAssignError(null);
+  }
+
+  function closeStepUp() {
+    setStepUp(null);
+    setStepUpCode("");
+    setStepUpError(null);
   }
 
   function resolvePending(userId: string) {
@@ -179,7 +195,7 @@ export function Users() {
     }
   }
 
-  async function handleWriteError(err: unknown) {
+  async function handleWriteError(err: unknown, assignment: AssignRoleRequest) {
     if (!(err instanceof ApiError)) {
       setAssignError("分配失败，请重试。");
       return;
@@ -189,6 +205,7 @@ export function Users() {
       setForbidden(true);
       setAssignState(null);
       setConfirmation(null);
+      closeStepUp();
       if (assignState && sessionId) {
         clearPendingWrite(sessionId, "assign", assignState.user.userId);
       }
@@ -197,8 +214,22 @@ export function Users() {
       void refresh();
       return;
     }
+    if (err.isStepUpRequired()) {
+      setConfirmation(null);
+      setStepUpCode("");
+      setStepUpError(assignment.stepUpToken ? "本次验证已失效，请重新输入验证码。" : null);
+      setStepUp({
+        userId: assignment.userId,
+        roleId: assignment.roleId,
+        expectedRevision: assignment.expectedRevision,
+        confirmationToken: assignment.confirmationToken,
+        stepUpToken: undefined,
+      });
+      return;
+    }
     if (err.isConfirmationRequired()) {
-      setConfirmation(err.confirmationData() ?? null);
+      const preview = err.confirmationData();
+      setConfirmation(preview ? { preview, assignment } : null);
       return;
     }
     if (err.isRevisionConflict() || err.isUncertainOutcome()) {
@@ -220,22 +251,24 @@ export function Users() {
     setAssignError(err.userMessage());
   }
 
-  async function submitAssign(confirmationToken?: string) {
+  async function submitAssign(request?: AssignRoleRequest) {
     if (!assignState?.roleId) {
       return;
     }
+    const assignment = request ?? {
+      userId: assignState.user.userId,
+      roleId: assignState.roleId,
+      expectedRevision: assignState.user.revision,
+      confirmationToken: undefined,
+      stepUpToken: undefined,
+    };
     setBusy(true);
     setAssignError(null);
     try {
-      await api.assignRole({
-        userId: assignState.user.userId,
-        roleId: assignState.roleId,
-        expectedRevision: assignState.user.revision,
-        confirmationToken,
-      });
+      await api.assignRole(assignment);
       // 写入已成功：冻结为「已保存」待核对态，并立即只读核对权威状态。
-      const targetUserId = assignState.user.userId;
-      const targetRoleId = assignState.roleId;
+      const targetUserId = assignment.userId;
+      const targetRoleId = assignment.roleId;
       if (sessionId) {
         setPendingWrite(sessionId, {
           kind: "assign",
@@ -248,7 +281,7 @@ export function Users() {
       setNotice({ kind: "success", text: "角色已分配" });
       await reconcileAssign(targetUserId, targetRoleId, "saved");
     } catch (err) {
-      await handleWriteError(err);
+      await handleWriteError(err, assignment);
     } finally {
       setBusy(false);
     }
@@ -258,11 +291,37 @@ export function Users() {
     if (!confirmation) {
       return;
     }
-    if (isConfirmationExpired(confirmation)) {
+    if (isConfirmationExpired(confirmation.preview)) {
       await reconcileAssign();
       return;
     }
-    await submitAssign(confirmation.confirmationToken);
+    await submitAssign({ ...confirmation.assignment, confirmationToken: confirmation.preview.confirmationToken });
+  }
+
+  async function handleStepUp() {
+    if (!stepUp || !/^\d{6}$/.test(stepUpCode) || busy) {
+      return;
+    }
+    const assignment = stepUp;
+    const { userId, roleId, expectedRevision } = assignment;
+    const code = stepUpCode;
+    setBusy(true);
+    setStepUpCode("");
+    setStepUpError(null);
+    try {
+      const grant = await api.verifyStepUp({ code, assignRole: { userId, roleId, expectedRevision } });
+      closeStepUp();
+      await submitAssign({ ...assignment, stepUpToken: grant.stepUpToken });
+    } catch (err) {
+      if (err instanceof ApiError && (err.isPermissionDenied() || err.isRevisionConflict())) {
+        closeStepUp();
+        await handleWriteError(err, assignment);
+      } else {
+        setStepUpError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -360,7 +419,7 @@ export function Users() {
       </ListState>
 
       <Dialog
-        open={assignState !== null && confirmation === null}
+        open={assignState !== null && confirmation === null && stepUp === null}
         title="分配角色"
         onClose={closeAssign}
         busy={busy || checking}
@@ -459,7 +518,34 @@ export function Users() {
         onConfirm={() => void handleConfirm()}
         onCancel={() => setConfirmation(null)}
       >
-        {confirmation ? <DiffView diff={confirmation.diff} /> : null}
+        {confirmation ? <DiffView diff={confirmation.preview.diff} /> : null}
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={assignState !== null && stepUp !== null}
+        title="验证角色分配"
+        confirmLabel="验证并分配"
+        confirmDisabled={!/^\d{6}$/.test(stepUpCode)}
+        busy={busy}
+        onConfirm={() => void handleStepUp()}
+        onCancel={closeStepUp}
+      >
+        {assignState && stepUp ? (
+          <p>为 <strong>{assignState.user.displayName}</strong> 添加 <strong>{roleName(roles, stepUp.roleId)}</strong>。</p>
+        ) : null}
+        {stepUpError ? <Alert kind="error">{stepUpError}</Alert> : null}
+        <Field label="6 位验证码" htmlFor="assign-step-up-code" required>
+          <input
+            id="assign-step-up-code"
+            className="input"
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={6}
+            value={stepUpCode}
+            disabled={busy}
+            onChange={(event) => setStepUpCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+          />
+        </Field>
       </ConfirmDialog>
     </>
   );

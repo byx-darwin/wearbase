@@ -105,6 +105,7 @@ function scenarioGuard(): Response | null {
 }
 
 interface AuthedContext {
+  sessionId: string;
   userId: string;
   permissions: string[];
 }
@@ -121,7 +122,7 @@ function requireSession(
   if (permission && !permissions.includes(permission)) {
     return errorJson(403, 40302, "permission_denied");
   }
-  return { userId: session.userId, permissions };
+  return { sessionId: session.sessionId, userId: session.userId, permissions };
 }
 
 function sessionData(userId: string): {
@@ -581,6 +582,37 @@ export const handlers = [
     return okJson({ revision: String(role.revision), permissions: [...role.permissions] });
   }),
 
+  http.post("/api/admin/v1/SecurityService/VerifyStepUp", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "user:role:assign");
+    if (!("sessionId" in auth)) return auth;
+    const body = await readBody<{
+      code?: string;
+      assignRole?: { userId?: string; roleId?: string; expectedRevision?: string };
+    }>(request);
+    const user = state.users[body.assignRole?.userId ?? ""];
+    const role = state.roles[body.assignRole?.roleId ?? ""];
+    if (!user || !role) return errorJson(404, 40401, "not_found");
+    if (!role.permissions.every((permission) => auth.permissions.includes(permission))) {
+      return errorJson(403, 40302, "permission_denied");
+    }
+    if (body.assignRole?.expectedRevision !== String(user.revision)) {
+      return errorJson(409, 40902, "revision_conflict");
+    }
+    if (body.code !== VALID_TOTP_CODE || !state.users[auth.userId]?.totpBound) {
+      return errorJson(401, 40104, "invalid_totp_code");
+    }
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const expiresAt = Date.now() + 120_000;
+    state.roleStepUps[token] = {
+      sessionId: auth.sessionId, userId: user.userId, roleId: role.roleId,
+      revision: String(user.revision), expiresAt,
+    };
+    return okJson({ stepUpToken: token, expiresAt: new Date(expiresAt).toISOString() });
+  }),
+
   http.post("/api/admin/v1/IamService/AssignRole", async ({ request, cookies }) => {
     const guard = scenarioGuard();
     if (guard) {
@@ -591,9 +623,10 @@ export const handlers = [
       roleId?: string;
       expectedRevision?: string;
       confirmationToken?: string;
+      stepUpToken?: string;
     }>(request);
     const auth = requireSession(cookies, "user:role:assign");
-    if (auth instanceof HttpResponse) {
+    if (!("sessionId" in auth)) {
       return auth;
     }
     const user = state.users[body.userId ?? ""];
@@ -603,6 +636,9 @@ export const handlers = [
     }
     if (body.expectedRevision && body.expectedRevision !== String(user.revision)) {
       return errorJson(409, 40902, "revision_conflict");
+    }
+    if (!role.permissions.every((permission) => auth.permissions.includes(permission))) {
+      return errorJson(403, 40302, "permission_denied");
     }
     const before = [...user.roleIds];
     const after = before.includes(role.roleId) ? before : [...before, role.roleId];
@@ -617,7 +653,8 @@ export const handlers = [
       );
     }
     const pending = state.pendingConfirmations[body.confirmationToken];
-    if (!pending || pending.method !== "AssignRole" || pending.target !== user.userId) {
+    if (!pending || pending.method !== "AssignRole" || pending.target !== user.userId ||
+        pending.revision !== user.revision || pending.payload.roleId !== role.roleId) {
       return confirmation(
         "AssignRole",
         user.userId,
@@ -627,6 +664,13 @@ export const handlers = [
         { roleIds: after },
       );
     }
+    const token = body.stepUpToken ?? "";
+    const grant = state.roleStepUps[token];
+    if (!grant || grant.sessionId !== auth.sessionId || grant.userId !== user.userId ||
+        grant.roleId !== role.roleId || grant.revision !== String(user.revision) || grant.expiresAt <= Date.now()) {
+      return errorJson(403, 40303, "step_up_required");
+    }
+    delete state.roleStepUps[token];
     delete state.pendingConfirmations[body.confirmationToken];
     user.roleIds = after;
     user.revision += 1;

@@ -64,6 +64,7 @@ export interface MockState {
   bindings: Record<string, { secret: string; otpauthUri: string }>;
   sessions: Record<string, { sessionId: string; userId: string; expiresAt: string }>;
   pendingConfirmations: Record<string, PendingConfirmation>;
+  roleStepUps: Record<string, { sessionId: string; userId: string; roleId: string; revision: string; expiresAt: number }>;
   nextChallengeSeq: number;
   nextSessionSeq: number;
   nextRequestSeq: number;
@@ -213,6 +214,7 @@ export function seedState(): MockState {
     bindings: {},
     sessions: {},
     pendingConfirmations: {},
+    roleStepUps: {},
     nextChallengeSeq: 1,
     nextSessionSeq: 1,
     nextRequestSeq: 1,

@@ -36,13 +36,15 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 | 应用装配、路由组、启动参数 | [app.rs](../apps/server/src/app.rs)、[routes/mod.rs](../apps/server/src/routes/mod.rs)、[console.rs](../apps/server/src/console.rs) | [application_routes.rs](../apps/server/tests/application_routes.rs)、[smoke.py](../apps/server/tests/smoke.py) |
 | JSON 接口、HTTP 状态、浏览器 Cookie | [routes/api.rs](../apps/server/src/routes/api.rs)、[http/handlers/api.rs](../apps/server/src/http/handlers/api.rs)、[Web API 客户端](../apps/web/src/api/client.ts) | [admin_api.py](../apps/server/tests/admin_api.py) |
 | 二进制 Protobuf 接口、错误和元数据 | [routes/pb.rs](../apps/server/src/routes/pb.rs)、[http/handlers/pb_http.rs](../apps/server/src/http/handlers/pb_http.rs)、[pb_transport.rs](../apps/server/src/pb_transport.rs) | [pb_api.py](../apps/server/tests/pb_api.py)、[pb_replay.rs](../apps/server/tests/pb_replay.rs) |
-| 企业微信登录、准入审批、权限、TOTP | [service](../apps/server/src/service) 下的 `auth.rs`、`access.rs`、`iam.rs` 和 [domain](../apps/server/src/domain) | [access_flow.rs](../apps/server/tests/access_flow.rs)、对应的 HTTP/PB 测试 |
+| 企业登录、准入审批、权限、TOTP | [service](../apps/server/src/service) 下的 `auth.rs`、`access.rs`、`iam.rs`、`security.rs` 和 [domain](../apps/server/src/domain) | [access_flow.rs](../apps/server/tests/access_flow.rs)、对应的 HTTP/PB 测试 |
 | 持久化、事务和短期认证状态 | [store.rs](../apps/server/src/store.rs)、[sql_store.rs](../apps/server/src/sql_store.rs)、[short_term.rs](../apps/server/src/short_term.rs)、[业务迁移](../database/migrations) | [pg_concurrency.py](../apps/server/tests/pg_concurrency.py)、相关 Rust 测试 |
 | 请求或响应字段、共享服务定义 | [Proto 源文件](../proto/wearbase/admin/v1)、[Rust 生成配置](../apps/server/build.rs)、[Web 生成命令](../apps/web/package.json) | 两端契约、生成漂移及调用测试 |
 
 - JSON 路由交给 Laravel 的 `api` 组添加 `/api` 前缀。Protobuf 声明完整的 `/pb` 路径，并通过自身的传输检查进入服务层。`/session` 属于 Laravel 的 `web` 组，演示框架会话。WearBase 后台登录和会话由后台处理函数及共享认证服务负责。
 - 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
 - 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
+
+角色分配的差异预览和 TOTP 验证各自签发凭据。`SecurityService.VerifyStepUp` 校验已绑定的验证器，并签发一张有效期为 2 分钟的单次票据，绑定当前会话、目标用户、角色和预期版本。`IamService.AssignRole` 在写入时复查权限，并在同一个事务中消耗票据和需要的差异确认凭据。登录和逐笔验证共用 TOTP 的已使用时间步，防止同一个验证码被重复使用。
 
 ## 本地验证
 

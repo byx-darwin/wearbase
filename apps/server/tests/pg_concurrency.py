@@ -40,6 +40,7 @@ refused before migration or truncation.
 """
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -53,9 +54,12 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+
+from admin_api import totp_code
 
 BINARY_REQUESTED = bool(
     os.environ.get("WEARBASE_BINARY")
@@ -564,12 +568,13 @@ def str_fields(fields, number):
     return [value for field, wire, value in fields if field == number and wire == 2]
 
 
-def http_request(method, route, body=None):
+def http_request(method, route, body=None, session_headers=None):
     connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
     try:
         headers = {"Content-Type": "application/json", "Origin": ORIGIN}
         headers["Cookie"] = f"wb_session={ADMIN_TOKEN}"
         headers["X-CSRF-Token"] = ADMIN_CSRF
+        headers.update(session_headers or {})
         connection.request(method, route, body=json.dumps(body or {}), headers=headers)
         response = connection.getresponse()
         return response, response.read()
@@ -577,7 +582,7 @@ def http_request(method, route, body=None):
         connection.close()
 
 
-def pb_request(route, body=b""):
+def pb_request(route, body=b"", session_headers=None):
     connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
     try:
         headers = {
@@ -586,6 +591,7 @@ def pb_request(route, body=b""):
             "X-CSRF-Token": ADMIN_CSRF,
             "Content-Type": "application/x-protobuf",
         }
+        headers.update(session_headers or {})
         connection.request("POST", route, body=body, headers=headers)
         response = connection.getresponse()
         return response, response.read()
@@ -611,6 +617,35 @@ def pb_set_role_permissions(token=None, permissions=None, revision=1):
     if token:
         fields.append(tag_bytes(4, token.encode()))
     return pb_request("/pb/admin/v1/IamService/SetRolePermissions", message(fields))
+
+
+def assign_role_request(assignment, headers=None, *, pb=False):
+    if not pb:
+        return http_request("POST", "/api/admin/v1/IamService/AssignRole", assignment, headers)
+    fields = [tag_bytes(1, assignment["userId"].encode()), tag_bytes(2, assignment["roleId"].encode()),
+              tag_varint(3, int(assignment["expectedRevision"]))]
+    for field, key in ((4, "confirmationToken"), (5, "stepUpToken")):
+        if assignment.get(key):
+            fields.append(tag_bytes(field, assignment[key].encode()))
+    return pb_request("/pb/admin/v1/IamService/AssignRole", message(fields), headers)
+
+
+def verify_step_up_request(operation, code, headers=None, *, pb=False):
+    if not pb:
+        return http_request("POST", "/api/admin/v1/SecurityService/VerifyStepUp",
+                            {"assignRole": operation, "code": code}, headers)
+    target = message([tag_bytes(1, operation["userId"].encode()), tag_bytes(2, operation["roleId"].encode()),
+                      tag_varint(3, int(operation["expectedRevision"]))])
+    return pb_request("/pb/admin/v1/SecurityService/VerifyStepUp",
+                      message([tag_bytes(1, code.encode()), tag_bytes(2, target)]), headers)
+
+
+def cookies_of(response):
+    jar = SimpleCookie()
+    for header, value in response.getheaders():
+        if header.lower() == "set-cookie":
+            jar.load(value)
+    return {key: morsel.value for key, morsel in jar.items()}
 
 
 def envelope(raw):
@@ -1051,6 +1086,115 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def _bind_step_up_admin(self):
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"})
+        self.assertEqual(response.status, 200)
+        nonce = cookies_of(response)["wb_login_nonce"]
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+                                     {"code": "admin-code", "state": envelope(raw)["data"]["state"]},
+                                     {"Cookie": f"wb_login_nonce={nonce}"})
+        self.assertEqual(response.status, 200)
+        challenge = envelope(raw)["data"]["challenge"]
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge})
+        self.assertEqual(response.status, 200)
+        secret = envelope(raw)["data"]["secret"]
+        # Enroll with the previous time step so step-up can consume the current
+        # step. Start away from the boundary because the actual server clock runs.
+        remaining = 30 - time.time() % 30
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+        response, _ = http_request("POST", "/api/admin/v1/AuthService/VerifyTotp",
+                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)})
+        self.assertEqual(response.status, 200)
+        cookies = cookies_of(response)
+        return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"]}, secret
+
+    def _preview_assignment(self, assignment, headers=None):
+        response, raw = assign_role_request(assignment, headers)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(envelope(raw)["code"], 40901)
+        return {**assignment, "confirmationToken": envelope(raw)["data"]["confirmationToken"]}
+
+    def _assigned_roles(self, user_id="uA"):
+        return fetch(self.database.dsn, "SELECT role_id FROM user_roles WHERE user_id = "
+                     f"{sql_literal(user_id)} ORDER BY role_id;")
+
+    def test_should_bind_step_up_to_assignment_and_commit_only_once_across_transports(self):
+        headers, secret = self._bind_step_up_admin()
+        operation = {"userId": "uA", "roleId": "admin", "expectedRevision": "1"}
+        preview = self._preview_assignment(operation, headers)
+        for pb in (False, True):
+            response, raw = assign_role_request(preview, headers, pb=pb)
+            self.assertEqual(response.status, 403)
+            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40303)
+        self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
+        self.assertEqual(self._assigned_roles(), "viewer")
+
+        invalid_csrf = {**headers, "X-CSRF-Token": "different-holder"}
+        for pb in (False, True):
+            response, raw = verify_step_up_request(operation, "000000", invalid_csrf, pb=pb)
+            self.assertEqual(response.status, 401)
+            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40101)
+        response, raw = verify_step_up_request(operation, "invalid", headers)
+        self.assertEqual(response.status, 401)
+        self.assertEqual(envelope(raw)["code"], 40104)
+        self.database.verify_target()
+        run_psql(self.database.dsn, "INSERT INTO admin_confirmations "
+                 "(token, session, method, target, change, revision, expires_at) VALUES "
+                 "('expired-grant-key', 'other-session-key', 'step_up.iam.assign_role', "
+                 "'uA', 'old-change', 1, 0);")
+        code = totp_code(secret, time.time())
+        response, raw = verify_step_up_request(operation, code, headers, pb=True)
+        self.assertEqual(response.status, 200)
+        grant = first_str(parse(raw), 1)
+        self.assertTrue(grant)
+        stored_key = hashlib.sha256(grant.encode()).hexdigest()
+        self.assertEqual(self._confirmation_count(grant), 0)
+        self.assertEqual(self._confirmation_count(stored_key), 1)
+        self.assertEqual(self._confirmation_count("expired-grant-key"), 0)
+        response, raw = verify_step_up_request(operation, code, headers)
+        self.assertEqual(response.status, 401)
+        self.assertEqual(envelope(raw)["code"], 40104)
+
+        # Re-preview each alternative in its own session so the step-up grant,
+        # rather than the business preview, is the rejected prerequisite.
+        alternatives = [
+            ({**operation}, None),
+            ({**operation, "userId": "admin"}, headers),
+            ({**operation, "roleId": "viewer"}, headers),
+        ]
+        for alternative, alternative_headers in alternatives:
+            other_preview = self._preview_assignment(alternative, alternative_headers)
+            response, raw = assign_role_request({**other_preview, "stepUpToken": grant}, alternative_headers)
+            self.assertEqual(response.status, 403)
+            self.assertEqual(envelope(raw)["code"], 40303)
+            self.assertEqual(self._confirmation_count(other_preview["confirmationToken"]), 1)
+        self.assertEqual(self._assigned_roles(), "viewer")
+        self.assertEqual(self._assigned_roles("admin"), "admin")
+
+        valid = {**preview, "stepUpToken": grant}
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(lambda pb: assign_role_request(valid, headers, pb=pb), (False, True)))
+        self.assertEqual(sorted(response.status for response, _ in results), [200, 409])
+        self.assertEqual(self._confirmation_count(stored_key), 0)
+        self.assertEqual(self._assigned_roles(), "admin\nviewer")
+
+    def test_should_reject_a_verified_assignment_after_permission_revocation(self):
+        headers, secret = self._bind_step_up_admin()
+        operation = {"userId": "uA", "roleId": "admin", "expectedRevision": "1"}
+        preview = self._preview_assignment(operation, headers)
+        response, raw = verify_step_up_request(operation, totp_code(secret, time.time()), headers)
+        self.assertEqual(response.status, 200)
+        grant = envelope(raw)["data"]["stepUpToken"]
+        self.database.verify_target()
+        run_psql(self.database.dsn, "DELETE FROM role_permissions WHERE role_id = 'admin' "
+                 "AND permission_code = 'user:role:assign';")
+        response, raw = assign_role_request({**preview, "stepUpToken": grant}, headers, pb=True)
+        self.assertEqual(response.status, 403)
+        self.assertEqual(pb_business(raw)["code"], 40302)
+        self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
+        self.assertEqual(self._assigned_roles(), "viewer")
 
     def _role_state(self):
         return fetch(self.database.dsn, ROLE_STATE_SQL)

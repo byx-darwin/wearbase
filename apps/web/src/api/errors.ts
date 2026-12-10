@@ -9,6 +9,7 @@ export type BusinessCode =
   | 40104
   | 40301
   | 40302
+  | 40303
   | 40401
   | 40901
   | 40902
@@ -50,6 +51,7 @@ export type WebErrorKind =
   | "invalid_totp"
   | "application_not_approved"
   | "permission_denied"
+  | "step_up_required"
   | "not_found"
   | "confirmation_required"
   | "revision_conflict"
@@ -72,6 +74,7 @@ const ERROR_ENVELOPES: Record<BusinessCode, { httpStatus: number; msg: string }>
   40104: { httpStatus: 401, msg: "invalid_totp_code" },
   40301: { httpStatus: 403, msg: "application_not_approved" },
   40302: { httpStatus: 403, msg: "permission_denied" },
+  40303: { httpStatus: 403, msg: "step_up_required" },
   40401: { httpStatus: 404, msg: "not_found" },
   40901: { httpStatus: 409, msg: "confirmation_required" },
   40902: { httpStatus: 409, msg: "revision_conflict" },
@@ -99,6 +102,7 @@ const USER_MESSAGES: Partial<Record<BusinessCode, string>> = {
   40104: "验证码不正确或已过期，请输入验证器上的当前验证码。",
   40301: "账号尚未获批，请查询开通申请进度。",
   40302: "无权访问此页面。",
+  40303: "请验证这次角色分配。",
   40401: "找不到你要的内容。",
   40902: "内容已发生变化，请刷新后重新操作。",
   42901: "后台请求过多，请稍后重试。",
@@ -178,6 +182,10 @@ export class ApiError extends Error {
 
   isPermissionDenied(): boolean {
     return this.code === 40302 && this.hasApprovedEnvelope();
+  }
+
+  isStepUpRequired(): boolean {
+    return this.code === 40303 && this.hasApprovedEnvelope();
   }
 
   isConfirmationRequired(): boolean {
@@ -272,6 +280,9 @@ export class ApiError extends Error {
     }
     if (this.isPermissionDenied()) {
       return "permission_denied";
+    }
+    if (this.isStepUpRequired()) {
+      return "step_up_required";
     }
     if (this.isNotFound()) {
       return "not_found";

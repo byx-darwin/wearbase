@@ -42,6 +42,8 @@ import type {
   StartLoginRequest,
   StartLoginResponse,
   UserItem,
+  VerifyStepUpRequest,
+  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 } from "../generated";
@@ -81,6 +83,8 @@ export type {
   StartLoginRequest,
   StartLoginResponse,
   UserItem,
+  VerifyStepUpRequest,
+  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 };

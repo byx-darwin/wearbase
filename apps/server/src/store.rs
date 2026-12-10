@@ -14,8 +14,8 @@ use tokio::sync::Mutex;
 
 use crate::{
     domain::{
-        ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
-        TotpVerifier, VerifyOutcome,
+        ASSIGN_ROLE_STEP_UP, ApiError, BusinessCode, Confirmation, ConfirmationService, Permission,
+        TotpSecret, TotpVerifier, VerifyOutcome,
     },
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
 };
@@ -95,6 +95,17 @@ pub struct TotpBinding {
     pub secret: SecretString,
     /// Last verified time step, for replay prevention.
     pub last_step: Option<u64>,
+}
+
+impl TotpBinding {
+    pub(crate) fn fresh_step(&self, code: &str, now: OffsetDateTime) -> Result<u64, ApiError> {
+        match TotpVerifier::verify(self.secret.expose_secret(), code, now) {
+            VerifyOutcome::Matched { step } if self.last_step.is_none_or(|last| step > last) => {
+                Ok(step)
+            }
+            _ => Err(ApiError::new(BusinessCode::InvalidTotpCode)),
+        }
+    }
 }
 
 /// A login challenge record.
@@ -268,6 +279,23 @@ pub struct ConfirmationConsume<'a> {
     pub revision: i64,
 }
 
+/// Canonical inputs to the role assignment and its single-use authorization.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RoleAssignment<'a> {
+    pub(crate) user_id: &'a str,
+    pub(crate) role_id: &'a str,
+    pub(crate) revision: i64,
+}
+
+impl RoleAssignment<'_> {
+    pub(crate) fn change(self) -> String {
+        format!(
+            "assign_role:{}:{}:{}",
+            self.user_id, self.role_id, self.revision
+        )
+    }
+}
+
 /// A fully validated, transaction-issued confirmation preview.
 ///
 /// The caller's live session, permissions, grantable scope, target revision,
@@ -353,6 +381,29 @@ fn grantable_inner(state: &State, operator_user_id: &str, role_id: &str) -> bool
 /// still be active and bound to the operator, and the operator must still hold
 /// every required permission. This closes the race between the transport's
 /// session/permission resolution and the write itself.
+fn check_role_assignment(
+    state: &State,
+    assignment: RoleAssignment<'_>,
+    auth: &WriteAuth<'_>,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    authorize_inner(state, auth, now)?;
+    if !state.roles.contains_key(assignment.role_id) {
+        return Err(ApiError::new(BusinessCode::NotFound));
+    }
+    if !grantable_inner(state, auth.operator_user_id, assignment.role_id) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let user = state
+        .users
+        .get(assignment.user_id)
+        .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+    if user.revision != assignment.revision {
+        return Err(ApiError::new(BusinessCode::RevisionConflict));
+    }
+    Ok(())
+}
+
 fn authorize_inner(
     state: &State,
     auth: &WriteAuth<'_>,
@@ -951,31 +1002,40 @@ impl MemoryStore {
     /// Returns `not_found` for an unknown user or role, `revision_conflict` on
     /// a revision mismatch, `permission_denied` when the target role is outside
     /// the operator's permissions, or `confirmation_required`.
-    pub async fn assign_role(
+    pub(crate) async fn assign_role(
         &self,
-        user_id: &str,
-        role_id: &str,
-        expected_revision: i64,
+        assignment: RoleAssignment<'_>,
         auth: &WriteAuth<'_>,
         confirmation: Option<ConfirmationConsume<'_>>,
-        now: OffsetDateTime,
+        step_up_token: &str,
+        clock: &dyn crate::service::Clock,
     ) -> Result<UserRecord, ApiError> {
         let mut state = self.lock().await;
-        authorize_inner(&state, auth, now)?;
-        if !state.roles.contains_key(role_id) {
-            return Err(ApiError::new(BusinessCode::NotFound));
+        let now = clock.now_utc();
+        check_role_assignment(&state, assignment, auth, now)?;
+        if let Some(confirmation) = &confirmation {
+            state.confirmations.check(
+                confirmation.token,
+                confirmation.session,
+                confirmation.method,
+                confirmation.target,
+                confirmation.change,
+                confirmation.revision,
+                now,
+            )?;
         }
-        if !grantable_inner(&state, auth.operator_user_id, role_id) {
-            return Err(ApiError::new(BusinessCode::PermissionDenied));
-        }
-        {
-            let Some(user) = state.users.get(user_id) else {
-                return Err(ApiError::new(BusinessCode::NotFound));
-            };
-            if user.revision != expected_revision {
-                return Err(ApiError::new(BusinessCode::RevisionConflict));
-            }
-        }
+        state
+            .confirmations
+            .consume(
+                step_up_token,
+                auth.session_token,
+                ASSIGN_ROLE_STEP_UP,
+                assignment.user_id,
+                &assignment.change(),
+                assignment.revision,
+                now,
+            )
+            .map_err(|_| ApiError::new(BusinessCode::StepUpRequired))?;
         if let Some(confirmation) = confirmation {
             state.confirmations.consume(
                 confirmation.token,
@@ -987,14 +1047,46 @@ impl MemoryStore {
                 now,
             )?;
         }
-        let Some(user) = state.users.get_mut(user_id) else {
-            return Err(ApiError::new(BusinessCode::NotFound));
-        };
-        if !user.role_ids.contains(&role_id.to_owned()) {
-            user.role_ids.push(role_id.to_owned());
+        let user = state
+            .users
+            .get_mut(assignment.user_id)
+            .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+        if !user.role_ids.iter().any(|role| role == assignment.role_id) {
+            user.role_ids.push(assignment.role_id.to_owned());
             user.revision = user.revision.saturating_add(1);
         }
         Ok(user.clone())
+    }
+
+    pub(crate) async fn verify_role_step_up(
+        &self,
+        assignment: RoleAssignment<'_>,
+        auth: &WriteAuth<'_>,
+        code: &str,
+        clock: &dyn crate::service::Clock,
+        ttl: time::Duration,
+    ) -> Result<Confirmation, ApiError> {
+        let mut state = self.lock().await;
+        let now = clock.now_utc();
+        check_role_assignment(&state, assignment, auth, now)?;
+        let step = state
+            .totp
+            .get(auth.operator_user_id)
+            .ok_or_else(|| ApiError::new(BusinessCode::InvalidTotpCode))?
+            .fresh_step(code, now)?;
+        state.confirmations.prune(now);
+        let grant = state.confirmations.issue(
+            auth.session_token,
+            ASSIGN_ROLE_STEP_UP,
+            assignment.user_id,
+            &assignment.change(),
+            assignment.revision,
+            now + ttl,
+        )?;
+        if let Some(binding) = state.totp.get_mut(auth.operator_user_id) {
+            binding.last_step = Some(step);
+        }
+        Ok(grant)
     }
 
     /// Returns the active TOTP binding for a user, if any.
@@ -1101,17 +1193,7 @@ impl MemoryStore {
                 .totp
                 .get(&user_id)
                 .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
-            match TotpVerifier::verify(binding.secret.expose_secret(), code, now) {
-                VerifyOutcome::Matched { step } => {
-                    if binding.last_step.is_some_and(|last| step <= last) {
-                        return Err(ApiError::new(BusinessCode::InvalidTotpCode));
-                    }
-                    (step, None)
-                }
-                VerifyOutcome::Rejected => {
-                    return Err(ApiError::new(BusinessCode::InvalidTotpCode));
-                }
-            }
+            (binding.fresh_step(code, now)?, None)
         };
 
         // Re-check first-binding admission: a concurrent first binding may have
@@ -1673,25 +1755,46 @@ impl Store {
         }
     }
 
-    /// Adds a role to a user, preserving existing roles.
-    pub async fn assign_role(
+    /// Adds a role to a user, consuming the authorization in the same write.
+    pub(crate) async fn assign_role(
         &self,
-        user_id: &str,
-        role_id: &str,
-        expected_revision: i64,
+        assignment: RoleAssignment<'_>,
         auth: &WriteAuth<'_>,
         confirmation: Option<ConfirmationConsume<'_>>,
-        now: OffsetDateTime,
+        step_up_token: &str,
+        clock: &dyn crate::service::Clock,
     ) -> Result<UserRecord, ApiError> {
         match self {
             Self::Memory(store) => {
                 store
-                    .assign_role(user_id, role_id, expected_revision, auth, confirmation, now)
+                    .assign_role(assignment, auth, confirmation, step_up_token, clock)
                     .await
             }
             Self::Sql(store) => {
                 store
-                    .assign_role(user_id, role_id, expected_revision, auth, confirmation, now)
+                    .assign_role(assignment, auth, confirmation, step_up_token, clock)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn verify_role_step_up(
+        &self,
+        assignment: RoleAssignment<'_>,
+        auth: &WriteAuth<'_>,
+        code: &str,
+        clock: &dyn crate::service::Clock,
+        ttl: time::Duration,
+    ) -> Result<Confirmation, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .verify_role_step_up(assignment, auth, code, clock, ttl)
+                    .await
+            }
+            Self::Sql(store) => {
+                store
+                    .verify_role_step_up(assignment, auth, code, clock, ttl)
                     .await
             }
         }

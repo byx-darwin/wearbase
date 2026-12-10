@@ -431,26 +431,23 @@ async fn dispatch_inner(
             .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
+        "VerifyStepUp" => {
+            let request: v1::VerifyStepUpRequest = decode(body)?;
+            let session = resolve_session(state, metadata, now).await?;
+            check_write_binding(state, metadata, &session)?;
+            let principal = principal_for(state, &session).await?;
+            let response =
+                service::security::verify_step_up(state, &principal, &session.token, &request)
+                    .await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
         "AssignRole" => {
             let request: v1::AssignRoleRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
-            let confirmation_token = request
-                .confirmation_token
-                .as_deref()
-                .filter(|token| !token.is_empty());
-            let response = service::iam::assign_role(
-                state,
-                &principal,
-                &session.token,
-                &request.user_id,
-                &request.role_id,
-                request.expected_revision,
-                confirmation_token,
-                now,
-            )
-            .await?;
+            let response =
+                service::iam::assign_role(state, &principal, &session.token, &request, now).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
 

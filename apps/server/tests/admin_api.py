@@ -22,9 +22,6 @@ import time
 import unittest
 
 
-BINARY = Path(sys.argv.pop(1)).resolve()
-
-
 def totp_code(secret_b32, now):
     """RFC 6238 TOTP (SHA-1, 6 digits, 30s) for an unpadded base32 secret."""
     padded = secret_b32 + "=" * ((8 - len(secret_b32) % 8) % 8)
@@ -37,7 +34,7 @@ def totp_code(secret_b32, now):
 
 
 class AdminApiTest(unittest.TestCase):
-    def start_server(self):
+    def start_server(self, **overrides):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         log = Path(self.directory.name) / "server.log"
@@ -53,6 +50,7 @@ class AdminApiTest(unittest.TestCase):
             "SESSION_SECURE_COOKIE": "false",
             "PUBLIC_ORIGIN": "https://admin.example.test",
             "ENTERPRISE_PROVIDER": "mock",
+            **overrides,
         }
         self.stderr_path = stderr_path
         with log.open("wb") as output, stderr_path.open("wb") as errors:
@@ -172,6 +170,21 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(response.status, 401)
         self.assertEqual(invalid_proof, unauthenticated)
 
+    def test_should_require_role_step_up_even_without_a_diff_preview(self):
+        self.start_server(SENSITIVE_CONFIRMATION="false")
+        _, cookies = self.login("admin-code")
+        headers = {
+            "Cookie": f"wb_session={cookies['wb_session']}",
+            "X-CSRF-Token": cookies["XSRF-TOKEN"],
+            "Origin": "https://admin.example.test",
+        }
+        response, denied = self.request(
+            "POST", "/api/admin/v1/IamService/AssignRole",
+            {"userId": "admin_reviewer", "roleId": "viewer", "expectedRevision": "1"}, headers,
+        )
+        self.assertEqual(response.status, 403, denied)
+        self.assertEqual(denied, {"code": 40303, "msg": "step_up_required"})
+
     def test_admin_flow(self):
         self.start_server()
 
@@ -275,4 +288,5 @@ class AdminApiTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    BINARY = Path(sys.argv.pop(1)).resolve()
     unittest.main(verbosity=2)

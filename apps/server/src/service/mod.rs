@@ -8,6 +8,7 @@
 pub mod access;
 pub mod auth;
 pub mod iam;
+pub mod security;
 
 use std::{fmt, sync::Arc};
 

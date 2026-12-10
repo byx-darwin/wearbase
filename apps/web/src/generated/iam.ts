@@ -23,6 +23,12 @@ export interface PermissionItem {
   name: string;
 }
 
+export interface RoleAssignmentOperation {
+  userId: string;
+  roleId: string;
+  expectedRevision: string;
+}
+
 export interface ListUsersRequest {
   pageSize: number;
   pageToken: string;
@@ -70,9 +76,20 @@ export interface AssignRoleRequest {
   roleId: string;
   expectedRevision: string;
   confirmationToken: string | undefined;
+  stepUpToken: string | undefined;
 }
 
 export interface AssignRoleResponse {
   revision: string;
   roleIds: string[];
+}
+
+export interface VerifyStepUpRequest {
+  code: string;
+  assignRole: RoleAssignmentOperation | undefined;
+}
+
+export interface VerifyStepUpResponse {
+  stepUpToken: string;
+  expiresAt: string;
 }

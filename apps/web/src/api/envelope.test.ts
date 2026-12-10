@@ -90,6 +90,7 @@ describe("success envelope unwrap (real request client)", () => {
             roleId: "viewer",
             expectedRevision: "1",
             confirmationToken: undefined,
+            stepUpToken: undefined,
           }),
         { revision: "2", roleIds: ["viewer"] },
       ],
@@ -129,7 +130,7 @@ describe("success envelope unwrap (real request client)", () => {
     );
 
     await expect(
-      api.assignRole({ userId: "uA", roleId: "viewer", expectedRevision: "1", confirmationToken: "confirm-1" }),
+      api.assignRole({ userId: "uA", roleId: "viewer", expectedRevision: "1", confirmationToken: "confirm-1", stepUpToken: undefined }),
     ).resolves.toEqual({ revision: "2", roleIds: ["viewer"] });
 
     const [, init] = fetchSpy.mock.calls[0];

@@ -588,26 +588,38 @@ pub(crate) async fn assign_role(app: Inject<AppState>, request: Request) -> Resp
         Ok(principal) => principal,
         Err(err) => return error(err),
     };
-    let confirmation_token = body
-        .confirmation_token
-        .as_deref()
-        .filter(|token| !token.is_empty());
-    match service::iam::assign_role(
-        &app,
-        &principal,
-        &session.token,
-        &body.user_id,
-        &body.role_id,
-        body.expected_revision,
-        confirmation_token,
-        now,
-    )
-    .await
-    {
+    match service::iam::assign_role(&app, &principal, &session.token, &body, now).await {
         Ok(response) => success(json!({
             "revision": response.revision.to_string(),
             "roleIds": response.role_ids,
         })),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn verify_step_up(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app).await {
+        return response;
+    }
+    let body: v1::VerifyStepUpRequest = match parse_body(&request) {
+        Ok(body) => body,
+        Err(err) => return error(err),
+    };
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    if let Err(err) = check_write_binding(&app, &request, &session) {
+        return error(err);
+    }
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    match service::security::verify_step_up(&app, &principal, &session.token, &body).await {
+        Ok(response) => success(
+            json!({"stepUpToken": response.step_up_token, "expiresAt": response.expires_at}),
+        ),
         Err(err) => error(err),
     }
 }

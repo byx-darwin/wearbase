@@ -18,6 +18,26 @@ service IamService {
   rpc AssignRole(AssignRoleRequest) returns (AssignRoleResponse);
 }
 
+service SecurityService {
+  rpc VerifyStepUp(VerifyStepUpRequest) returns (VerifyStepUpResponse);
+}
+
+message RoleAssignmentOperation {
+  string user_id = 1;
+  string role_id = 2;
+  int64 expected_revision = 3;
+}
+
+message VerifyStepUpRequest {
+  string code = 1;
+  optional RoleAssignmentOperation assign_role = 2;
+}
+
+message VerifyStepUpResponse {
+  string step_up_token = 1;
+  string expires_at = 2;
+}
+
 message UserItem {
   string user_id = 1;
   string display_name = 2;
@@ -94,6 +114,8 @@ message AssignRoleRequest {
   int64 expected_revision = 3;
   // Optional confirmation token when the change requires confirmation.
   optional string confirmation_token = 4;
+  // One-time authorization for this exact operation and session.
+  optional string step_up_token = 5;
 }
 
 message AssignRoleResponse {

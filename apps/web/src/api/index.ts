@@ -28,12 +28,14 @@ import type {
   SetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
+  VerifyStepUpRequest,
+  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 } from "./types";
 
 // 请求/响应类型由 src/generated/（契约/Rust 唯一写入，生成器 proto/gen-web-types.mjs）
-// 派生，全部 14 个接口的方法参数与返回类型直接消费派生请求/响应消息；可省略字段由
+// 派生，各接口的方法参数与返回类型直接消费派生请求/响应消息；可省略字段由
 // 映射层显式处理。`manual` 逐请求标记用户显式操作（重试/查询/提交/退出），绕过自动
 // 请求的限流门控，绝不共享跨 await 的手动作用域。
 
@@ -386,6 +388,20 @@ export const api = {
       body: params,
       manual: true,
       validate: assertSetRolePermissionsResponse,
+    });
+  },
+
+  verifyStepUp(params: VerifyStepUpRequest): Promise<VerifyStepUpResponse> {
+    return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {
+      body: params,
+      manual: true,
+      validate: (data) => {
+        if (!isObject(data) || typeof data.stepUpToken !== "string" ||
+            !/^[\da-f]{32}$/.test(data.stepUpToken) || typeof data.expiresAt !== "string" ||
+            !Number.isFinite(Date.parse(data.expiresAt))) {
+          throw invalidResponse();
+        }
+      },
     });
   },
 

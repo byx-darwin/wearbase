@@ -969,10 +969,13 @@ async fn test_should_deny_assign_role_outside_grantable_scope() {
         &state,
         &reviewer,
         &credential,
-        "uA",
-        "admin",
-        2,
-        None,
+        &v1::AssignRoleRequest {
+            user_id: "uA".into(),
+            role_id: "admin".into(),
+            expected_revision: 2,
+            confirmation_token: None,
+            step_up_token: None,
+        },
         now(),
     )
     .await;
@@ -983,10 +986,13 @@ async fn test_should_deny_assign_role_outside_grantable_scope() {
         &state,
         &reviewer,
         &credential,
-        "uA",
-        "missing-role",
-        2,
-        None,
+        &v1::AssignRoleRequest {
+            user_id: "uA".into(),
+            role_id: "missing-role".into(),
+            expected_revision: 2,
+            confirmation_token: None,
+            step_up_token: None,
+        },
         now(),
     )
     .await;
@@ -1245,10 +1251,13 @@ async fn test_should_return_recoverable_confirmation_on_invalid_assign_role_toke
         &state,
         &admin,
         &credential,
-        "uA",
-        "reviewer",
-        2,
-        None,
+        &v1::AssignRoleRequest {
+            user_id: "uA".into(),
+            role_id: "reviewer".into(),
+            expected_revision: 2,
+            confirmation_token: None,
+            step_up_token: None,
+        },
         now(),
     )
     .await;
@@ -1265,10 +1274,13 @@ async fn test_should_return_recoverable_confirmation_on_invalid_assign_role_toke
         &state,
         &admin,
         &credential,
-        "uA",
-        "reviewer",
-        2,
-        Some("invalid-token"),
+        &v1::AssignRoleRequest {
+            user_id: "uA".into(),
+            role_id: "reviewer".into(),
+            expected_revision: 2,
+            confirmation_token: Some("invalid-token".to_owned()),
+            step_up_token: None,
+        },
         now(),
     )
     .await;
@@ -1584,4 +1596,120 @@ async fn test_should_revalidate_grantable_scope_in_the_review_preview() {
         .expect("record");
     assert_eq!(application.revision, 1);
     assert_eq!(application.status, v1::ApplicationStatus::Pending);
+}
+
+async fn enrolled_assignment_admin() -> (AppState, Arc<FixedClock>, Principal, String, String) {
+    let (state, clock) = state_with_config(AppConfig {
+        enterprise: Some(EnterpriseProvider::Feishu),
+        test_identities: true,
+        sensitive_confirmation: false,
+        ..AppConfig::default()
+    });
+    let (_, login) = complete_login(
+        &state,
+        v1::LoginPurpose::Login,
+        "admin-code",
+        clock.now_utc(),
+    )
+    .await;
+    let challenge = login.challenge.expect("login issued a TOTP challenge");
+    let binding = service::auth::begin_totp_binding(&state, &challenge, clock.now_utc())
+        .await
+        .expect("start admin binding");
+    let otp = TotpVerifier::current_code(&binding.secret, clock.now_utc()).expect("login OTP");
+    let signed_in = service::auth::verify_totp(&state, &challenge, &otp, clock.now_utc(), "login")
+        .await
+        .expect("bind and sign in");
+    let principal = principal_for(&state, &signed_in.credential).await;
+    clock.advance(time::Duration::seconds(30));
+    (
+        state,
+        clock,
+        principal,
+        signed_in.credential,
+        binding.secret,
+    )
+}
+
+fn assignment_request(role_id: &str) -> v1::AssignRoleRequest {
+    v1::AssignRoleRequest {
+        user_id: "admin_reviewer".to_owned(),
+        role_id: role_id.to_owned(),
+        expected_revision: 1,
+        confirmation_token: None,
+        step_up_token: None,
+    }
+}
+
+fn verification_request(
+    assignment: &v1::AssignRoleRequest,
+    code: String,
+) -> v1::VerifyStepUpRequest {
+    v1::VerifyStepUpRequest {
+        code,
+        assign_role: Some(v1::RoleAssignmentOperation {
+            user_id: assignment.user_id.clone(),
+            role_id: assignment.role_id.clone(),
+            expected_revision: assignment.expected_revision,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn test_should_require_a_fresh_totp_and_consume_one_role_authorization() {
+    let (state, clock, admin, credential, secret) = enrolled_assignment_admin().await;
+    let mut assignment = assignment_request("reviewer");
+    let invalid = verification_request(&assignment, "incorrect".to_owned());
+    let result = service::security::verify_step_up(&state, &admin, &credential, &invalid).await;
+    assert_code(&result, BusinessCode::InvalidTotpCode);
+    let verify = verification_request(
+        &assignment,
+        TotpVerifier::current_code(&secret, clock.now_utc()).expect("current OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("valid OTP issues one operation grant");
+    let replay = service::security::verify_step_up(&state, &admin, &credential, &verify).await;
+    assert_code(&replay, BusinessCode::InvalidTotpCode);
+    assignment.step_up_token = Some(grant.step_up_token);
+    let other_role = v1::AssignRoleRequest {
+        role_id: "viewer".to_owned(),
+        ..assignment.clone()
+    };
+    let wrong_change =
+        service::iam::assign_role(&state, &admin, &credential, &other_role, clock.now_utc()).await;
+    assert_code(&wrong_change, BusinessCode::StepUpRequired);
+    assert!(
+        service::iam::assign_role(&state, &admin, &credential, &assignment, clock.now_utc())
+            .await
+            .is_ok()
+    );
+    let repeated =
+        service::iam::assign_role(&state, &admin, &credential, &assignment, clock.now_utc()).await;
+    assert_code(&repeated, BusinessCode::StepUpRequired);
+}
+
+#[tokio::test]
+async fn test_should_reject_role_authorization_at_its_expiry() {
+    let (state, clock, admin, credential, secret) = enrolled_assignment_admin().await;
+    let mut assignment = assignment_request("viewer");
+    let verify = verification_request(
+        &assignment,
+        TotpVerifier::current_code(&secret, clock.now_utc()).expect("current OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("operation grant");
+    assignment.step_up_token = Some(grant.step_up_token);
+    clock.advance(time::Duration::seconds(120));
+    let result =
+        service::iam::assign_role(&state, &admin, &credential, &assignment, clock.now_utc()).await;
+    assert_code(&result, BusinessCode::StepUpRequired);
+    let user = state
+        .store
+        .user("admin_reviewer")
+        .await
+        .expect("lookup")
+        .expect("target exists");
+    assert_eq!(user.role_ids, ["reviewer"]);
 }

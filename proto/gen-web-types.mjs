@@ -201,12 +201,13 @@ for (const name of identityMessages) {
 }
 writeFileSync(path.join(outDir, "identity.ts"), `${identityLines.join("\n").trimEnd()}\n`);
 
-// iam.ts — IamService request/response types and item views.
-const iamService = services.get("IamService") ?? new Map();
-const iamMessages = new Set(["UserItem", "RoleItem", "PermissionItem"]);
-for (const rpc of iamService.values()) {
-  iamMessages.add(rpc.request);
-  iamMessages.add(rpc.response);
+// iam.ts — IAM and security request/response types and item views.
+const iamMessages = new Set(["UserItem", "RoleItem", "PermissionItem", "RoleAssignmentOperation"]);
+for (const serviceName of ["IamService", "SecurityService"]) {
+  for (const rpc of services.get(serviceName)?.values() ?? []) {
+    iamMessages.add(rpc.request);
+    iamMessages.add(rpc.response);
+  }
 }
 const iamLines = [...header, ""];
 for (const name of iamMessages) {

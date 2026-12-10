@@ -5,7 +5,7 @@ use laravel::routing::Router;
 use crate::http::handlers::api::{
     apply, assign_role, begin_totp_binding, complete_enterprise_login, get_application,
     get_session, list_permissions, list_roles, list_users, logout, review, set_role_permissions,
-    start_login, verify_totp,
+    start_login, verify_step_up, verify_totp,
 };
 
 /// Registers the admin API routes under the `/api` prefix.
@@ -29,5 +29,6 @@ pub fn register(routes: &mut Router) {
         set_role_permissions,
     );
     routes.post("/admin/v1/IamService/AssignRole", assign_role);
+    routes.post("/admin/v1/SecurityService/VerifyStepUp", verify_step_up);
     routes.get("/admin/v1/session", get_session);
 }

@@ -11,19 +11,20 @@
 //! re-checks, confirmation consumption, and the writes they guard commit or
 //! roll back together.
 
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use time::OffsetDateTime;
 
 use crate::{
     domain::{
-        ApiError, BusinessCode, Confirmation, Permission, TotpSecret, TotpVerifier, VerifyOutcome,
+        ASSIGN_ROLE_STEP_UP, ApiError, BusinessCode, Confirmation, Permission, TotpSecret,
+        TotpVerifier, VerifyOutcome, confirmation_key,
     },
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
     short_term::ShortTermStore,
     store::{
         ApplicationRecord, ApplyOutcome, ChallengePurpose, ConfirmationConsume, PreviewOutcome,
-        ReviewOutcome, RolePage, RoleRecord, SessionLookup, SessionRecord, TotpBinding,
-        TotpVerification, UserPage, UserRecord, WriteAuth,
+        ReviewOutcome, RoleAssignment, RolePage, RoleRecord, SessionLookup, SessionRecord,
+        TotpBinding, TotpVerification, UserPage, UserRecord, WriteAuth,
     },
 };
 
@@ -735,56 +736,51 @@ impl SqlStore {
     ///
     /// Returns `not_found`, `revision_conflict`, `permission_denied`,
     /// `confirmation_required`, or `service_unavailable`.
-    pub async fn assign_role(
+    pub(crate) async fn assign_role(
         &self,
-        user_id: &str,
-        role_id: &str,
-        expected_revision: i64,
+        assignment: RoleAssignment<'_>,
         auth: &WriteAuth<'_>,
         confirmation: Option<ConfirmationConsume<'_>>,
-        now: OffsetDateTime,
+        step_up_token: &str,
+        clock: &dyn crate::service::Clock,
     ) -> Result<UserRecord, ApiError> {
         use laravel::db;
-        let now_unix = now.unix_timestamp();
-        let new_revision = expected_revision.saturating_add(1);
-
-        // The user revision check, session/permission re-check, role existence
-        // and grantable-scope re-check, confirmation consumption, revision bump,
-        // and role grant commit together so a revocation racing the grant cannot
-        // be committed against stale authorization.
+        let RoleAssignment {
+            user_id,
+            role_id,
+            revision,
+        } = assignment;
+        let new_revision = revision.saturating_add(1);
         laravel::db::transaction(async |_tx| {
-            self.authorize(auth, now).await?;
-            let Some(existing) = self.user(user_id).await? else {
-                return Err(ApiError::new(BusinessCode::NotFound).into());
-            };
-            if existing.revision != expected_revision {
-                return Err(ApiError::new(BusinessCode::RevisionConflict).into());
-            }
-            if self.role(role_id).await?.is_none() {
-                return Err(ApiError::new(BusinessCode::NotFound).into());
-            }
-            if !self.grantable(auth.operator_user_id, role_id).await? {
-                return Err(ApiError::new(BusinessCode::PermissionDenied).into());
-            }
-
+            self.lock_sensitive_write().await?;
+            self.check_role_assignment(assignment, auth, clock.now_utc())
+                .await?;
+            let now = clock.now_utc();
             if let Some(confirmation) = confirmation {
-                let removed = db::query!(
-                    "DELETE FROM admin_confirmations WHERE token = {confirmation.token} AND \
-                     session = {confirmation.session} AND method = {confirmation.method} AND \
-                     target = {confirmation.target} AND change = {confirmation.change} AND \
-                     revision = {confirmation.revision} AND expires_at > {now_unix}"
+                self.consume_assignment_token(
+                    &confirmation,
+                    now,
+                    BusinessCode::ConfirmationRequired,
                 )
-                .delete()
-                .await
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-                if removed == 0 {
-                    return Err(ApiError::new(BusinessCode::ConfirmationRequired).into());
-                }
+                .await?;
             }
-
+            let change = assignment.change();
+            self.consume_assignment_token(
+                &ConfirmationConsume {
+                    token: step_up_token,
+                    session: auth.session_token,
+                    method: ASSIGN_ROLE_STEP_UP,
+                    target: user_id,
+                    change: &change,
+                    revision,
+                },
+                clock.now_utc(),
+                BusinessCode::StepUpRequired,
+            )
+            .await?;
             let updated = db::query!(
                 "UPDATE users SET revision = {new_revision} WHERE id = {user_id} AND revision = \
-                 {expected_revision}"
+                 {revision}"
             )
             .update()
             .await
@@ -799,13 +795,128 @@ impl SqlStore {
             .insert()
             .await
             .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-
             self.user(user_id)
                 .await?
                 .ok_or_else(|| ApiError::new(BusinessCode::NotFound).into())
         })
         .await
         .map_err(|error| recover_api_error(&error))
+    }
+
+    pub(crate) async fn verify_role_step_up(
+        &self,
+        assignment: RoleAssignment<'_>,
+        auth: &WriteAuth<'_>,
+        code: &str,
+        clock: &dyn crate::service::Clock,
+        ttl: time::Duration,
+    ) -> Result<Confirmation, ApiError> {
+        use laravel::db;
+        laravel::db::transaction(async |_tx| {
+            self.lock_sensitive_write().await?;
+            self.check_role_assignment(assignment, auth, clock.now_utc())
+                .await?;
+            let now = clock.now_utc();
+            let binding = self
+                .totp_binding(auth.operator_user_id)
+                .await?
+                .ok_or_else(|| ApiError::new(BusinessCode::InvalidTotpCode))?;
+            self.record_totp_step(auth.operator_user_id, binding.fresh_step(code, now)?)
+                .await?;
+            let now_unix = now.unix_timestamp();
+            db::query!(
+                "DELETE FROM admin_confirmations WHERE token IN (SELECT token FROM \
+                 admin_confirmations WHERE method = {ASSIGN_ROLE_STEP_UP} AND expires_at <= \
+                 {now_unix} LIMIT 100)"
+            )
+            .delete()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            Ok(self
+                .issue_confirmation(
+                    auth.session_token,
+                    ASSIGN_ROLE_STEP_UP,
+                    assignment.user_id,
+                    &assignment.change(),
+                    assignment.revision,
+                    now + ttl,
+                )
+                .await?)
+        })
+        .await
+        .map_err(|error| recover_api_error(&error))
+    }
+
+    async fn check_role_assignment(
+        &self,
+        assignment: RoleAssignment<'_>,
+        auth: &WriteAuth<'_>,
+        now: OffsetDateTime,
+    ) -> Result<(), ApiError> {
+        self.authorize_locked(auth, now).await?;
+        let user = self
+            .user(assignment.user_id)
+            .await?
+            .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+        if user.revision != assignment.revision {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        if self.role(assignment.role_id).await?.is_none() {
+            return Err(ApiError::new(BusinessCode::NotFound));
+        }
+        if !self
+            .grantable(auth.operator_user_id, assignment.role_id)
+            .await?
+        {
+            return Err(ApiError::new(BusinessCode::PermissionDenied));
+        }
+        Ok(())
+    }
+
+    async fn consume_assignment_token(
+        &self,
+        binding: &ConfirmationConsume<'_>,
+        now: OffsetDateTime,
+        reason: BusinessCode,
+    ) -> Result<(), ApiError> {
+        use laravel::db;
+        if binding.token.is_empty() {
+            return Err(ApiError::new(reason));
+        }
+        let key = confirmation_key(binding.method, binding.token)?;
+        let session_key = confirmation_key(binding.method, binding.session)?;
+        let key: &str = &key;
+        let session_key: &str = &session_key;
+        let now_unix = now.unix_timestamp();
+        let removed = db::query!(
+            "DELETE FROM admin_confirmations WHERE token = {key} AND session = {session_key} AND \
+             method = {binding.method} AND target = {binding.target} AND change = \
+             {binding.change} AND revision = {binding.revision} AND expires_at > {now_unix}"
+        )
+        .delete()
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        if removed == 0 {
+            return Err(ApiError::new(reason));
+        }
+        Ok(())
+    }
+
+    // Shared by login and step-up so the last accepted time step always moves forward.
+    async fn record_totp_step(&self, user_id: &str, step: u64) -> Result<(), ApiError> {
+        use laravel::db;
+        let step = i64::try_from(step).map_err(|_| ApiError::new(BusinessCode::InternalError))?;
+        let updated = db::query!(
+            "UPDATE totp_bindings SET last_step = {step} WHERE user_id = {user_id} AND (last_step \
+             IS NULL OR last_step < {step})"
+        )
+        .update()
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        if updated == 0 {
+            return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+        }
+        Ok(())
     }
 
     /// Resolves a user's live effective permissions. Fails closed with
@@ -861,6 +972,7 @@ impl SqlStore {
         use laravel::db;
         let row =
             db::query!("SELECT secret, last_step FROM totp_bindings WHERE user_id = {user_id}")
+                .use_write_connection()
                 .select_one()
                 .await
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
@@ -978,27 +1090,8 @@ impl SqlStore {
                         .totp_binding(&user_id)
                         .await?
                         .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
-                    let VerifyOutcome::Matched { step } =
-                        TotpVerifier::verify(binding.secret.expose_secret(), code, now)
-                    else {
-                        return Err(ApiError::new(BusinessCode::InvalidTotpCode).into());
-                    };
-                    if binding.last_step.is_some_and(|last| step <= last) {
-                        return Err(ApiError::new(BusinessCode::InvalidTotpCode).into());
-                    }
-                    let step = i64::try_from(step).unwrap_or(i64::MAX);
-                    // Monotonic step guard: the same or an earlier time step can
-                    // never be replayed, even across concurrent verifications.
-                    let updated = db::query!(
-                        "UPDATE totp_bindings SET last_step = {step} WHERE user_id = {user_id} \
-                         AND (last_step IS NULL OR last_step < {step})"
-                    )
-                    .update()
-                    .await
-                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-                    if updated == 0 {
-                        return Err(ApiError::new(BusinessCode::InvalidTotpCode).into());
-                    }
+                    self.record_totp_step(&user_id, binding.fresh_step(code, now)?)
+                        .await?;
                 }
 
                 let permissions = self.permissions_for_user(&user_id).await?;
@@ -1266,10 +1359,14 @@ impl SqlStore {
     ) -> Result<Confirmation, ApiError> {
         use laravel::db;
         let token = crate::domain::totp::random_hex(16)?;
+        let key = confirmation_key(method, &token)?;
+        let session_key = confirmation_key(method, session)?;
+        let key: &str = &key;
+        let session_key: &str = &session_key;
         let expires_at = expires_at.unix_timestamp();
         db::query!(
             "INSERT INTO admin_confirmations (token, session, method, target, change, revision, \
-             expires_at) VALUES ({token}, {session}, {method}, {target}, {change}, {revision}, \
+             expires_at) VALUES ({key}, {session_key}, {method}, {target}, {change}, {revision}, \
              {expires_at})"
         )
         .insert()
@@ -1336,8 +1433,16 @@ impl SqlStore {
     /// Returns `unauthenticated`, `session_expired`, `permission_denied`, or
     /// `service_unavailable`.
     async fn authorize(&self, auth: &WriteAuth<'_>, now: OffsetDateTime) -> Result<(), ApiError> {
-        use laravel::db;
         self.lock_sensitive_write().await?;
+        self.authorize_locked(auth, now).await
+    }
+
+    async fn authorize_locked(
+        &self,
+        auth: &WriteAuth<'_>,
+        now: OffsetDateTime,
+    ) -> Result<(), ApiError> {
+        use laravel::db;
         let now_unix = now.unix_timestamp();
         let row = db::query!(
             "SELECT user_id FROM admin_sessions WHERE token = {auth.session_token} AND expires_at \
