@@ -117,12 +117,13 @@ export class ApiError extends Error {
   readonly data?: unknown;
   readonly requestId?: string;
   readonly network: boolean;
+  readonly rateLimitPath?: string;
 
   constructor(
     httpStatus: number,
     code: number,
     msg: string,
-    options: { data?: unknown; requestId?: string; network?: boolean } = {},
+    options: { data?: unknown; requestId?: string; network?: boolean; rateLimitPath?: string } = {},
   ) {
     super(msg);
     this.name = "ApiError";
@@ -132,6 +133,7 @@ export class ApiError extends Error {
     this.data = options.data;
     this.requestId = options.requestId;
     this.network = options.network ?? false;
+    this.rateLimitPath = options.rateLimitPath;
   }
 
   /** 错误三元组是否与已批准的错误封套表完全一致。 */
@@ -145,6 +147,9 @@ export class ApiError extends Error {
       return this.httpStatus >= 500
         ? "服务暂时不可用，请稍后重试。"
         : "请求失败，请稍后重试。";
+    }
+    if (this.isEndpointRateLimited()) {
+      return "此接口请求过多，请稍后重试。";
     }
     return USER_MESSAGES[this.code as BusinessCode] ?? "请求失败，请稍后重试。";
   }
@@ -198,6 +203,10 @@ export class ApiError extends Error {
 
   isRateLimited(): boolean {
     return this.code === 42901 && this.hasApprovedEnvelope();
+  }
+
+  isEndpointRateLimited(): boolean {
+    return this.isRateLimited() && (this.data as { scope?: unknown } | undefined)?.scope === "ENDPOINT";
   }
 
   isNotFound(): boolean {

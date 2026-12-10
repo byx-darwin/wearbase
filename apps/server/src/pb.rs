@@ -109,9 +109,22 @@ fn rate_limit_detail(code: BusinessCode, error: &ApiError) -> Option<RateLimitDe
     if code != BusinessCode::RateLimited {
         return None;
     }
-    error.retry_after_seconds().map(|seconds| RateLimitDetail {
-        retry_after_seconds: i64::try_from(seconds).ok(),
-    })
+    let retry_after_seconds = error
+        .retry_after_seconds()
+        .and_then(|seconds| i64::try_from(seconds).ok());
+    let scope = error
+        .data()
+        .and_then(|data| data.get("scope"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if retry_after_seconds.is_some() || scope.is_some() {
+        Some(RateLimitDetail {
+            retry_after_seconds,
+            scope,
+        })
+    } else {
+        None
+    }
 }
 
 /// Serializes a JSON value to its compact `ProtoJSON` object string.

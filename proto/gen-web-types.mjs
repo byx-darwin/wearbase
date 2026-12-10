@@ -202,8 +202,8 @@ for (const name of identityMessages) {
 writeFileSync(path.join(outDir, "identity.ts"), `${identityLines.join("\n").trimEnd()}\n`);
 
 // iam.ts — IAM and security request/response types and item views.
-const iamMessages = new Set(["UserItem", "RoleItem", "PermissionItem", "RoleAssignmentOperation", "RolePermissionsOperation", "AuditEventItem"]);
-for (const serviceName of ["IamService", "SecurityService", "AuditService"]) {
+const iamMessages = new Set(["UserItem", "RoleItem", "PermissionItem", "RoleAssignmentOperation", "RolePermissionsOperation", "AuditEventItem", "RateLimitRuleItem"]);
+for (const serviceName of ["IamService", "SecurityService", "AuditService", "RateLimitService"]) {
   for (const rpc of services.get(serviceName)?.values() ?? []) {
     iamMessages.add(rpc.request);
     iamMessages.add(rpc.response);
@@ -213,6 +213,11 @@ const iamLines = [...header, 'import type { AuditMethod, AuditOutcome, StepUpOpe
 for (const name of iamMessages) {
   iamLines.push(...messageLines(name, messages.get(name) ?? [], enums, messages), "");
 }
+// The mock uses the same endpoint catalog as the published RPC contract.
+const endpointNames = [...services.entries()]
+  .flatMap(([service, methods]) => [...methods.keys()].map((method) => `${service}/${method}`))
+  .sort();
+iamLines.push("export const ADMIN_ENDPOINTS = [", ...endpointNames.map((name) => `  "${name}",`), "] as const;", "");
 writeFileSync(path.join(outDir, "iam.ts"), `${iamLines.join("\n").trimEnd()}\n`);
 
 // index.ts — barrel re-export.

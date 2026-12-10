@@ -206,3 +206,38 @@ message ListEventsResponse {
   repeated AuditEventItem items = 1;
   optional int64 next_before_event_id = 2;
 }
+
+service RateLimitService {
+  rpc ListRules(ListRateLimitRulesRequest) returns (ListRateLimitRulesResponse);
+  rpc GetRule(GetRateLimitRuleRequest) returns (RateLimitRuleItem);
+  rpc SetRule(SetRateLimitRuleRequest) returns (RateLimitRuleItem);
+}
+
+message ListRateLimitRulesRequest {}
+
+message ListRateLimitRulesResponse {
+  repeated RateLimitRuleItem items = 1;
+}
+
+message GetRateLimitRuleRequest {
+  // The server-side RPC name, for example IamService/ListUsers.
+  string endpoint = 1;
+}
+
+message SetRateLimitRuleRequest {
+  string endpoint = 1;
+  uint32 max_requests = 2;
+  uint32 window_seconds = 3;
+  // Revision zero means this endpoint has never been configured.
+  optional int64 expected_revision = 4;
+  // Restore the deployment defaults while advancing the rule revision.
+  bool reset_to_default = 5;
+}
+
+message RateLimitRuleItem {
+  string endpoint = 1;
+  uint32 max_requests = 2;
+  uint32 window_seconds = 3;
+  int64 revision = 4;
+  bool inherited = 5;
+}

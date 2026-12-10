@@ -2071,9 +2071,16 @@ async fn test_should_bind_permission_change_to_target_and_session_and_recheck_li
         .await
         .expect("verify removal of role-write privilege");
     revoke.step_up_token = Some(grant.step_up_token);
-    service::iam::set_role_permissions(&state, &admin, &credential, &revoke, state.now())
-        .await
-        .expect("drop role-write privilege");
+    let updated =
+        service::iam::set_role_permissions(&state, &admin, &credential, &revoke, state.now())
+            .await
+            .expect("drop role-write privilege");
+    assert!(
+        updated
+            .permissions
+            .iter()
+            .any(|permission| permission == "rate-limit:manage")
+    );
 
     let revoked =
         service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())

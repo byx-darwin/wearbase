@@ -60,6 +60,7 @@ export function Roles() {
   const canWrite = hasPermission(session, "role:permission:write");
   const canManagePolicies = hasPermission(session, "security:policy:manage");
   const canReadAudit = hasPermission(session, "audit:read");
+  const canManageRateLimits = hasPermission(session, "rate-limit:manage");
   const canReadPermissions = hasPermission(session, "permission:read");
   const { blocked } = useRateLimit();
 
@@ -474,7 +475,8 @@ export function Roles() {
                       checked={editState.permissions.includes(permission.code)}
                       disabled={readOnly ||
                         (permission.code === "security:policy:manage" && (!canManagePolicies || editState.role.roleId === "admin")) ||
-                        (permission.code === "audit:read" && (!canReadAudit || editState.role.roleId === "admin"))}
+                        (permission.code === "audit:read" && (!canReadAudit || editState.role.roleId === "admin")) ||
+                        (permission.code === "rate-limit:manage" && (!canManageRateLimits || editState.role.roleId === "admin"))}
                       onChange={() => togglePermission(permission.code)}
                       style={{ width: 18, height: 18 }}
                     />

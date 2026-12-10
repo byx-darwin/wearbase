@@ -8,6 +8,7 @@
 pub mod access;
 pub(crate) mod audit;
 pub mod auth;
+pub(crate) mod endpoint_limit;
 pub(crate) mod guards;
 pub mod iam;
 pub mod security;
@@ -21,7 +22,7 @@ use crate::{
     store::Store,
 };
 
-/// Which backend the single-app rate-limit bucket uses.
+/// Which backend the interface rate-limit counters use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitStore {
     /// In-process bucket; the deterministic test/local backend.
@@ -96,10 +97,10 @@ pub struct AppConfig {
     pub rate_limit: u64,
     /// Rate-limit window length.
     pub rate_window: Duration,
-    /// Backend for the single-app rate-limit bucket.
+    /// Backend for the interface rate-limit counters.
     pub rate_limit_store: RateLimitStore,
-    /// The rate-limit bucket namespace. Derived from the trusted deployment
-    /// environment so instances sharing one Redis never share a bucket with a
+    /// The interface rate-limit namespace. Derived from the trusted deployment
+    /// environment so instances sharing one Redis never share counters with a
     /// different environment; never read from request parameters.
     pub rate_limit_namespace: String,
     /// Whether durable data persists to PostgreSQL (false selects the memory
@@ -182,11 +183,8 @@ pub fn parse_enterprise_provider(
     }
 }
 
-/// Derives the single-app rate-limit namespace from the trusted deployment
-/// environment. Instances sharing one Redis use this namespace as the bucket
-/// key, so two environments never count against each other while two instances
-/// of the same environment share one quota. The namespace is config-derived,
-/// never read from request parameters.
+/// Derives the Redis namespace from the trusted deployment environment.
+/// Instances in the same environment share one counter per interface.
 #[must_use]
 pub fn rate_limit_namespace(app_env: Option<&str>) -> String {
     match app_env {

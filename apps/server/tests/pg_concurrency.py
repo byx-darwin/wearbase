@@ -85,6 +85,7 @@ ADMIN_PERMISSIONS = [
     "role:permission:write",
     "security:policy:manage",
     "audit:read",
+    "rate-limit:manage",
 ]
 MAINTENANCE_DATABASES = {"postgres", "template1"}
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
@@ -442,7 +443,8 @@ def seed(database, *, protect_role_permissions=False):
         """
         TRUNCATE access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
-                 admin_sessions, admin_confirmations, admin_audit_events;
+                 admin_sessions, admin_confirmations, admin_audit_events,
+                 admin_endpoint_limits;
         UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
             required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
@@ -451,7 +453,8 @@ def seed(database, *, protect_role_permissions=False):
             ('user:read', '查看用户'), ('role:read', '查看角色'),
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
             ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
-            ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录');
+            ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录'),
+            ('rate-limit:manage', '管理限流规则');
         INSERT INTO role_permissions (role_id, permission_code)
             SELECT 'admin', code FROM permissions;
         INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
@@ -467,14 +470,14 @@ def seed(database, *, protect_role_permissions=False):
     )
 
 
-def start_server(database, directory):
+def start_server(database, directory, **overrides):
     log = Path(directory) / "server.log"
     errors = Path(directory) / "stderr.log"
     with log.open("wb") as output, errors.open("wb") as stderr:
         process = subprocess.Popen(
             [str(BINARY), "serve", "--port", "0"],
             cwd=directory,
-            env=server_environment(database.dsn),
+            env={**server_environment(database.dsn), **overrides},
             stdout=output,
             stderr=stderr,
         )
@@ -573,8 +576,8 @@ def str_fields(fields, number):
     return [value for field, wire, value in fields if field == number and wire == 2]
 
 
-def http_request(method, route, body=None, session_headers=None):
-    connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+def http_request(method, route, body=None, session_headers=None, *, address=None):
+    connection = http.client.HTTPConnection(*(address or SERVER_ADDRESS), timeout=20)
     try:
         headers = {"Content-Type": "application/json", "Origin": ORIGIN}
         headers["Cookie"] = f"wb_session={ADMIN_TOKEN}"
@@ -587,8 +590,8 @@ def http_request(method, route, body=None, session_headers=None):
         connection.close()
 
 
-def pb_request(route, body=b"", session_headers=None):
-    connection = http.client.HTTPConnection(*SERVER_ADDRESS, timeout=20)
+def pb_request(route, body=b"", session_headers=None, *, address=None):
+    connection = http.client.HTTPConnection(*(address or SERVER_ADDRESS), timeout=20)
     try:
         headers = {
             "Origin": ORIGIN,
@@ -898,7 +901,7 @@ class PgBootstrapTest(unittest.TestCase):
             "SELECT operation || ':' || required || ':' || ttl_seconds "
             "FROM admin_step_up_policies ORDER BY operation;"),
             "ASSIGN_ROLE:true:120\nSET_ROLE_PERMISSIONS:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "3")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "4")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -1096,6 +1099,105 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def test_should_share_interface_quota_across_redis_instances_and_transports(self):
+        redis_url = os.environ.get("REDIS_URL")
+        if not redis_url:
+            self.skipTest("set REDIS_URL to exercise two processes against local Redis")
+        self.assertIn(urlsplit(redis_url).hostname, ("127.0.0.1", "localhost"))
+        run_psql(self.database.dsn, """
+            INSERT INTO admin_sessions
+            (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES ('sess-reader', 'pub-reader', 'uA', 'user:read', 'reader-csrf', 4102444800);
+        """)
+        viewer = {"Cookie": "wb_session=sess-reader", "X-CSRF-Token": "reader-csrf"}
+        options = {"RATE_LIMIT_STORE": "redis", "RATE_LIMIT_NAMESPACE": self.database.run_id}
+        addresses = []
+        for _ in range(2):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            process, address = start_server(self.database, directory.name, **options)
+            self.addCleanup(self.stop_quota_process, process)
+            addresses.append(address)
+        json_address, pb_address = addresses
+        endpoint = "IamService/ListUsers"
+        set_path = "/api/admin/v1/RateLimitService/SetRule"
+        json_path = "/api/admin/v1/" + endpoint
+        pb_path = "/pb/admin/v1/" + endpoint
+        set_rule = {"endpoint": endpoint, "expectedRevision": "0", "maxRequests": 2, "windowSeconds": 60}
+        response, raw = http_request("POST", set_path, set_rule, address=json_address)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(envelope(raw)["data"]["revision"], "1")
+        response, raw = pb_request("/pb/admin/v1/RateLimitService/GetRule",
+                                   tag_bytes(1, endpoint.encode()), address=pb_address)
+        self.assertEqual(response.status, 200, raw)
+        rule = parse(raw)
+        self.assertEqual((first_varint(rule, 2), first_varint(rule, 3), first_varint(rule, 4)), (2, 60, 1))
+
+        # Leave time for every worker to enter the same Redis-aligned window.
+        remaining = 60 - time.time() % 60
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+
+        def invoke(attempt):
+            if attempt % 2 == 0:
+                return ("json", *http_request("POST", json_path, address=json_address))
+            return ("pb", *pb_request(pb_path, session_headers=viewer, address=pb_address))
+
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            results = list(workers.map(invoke, range(8)))
+        self.assertEqual(sorted(response.status for _, response, _ in results), [200, 200] + [429] * 6)
+        waits = []
+        for transport, response, raw in results:
+            if response.status == 200:
+                continue
+            if transport == "json":
+                error = envelope(raw)
+                code, scope, wait = error["code"], error["data"]["scope"], error["data"]["retryAfterSeconds"]
+            else:
+                status = parse(raw)
+                self.assertEqual(first_varint(status, 1), 8)
+                business = parse(first_bytes(parse(first_bytes(status, 3)), 2))
+                detail = parse(first_bytes(business, 5))
+                code, scope, wait = first_varint(business, 1), first_str(detail, 2), first_varint(detail, 1)
+            self.assertEqual((code, scope), (42901, "ENDPOINT"))
+            self.assertEqual(response.getheader("Retry-After"), str(wait))
+            waits.append(wait)
+        self.assertLessEqual(max(waits) - min(waits), 1)
+        response, raw = http_request("POST", "/api/admin/v1/IamService/ListRoles", address=pb_address)
+        self.assertEqual(response.status, 200, raw)
+
+        # Revisions are checked across processes. A short rule tests real expiry.
+        response, raw = http_request("POST", set_path, set_rule, address=pb_address)
+        self.assertEqual(response.status, 409, raw)
+        response, raw = http_request("POST", set_path, {
+            **set_rule, "expectedRevision": "1", "maxRequests": 1, "windowSeconds": 4,
+        }, address=pb_address)
+        self.assertEqual(response.status, 200, raw)
+        remaining = 4 - time.time() % 4
+        if remaining < 1:
+            time.sleep(remaining + 0.1)
+        self.assertEqual(invoke(0)[1].status, 200)
+        _, denied, raw = invoke(1)
+        self.assertEqual(denied.status, 429, raw)
+        time.sleep(int(denied.getheader("Retry-After")))
+        self.assertEqual(invoke(1)[1].status, 200)
+        response, raw = http_request("POST", set_path, {
+            "endpoint": endpoint, "expectedRevision": "2", "resetToDefault": True,
+        }, address=json_address)
+        self.assertEqual(response.status, 200, raw)
+        restored = envelope(raw)["data"]
+        self.assertEqual((restored["inherited"], restored["maxRequests"], restored["revision"]), (True, 1000, "3"))
+        self.assertEqual(invoke(0)[1].status, 200)
+
+    @staticmethod
+    def stop_quota_process(process):
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
     def _bind_step_up_admin(self):
         response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"})

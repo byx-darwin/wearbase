@@ -1,6 +1,6 @@
 //! HTTP transport for the v0.1 admin API.
 //!
-//! Handlers parse the `ProtoJSON` body, enforce the single-app rate limit,
+//! Handlers parse the `ProtoJSON` body, enforce the interface rate limit,
 //! resolve the session credential and CSRF token, delegate to the
 //! [`crate::service`] layer, and shape the unified `{code, msg, data}` envelope.
 //! Laravel's kernel supplies the `X-Request-Id` response header.
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 pub use crate::routes::api::register;
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError},
+    domain::{ApiError, BusinessCode, FieldError, endpoint_limit::Endpoint},
     proto::admin::v1,
     service::{self, AppState},
     store::SessionRecord,
@@ -92,9 +92,12 @@ fn parse_body<T: DeserializeOwned>(request: &Request) -> Result<T, ApiError> {
 
 // ── Guards ─────────────────────────────────────────────────────────────────
 
-/// Applies the single-app rate limit and shapes any refusal as JSON.
-async fn check_rate_limit(app: &AppState) -> Option<Response> {
-    service::guards::check_rate_limit(app, app.now())
+/// Applies the interface rate limit and shapes any refusal as JSON.
+async fn check_rate_limit(app: &AppState, request: &Request) -> Option<Response> {
+    let Some(endpoint) = Endpoint::from_json_path(request.path()) else {
+        return Some(error(ApiError::new(BusinessCode::NotFound)));
+    };
+    service::guards::check_rate_limit(app, endpoint, app.now())
         .await
         .err()
         .map(error)
@@ -169,7 +172,7 @@ pub(crate) fn login_nonce_cookie(value: &str, secure: bool) -> Cookie {
 
 pub(crate) async fn start_login(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::StartLoginRequest = match parse_body(&request) {
@@ -189,7 +192,7 @@ pub(crate) async fn start_login(app: Inject<AppState>, request: Request) -> Resp
 
 pub(crate) async fn complete_enterprise_login(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::CompleteEnterpriseLoginRequest = match parse_body(&request) {
@@ -214,7 +217,7 @@ pub(crate) async fn complete_enterprise_login(app: Inject<AppState>, request: Re
 
 pub(crate) async fn begin_totp_binding(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::BeginTotpBindingRequest = match parse_body(&request) {
@@ -229,7 +232,7 @@ pub(crate) async fn begin_totp_binding(app: Inject<AppState>, request: Request) 
 
 pub(crate) async fn verify_totp(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::VerifyTotpRequest = match parse_body(&request) {
@@ -257,7 +260,7 @@ pub(crate) async fn verify_totp(app: Inject<AppState>, request: Request) -> Resp
 }
 
 pub(crate) async fn logout(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let session = match resolve_session(&app, &request).await {
@@ -278,7 +281,7 @@ pub(crate) async fn logout(app: Inject<AppState>, request: Request) -> Response 
 }
 
 pub(crate) async fn get_session(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let session = match resolve_session(&app, &request).await {
@@ -301,7 +304,7 @@ pub(crate) async fn get_session(app: Inject<AppState>, request: Request) -> Resp
 
 pub(crate) async fn apply(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::ApplyRequest = match parse_body(&request) {
@@ -316,7 +319,7 @@ pub(crate) async fn apply(app: Inject<AppState>, request: Request) -> Response {
 
 pub(crate) async fn get_application(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::GetApplicationRequest = match parse_body(&request) {
@@ -356,7 +359,7 @@ pub(crate) async fn get_application(app: Inject<AppState>, request: Request) -> 
 
 pub(crate) async fn review(app: Inject<AppState>, request: Request) -> Response {
     let now = app.now();
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::ReviewRequest = match parse_body(&request) {
@@ -407,7 +410,7 @@ pub(crate) async fn review(app: Inject<AppState>, request: Request) -> Response 
 // ── IamService ─────────────────────────────────────────────────────────────
 
 pub(crate) async fn list_users(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let session = match resolve_session(&app, &request).await {
@@ -432,7 +435,7 @@ pub(crate) async fn list_users(app: Inject<AppState>, request: Request) -> Respo
 }
 
 pub(crate) async fn list_roles(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let session = match resolve_session(&app, &request).await {
@@ -457,7 +460,7 @@ pub(crate) async fn list_roles(app: Inject<AppState>, request: Request) -> Respo
 }
 
 pub(crate) async fn list_permissions(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let session = match resolve_session(&app, &request).await {
@@ -507,8 +510,12 @@ async fn audited_write<Req: DeserializeOwned + service::audit::AuditedInput, Out
     render: impl FnOnce(Output) -> Value,
 ) -> Response {
     let id = audit_request_id(request);
+    let Some(endpoint) = Endpoint::from_json_path(request.path()) else {
+        return error(ApiError::new(BusinessCode::NotFound));
+    };
     let session_token = request.cookie(SESSION_COOKIE);
     let metadata = service::audit::MutationMetadata {
+        endpoint,
         request_id: &id,
         session_token: session_token.as_deref(),
         csrf_token: request
@@ -552,7 +559,7 @@ pub(crate) async fn assign_role(app: Inject<AppState>, request: Request) -> Resp
 }
 
 pub(crate) async fn verify_step_up(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let body: v1::VerifyStepUpRequest = match parse_body(&request) {
@@ -579,7 +586,7 @@ pub(crate) async fn verify_step_up(app: Inject<AppState>, request: Request) -> R
 }
 
 pub(crate) async fn list_step_up_policies(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     if let Err(err) = parse_body::<v1::ListStepUpPoliciesRequest>(&request) {
@@ -613,7 +620,7 @@ pub(crate) async fn set_step_up_policy(app: Inject<AppState>, request: Request) 
 }
 
 pub(crate) async fn list_audit_events(app: Inject<AppState>, request: Request) -> Response {
-    if let Some(response) = check_rate_limit(&app).await {
+    if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
     }
     let session = match resolve_session(&app, &request).await {
@@ -637,6 +644,83 @@ pub(crate) async fn list_audit_events(app: Inject<AppState>, request: Request) -
         },
         Err(err) => error(err),
     }
+}
+
+pub(crate) async fn list_rate_limit_rules(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    if let Err(err) = parse_body::<v1::ListRateLimitRulesRequest>(&request) {
+        return error(err);
+    }
+    match service::endpoint_limit::list_rules(&app, &principal, &session.token).await {
+        Ok(response) => success(
+            json!({"items": response.items.iter().map(rate_limit_rule_json).collect::<Vec<_>>()}),
+        ),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn get_rate_limit_rule(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    let body: v1::GetRateLimitRuleRequest = match parse_body(&request) {
+        Ok(body) => body,
+        Err(err) => return error(err),
+    };
+    match service::endpoint_limit::get_rule(&app, &principal, &session.token, &body).await {
+        Ok(response) => success(rate_limit_rule_json(&response)),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn set_rate_limit_rule(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    if let Err(err) = check_write_binding(&app, &request, &session) {
+        return error(err);
+    }
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    let body: v1::SetRateLimitRuleRequest = match parse_body(&request) {
+        Ok(body) => body,
+        Err(err) => return error(err),
+    };
+    match service::endpoint_limit::set_rule(&app, &principal, &session.token, &body).await {
+        Ok(response) => success(rate_limit_rule_json(&response)),
+        Err(err) => error(err),
+    }
+}
+
+fn rate_limit_rule_json(item: &v1::RateLimitRuleItem) -> Value {
+    json!({
+        "endpoint": item.endpoint, "maxRequests": item.max_requests,
+        "windowSeconds": item.window_seconds, "revision": item.revision.to_string(), "inherited": item.inherited,
+    })
 }
 
 fn step_up_policy_json(item: &v1::StepUpPolicyItem) -> Value {

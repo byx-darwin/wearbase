@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
-import type { AuditMethod, ListEventsRequest } from "../api/types";
+import type { AuditMethod, ListEventsRequest, RateLimitRuleItem, SetRateLimitRuleRequest } from "../api/types";
 import { ApiError } from "../api/errors";
+import { ADMIN_ENDPOINTS } from "../generated";
 import {
   CSRF_COOKIE,
   CSRF_VALUE,
@@ -32,6 +33,7 @@ export const PERMISSION_DICTIONARY = [
   { code: "user:role:assign", name: "分配角色" },
   { code: "security:policy:manage", name: "管理二次验证策略" },
   { code: "audit:read", name: "读取审计记录" },
+  { code: "rate-limit:manage", name: "管理限流配置" },
 ];
 
 export function resetMock(): void {
@@ -54,12 +56,14 @@ export function mockStateSnapshot(): unknown {
   };
 }
 
-function normalizedPermissions(permissions: string[]): string[] {
-  return [...new Set(permissions)].sort();
+function normalizedPermissions(roleId: string, permissions: string[]): string[] {
+  const values = new Set(permissions);
+  if (roleId === "admin") values.add("rate-limit:manage");
+  return [...values].sort();
 }
 
 function canChangeRestrictedPermissions(roleId: string, operator: string[], before: string[], after: string[]): boolean {
-  return ["security:policy:manage", "audit:read"].every((permission) => {
+  return ["security:policy:manage", "audit:read", "rate-limit:manage"].every((permission) => {
     const requested = after.includes(permission);
     return (roleId !== "admin" || requested) &&
       (operator.includes(permission) || before.includes(permission) === requested);
@@ -230,7 +234,62 @@ function paginate<T>(
   return { items: page, nextPageToken: next };
 }
 
+function readQuota(endpoint: string): RateLimitRuleItem {
+  return state.rateLimitRules.get(endpoint) ?? {
+    endpoint, maxRequests: 100, windowSeconds: 60, revision: "0", inherited: true,
+  };
+}
+
 export const handlers = [
+  http.all("/api/admin/v1/*", ({ request }) => {
+    const path = new URL(request.url).pathname.slice("/api/admin/v1/".length);
+    const endpoint = path === "session" ? "AuthService/GetSession" : path;
+    const rule = state.rateLimitRules.get(endpoint);
+    if (!rule || rule.inherited) return;
+    const time = Math.floor(Date.now() / 1000);
+    const elapsed = time % rule.windowSeconds;
+    const window = time - elapsed;
+    const counter = state.rateLimitCounts.get(endpoint);
+    const count = counter?.window === window ? counter.count : 0;
+    if (count >= rule.maxRequests) {
+      const retryAfterSeconds = rule.windowSeconds - elapsed;
+      return errorJson(429, 42901, "rate_limited", { retryAfterSeconds, scope: "ENDPOINT" }, {
+        "Retry-After": String(retryAfterSeconds),
+      });
+    }
+    state.rateLimitCounts.set(endpoint, { window, count: count + 1 });
+  }),
+
+  http.post("/api/admin/v1/RateLimitService/ListRules", ({ cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "rate-limit:manage");
+    return auth instanceof HttpResponse ? auth : okJson({ items: ADMIN_ENDPOINTS.map(readQuota) });
+  }),
+
+  http.post("/api/admin/v1/RateLimitService/SetRule", async ({ request, cookies }) => {
+    const guard = scenarioGuard();
+    if (guard) return guard;
+    const auth = requireSession(cookies, "rate-limit:manage");
+    if (!("sessionId" in auth)) return auth;
+    const { endpoint, maxRequests, windowSeconds, expectedRevision, resetToDefault } =
+      await readBody<SetRateLimitRuleRequest>(request);
+    if (!ADMIN_ENDPOINTS.some((name) => name === endpoint) ||
+        (!resetToDefault && (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 1_000_000 ||
+          !Number.isInteger(windowSeconds) || windowSeconds < 1 || windowSeconds > 3600))) {
+      return errorJson(400, 40001, "invalid_field");
+    }
+    const current = readQuota(endpoint);
+    if (expectedRevision !== current.revision) return errorJson(409, 40902, "revision_conflict");
+    const updated: RateLimitRuleItem = {
+      endpoint, maxRequests: resetToDefault ? 100 : maxRequests, windowSeconds: resetToDefault ? 60 : windowSeconds,
+      inherited: resetToDefault, revision: String(Number(current.revision) + 1),
+    };
+    state.rateLimitRules.set(endpoint, updated);
+    state.rateLimitCounts.delete(endpoint);
+    return okJson(updated);
+  }),
+
   http.post("/api/admin/v1/AuthService/StartLogin", async ({ request }) => {
     const guard = scenarioGuard();
     if (guard) {
@@ -590,7 +649,7 @@ export const handlers = [
       const role = state.roles[body.roleId ?? ""];
       if (!role) return errorJson(404, 40401, "not_found");
       if (body.expectedRevision !== String(role.revision)) return errorJson(409, 40902, "revision_conflict");
-      const nextPermissions = normalizedPermissions(body.permissions ?? []);
+      const nextPermissions = normalizedPermissions(role.roleId, body.permissions ?? []);
       if (!canChangeRestrictedPermissions(role.roleId, auth.permissions, role.permissions, nextPermissions)) {
         return errorJson(403, 40302, "permission_denied");
       }
@@ -688,7 +747,7 @@ export const handlers = [
       change = JSON.stringify([user.userId, role.roleId, user.revision]);
     } else if (setRolePermissions) {
       if (setRolePermissions.expectedRevision !== String(role.revision)) return errorJson(409, 40902, "revision_conflict");
-      const permissions = normalizedPermissions(setRolePermissions.permissions);
+      const permissions = normalizedPermissions(role.roleId, setRolePermissions.permissions);
       if (!canChangeRestrictedPermissions(role.roleId, auth.permissions, role.permissions, permissions)) {
         return errorJson(403, 40302, "permission_denied");
       }

@@ -46,6 +46,14 @@ export interface AuditEventItem {
   businessCode: number;
 }
 
+export interface RateLimitRuleItem {
+  endpoint: string;
+  maxRequests: number;
+  windowSeconds: number;
+  revision: string;
+  inherited: boolean;
+}
+
 export interface ListUsersRequest {
   pageSize: number;
   pageToken: string;
@@ -149,3 +157,46 @@ export interface ListEventsResponse {
   items: AuditEventItem[];
   nextBeforeEventId: string | undefined;
 }
+
+export interface ListRateLimitRulesRequest {
+}
+
+export interface ListRateLimitRulesResponse {
+  items: RateLimitRuleItem[];
+}
+
+export interface GetRateLimitRuleRequest {
+  endpoint: string;
+}
+
+export interface SetRateLimitRuleRequest {
+  endpoint: string;
+  maxRequests: number;
+  windowSeconds: number;
+  expectedRevision: string | undefined;
+  resetToDefault: boolean;
+}
+
+export const ADMIN_ENDPOINTS = [
+  "AccessService/Apply",
+  "AccessService/GetApplication",
+  "AccessService/Review",
+  "AuditService/ListEvents",
+  "AuthService/BeginTotpBinding",
+  "AuthService/CompleteEnterpriseLogin",
+  "AuthService/GetSession",
+  "AuthService/Logout",
+  "AuthService/StartLogin",
+  "AuthService/VerifyTotp",
+  "IamService/AssignRole",
+  "IamService/ListPermissions",
+  "IamService/ListRoles",
+  "IamService/ListUsers",
+  "IamService/SetRolePermissions",
+  "RateLimitService/GetRule",
+  "RateLimitService/ListRules",
+  "RateLimitService/SetRule",
+  "SecurityService/ListStepUpPolicies",
+  "SecurityService/SetStepUpPolicy",
+  "SecurityService/VerifyStepUp",
+] as const;

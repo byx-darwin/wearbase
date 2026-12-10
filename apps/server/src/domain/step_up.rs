@@ -129,7 +129,11 @@ impl RolePermissionsChange<'_> {
         before: &[Permission],
         operator: &[Permission],
     ) -> Result<(), ApiError> {
-        for permission in [Permission::SecurityPolicyManage, Permission::AuditRead] {
+        for permission in [
+            Permission::SecurityPolicyManage,
+            Permission::AuditRead,
+            Permission::RateLimitManage,
+        ] {
             let requested = self.permissions.contains(&permission);
             if (self.role_id == "admin" && !requested)
                 || (!operator.contains(&permission) && before.contains(&permission) != requested)

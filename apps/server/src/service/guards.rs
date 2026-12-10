@@ -5,23 +5,16 @@ use time::OffsetDateTime;
 
 use super::AppState;
 use crate::{
-    domain::{ApiError, BusinessCode},
+    domain::{ApiError, BusinessCode, endpoint_limit::Endpoint},
     store::{SessionLookup, SessionRecord},
 };
 
 pub(crate) async fn check_rate_limit(
     state: &AppState,
+    endpoint: Endpoint,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
-    let decision = state
-        .ratelimiter
-        .check(&state.config.rate_limit_namespace, now)
-        .await?;
-    if decision.allowed {
-        Ok(())
-    } else {
-        Err(ApiError::rate_limited(decision.retry_after_seconds))
-    }
+    super::endpoint_limit::check(state, endpoint, now).await
 }
 
 pub(crate) async fn resolve_session(

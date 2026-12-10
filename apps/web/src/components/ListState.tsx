@@ -35,7 +35,7 @@ export function ListState({ loading, error, onRetry, children }: ListStateProps)
       return (
         <div className="card">
           <div className="card__body">
-            <RateLimitNotice onRetry={onRetry} />
+            <RateLimitNotice error={apiError} onRetry={onRetry} />
           </div>
         </div>
       );

@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub(crate) struct MutationMetadata<'a> {
+    pub(crate) endpoint: crate::domain::endpoint_limit::Endpoint,
     pub(crate) request_id: &'a str,
     pub(crate) session_token: Option<&'a str>,
     pub(crate) csrf_token: Option<&'a str>,
@@ -61,7 +62,7 @@ pub(crate) async fn execute<Req: AuditedInput, Output>(
     ) -> Result<Output, ApiError>,
 ) -> Result<Output, ApiError> {
     // Do not persist more events after the rate limiter has already refused a request.
-    guards::check_rate_limit(state, metadata.now).await?;
+    guards::check_rate_limit(state, metadata.endpoint, metadata.now).await?;
     let mut audit = AuditWrite {
         event: AuditEvent {
             request_id: metadata.request_id.to_owned(),

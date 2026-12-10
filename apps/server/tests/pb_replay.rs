@@ -112,7 +112,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     // ── Apply → Review(approve) ─────────────────────────────────────────
     let start = dispatch(
         &state,
-        "StartLogin",
+        "AuthService/StartLogin",
         &encode(&v1::StartLoginRequest { purpose: 1 }), // APPLY
         &meta(),
         now(),
@@ -130,7 +130,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     complete_meta.browser_nonce = Some(browser_nonce);
     let complete = dispatch(
         &state,
-        "CompleteEnterpriseLogin",
+        "AuthService/CompleteEnterpriseLogin",
         &encode(&v1::CompleteEnterpriseLoginRequest {
             state: login_state,
             code: "fixture-code".to_owned(),
@@ -146,7 +146,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
 
     let applied = dispatch(
         &state,
-        "Apply",
+        "AccessService/Apply",
         &encode(&v1::ApplyRequest {
             application_proof: proof,
             display_name: "测试 A".to_owned(),
@@ -167,7 +167,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     };
     let review = dispatch(
         &state,
-        "Review",
+        "AccessService/Review",
         &encode(&v1::ReviewRequest {
             application_id,
             decision: v1::ReviewDecision::Approve as i32,
@@ -186,7 +186,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     // ── Login → first TOTP binding → VerifyTotp (success) ────────────────
     let login_start = dispatch(
         &state,
-        "StartLogin",
+        "AuthService/StartLogin",
         &encode(&v1::StartLoginRequest { purpose: 2 }), // LOGIN
         &meta(),
         now(),
@@ -202,7 +202,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     login_complete_meta.browser_nonce = Some(nonce);
     let login_complete = dispatch(
         &state,
-        "CompleteEnterpriseLogin",
+        "AuthService/CompleteEnterpriseLogin",
         &encode(&v1::CompleteEnterpriseLoginRequest {
             state: login_start_view.state,
             code: "fixture-code".to_owned(),
@@ -218,7 +218,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
 
     let binding = dispatch(
         &state,
-        "BeginTotpBinding",
+        "AuthService/BeginTotpBinding",
         &encode(&v1::BeginTotpBindingRequest {
             challenge: challenge.clone(),
         }),
@@ -232,7 +232,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
 
     let verify = dispatch(
         &state,
-        "VerifyTotp",
+        "AuthService/VerifyTotp",
         &encode(&v1::VerifyTotpRequest { challenge, code }),
         &meta(),
         now(),
@@ -255,7 +255,15 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
         session_token: Some(session_token.clone()),
         ..meta()
     };
-    let get_session = dispatch(&state, "GetSession", &[], &session_meta, now(), "req-9").await;
+    let get_session = dispatch(
+        &state,
+        "AuthService/GetSession",
+        &[],
+        &session_meta,
+        now(),
+        "req-9",
+    )
+    .await;
     let view = decode_ok::<v1::GetSessionResponse>(&get_session);
     assert_eq!(view.session_id, session_view.session_id);
     assert_eq!(view.user_id, session_view.user_id);
@@ -270,7 +278,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     };
     let forbidden = dispatch(
         &state,
-        "SetRolePermissions",
+        "IamService/SetRolePermissions",
         &encode(&v1::SetRolePermissionsRequest {
             role_id: "viewer".to_owned(),
             permissions: vec![],
@@ -296,7 +304,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     };
     let confirmation = dispatch(
         &state,
-        "SetRolePermissions",
+        "IamService/SetRolePermissions",
         &encode(&v1::SetRolePermissionsRequest {
             role_id: "viewer".to_owned(),
             permissions: vec!["user:read".to_owned()],
@@ -317,12 +325,20 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
     assert!(detail.diff.is_some());
 
     // ── Logout → old credential is UNAUTHENTICATED ───────────────────────
-    let logout = dispatch(&state, "Logout", &[], &viewer_meta, now(), "req-logout").await;
+    let logout = dispatch(
+        &state,
+        "AuthService/Logout",
+        &[],
+        &viewer_meta,
+        now(),
+        "req-logout",
+    )
+    .await;
     assert!(matches!(logout, PbOutcome::Ok(_)), "logout succeeds");
 
     let after_logout = dispatch(
         &state,
-        "GetSession",
+        "AuthService/GetSession",
         &[],
         &session_meta,
         now(),
@@ -339,11 +355,11 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
 async fn test_should_replay_pb_rate_limit_with_typed_detail() {
     let (state, _clock) = state_with_rate_limit(2);
 
-    // Exhaust the single-app bucket with sessionless StartLogin calls.
+    // Exhaust the inherited interface bucket with sessionless StartLogin calls.
     for index in 0..2 {
         let outcome = dispatch(
             &state,
-            "StartLogin",
+            "AuthService/StartLogin",
             &encode(&v1::StartLoginRequest { purpose: 1 }), // APPLY
             &meta(),
             now(),
@@ -360,7 +376,7 @@ async fn test_should_replay_pb_rate_limit_with_typed_detail() {
     // session or method-specific handling.
     let denied = dispatch(
         &state,
-        "StartLogin",
+        "AuthService/StartLogin",
         &encode(&v1::StartLoginRequest { purpose: 1 }),
         &meta(),
         now(),

@@ -140,7 +140,7 @@ pub async fn verify_step_up(
         }
         (None, Some(input)) => {
             require(principal, Permission::RolePermissionWrite)?;
-            permissions = iam::parse_permissions(&input.permissions)?;
+            permissions = iam::parse_role_permissions(&input.role_id, &input.permissions)?;
             StepUpTarget::SetRolePermissions(iam::role_permissions_change(
                 &input.role_id,
                 &permissions,

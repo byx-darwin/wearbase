@@ -78,7 +78,7 @@ pub(crate) fn configure_with_runtime(
             commands.add::<AuditPrune>();
         })
         .with_services(move |app| {
-            // One Redis connection shared by the single-app rate-limit bucket and
+            // One Redis connection shared by the interface rate-limit counters and
             // the short-term state store. `None` makes both fail closed (`503`).
             let redis_connection = laravel::redis::RedisManager::new(&app.config().redis)
                 .default_connection()

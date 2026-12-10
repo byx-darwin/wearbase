@@ -17,6 +17,7 @@ use crate::{
         ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
         TotpVerifier, VerifyOutcome,
         audit::{AuditQuery, AuditRow, AuditWrite},
+        endpoint_limit::{Endpoint, EndpointQuota, EndpointRule},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
@@ -43,6 +44,7 @@ struct State {
     sessions: HashMap<String, SessionRecord>,
     confirmations: ConfirmationService,
     audit: MemoryAudit,
+    endpoint_rules: HashMap<Endpoint, EndpointRule>,
     step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
 }
 
@@ -639,6 +641,7 @@ impl MemoryStore {
                 sessions: HashMap::new(),
                 confirmations: ConfirmationService::new(),
                 audit: MemoryAudit::default(),
+                endpoint_rules: HashMap::new(),
                 step_up_policies: STEP_UP_OPERATIONS
                     .into_iter()
                     .map(|operation| (operation, StepUpPolicy::initial(operation)))
@@ -1899,6 +1902,64 @@ impl Store {
             Self::Sql(store) => {
                 store
                     .set_step_up_policy(requested, auth, clock, audit)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn endpoint_rule(&self, endpoint: Endpoint) -> Result<EndpointRule, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store
+                .lock()
+                .await
+                .endpoint_rules
+                .get(&endpoint)
+                .copied()
+                .unwrap_or_default()),
+            Self::Sql(store) => store.endpoint_rule(endpoint).await,
+        }
+    }
+
+    pub(crate) async fn list_endpoint_rules(
+        &self,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<HashMap<Endpoint, EndpointRule>, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let state = store.lock().await;
+                authorize_inner(&state, auth, clock.now_utc())?;
+                Ok(state.endpoint_rules.clone())
+            }
+            Self::Sql(store) => store.list_endpoint_rules(auth, clock).await,
+        }
+    }
+
+    pub(crate) async fn set_endpoint_rule(
+        &self,
+        endpoint: Endpoint,
+        quota: Option<EndpointQuota>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<EndpointRule, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let mut state = store.lock().await;
+                authorize_inner(&state, auth, clock.now_utc())?;
+                let current = state
+                    .endpoint_rules
+                    .get(&endpoint)
+                    .copied()
+                    .unwrap_or_default();
+                let revision = current.next_revision(expected_revision)?;
+                let rule = EndpointRule { revision, quota };
+                state.endpoint_rules.insert(endpoint, rule);
+                Ok(rule)
+            }
+            Self::Sql(store) => {
+                store
+                    .set_endpoint_rule(endpoint, quota, expected_revision, auth, clock)
                     .await
             }
         }

@@ -8,6 +8,7 @@
 
 pub(crate) mod audit;
 mod confirmation;
+pub(crate) mod endpoint_limit;
 mod enterprise;
 mod ratelimit;
 pub(crate) mod step_up;
@@ -46,6 +47,8 @@ pub enum Permission {
     SecurityPolicyManage,
     /// Read sensitive operation audit events.
     AuditRead,
+    /// Read and manage request rate limit rules.
+    RateLimitManage,
 }
 
 impl Permission {
@@ -61,6 +64,7 @@ impl Permission {
             Self::RolePermissionWrite => "role:permission:write",
             Self::SecurityPolicyManage => "security:policy:manage",
             Self::AuditRead => "audit:read",
+            Self::RateLimitManage => "rate-limit:manage",
         }
     }
 
@@ -76,6 +80,7 @@ impl Permission {
             Self::RolePermissionWrite => "配置角色权限",
             Self::SecurityPolicyManage => "管理二次验证策略",
             Self::AuditRead => "读取审计记录",
+            Self::RateLimitManage => "管理限流配置",
         }
     }
 
@@ -95,13 +100,14 @@ impl Permission {
             "role:permission:write" => Some(Self::RolePermissionWrite),
             "security:policy:manage" => Some(Self::SecurityPolicyManage),
             "audit:read" => Some(Self::AuditRead),
+            "rate-limit:manage" => Some(Self::RateLimitManage),
             _ => None,
         }
     }
 
     /// Every known permission, in display order.
     #[must_use]
-    pub fn all() -> [Self; 8] {
+    pub fn all() -> [Self; 9] {
         [
             Self::UserRead,
             Self::RoleRead,
@@ -111,6 +117,7 @@ impl Permission {
             Self::RolePermissionWrite,
             Self::SecurityPolicyManage,
             Self::AuditRead,
+            Self::RateLimitManage,
         ]
     }
 }
@@ -144,7 +151,7 @@ pub enum BusinessCode {
     ConfirmationRequired,
     /// `40902` — the revision changed; re-read and retry.
     RevisionConflict,
-    /// `42901` — the single-app rate limit was exceeded.
+    /// `42901` — the interface rate limit was exceeded.
     RateLimited,
     /// `50001` — an unexpected internal failure.
     InternalError,
@@ -344,6 +351,22 @@ impl ApiError {
             code: BusinessCode::RateLimited,
             data,
         }
+    }
+    pub(crate) fn endpoint_rate_limited(retry_after_seconds: Option<u64>) -> Self {
+        let mut error = Self::rate_limited(retry_after_seconds);
+        if let Some(data) = error
+            .data
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert(
+                "scope".to_owned(),
+                serde_json::Value::String("ENDPOINT".to_owned()),
+            );
+        } else {
+            error.data = Some(serde_json::json!({"scope": "ENDPOINT"}));
+        }
+        error
     }
 }
 

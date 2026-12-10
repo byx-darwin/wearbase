@@ -1,0 +1,73 @@
+//! Canonical admin RPC identities and configured interface quotas.
+
+use crate::domain::{ApiError, BusinessCode};
+
+/// An endpoint admitted by the admin API, independently of its wire transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Endpoint(&'static str);
+
+pub(crate) const ENDPOINTS: &[Endpoint] = &[
+    Endpoint("AccessService/Apply"),
+    Endpoint("AccessService/GetApplication"),
+    Endpoint("AccessService/Review"),
+    Endpoint("AuditService/ListEvents"),
+    Endpoint("AuthService/BeginTotpBinding"),
+    Endpoint("AuthService/CompleteEnterpriseLogin"),
+    Endpoint("AuthService/GetSession"),
+    Endpoint("AuthService/Logout"),
+    Endpoint("AuthService/StartLogin"),
+    Endpoint("AuthService/VerifyTotp"),
+    Endpoint("IamService/AssignRole"),
+    Endpoint("IamService/ListPermissions"),
+    Endpoint("IamService/ListRoles"),
+    Endpoint("IamService/ListUsers"),
+    Endpoint("IamService/SetRolePermissions"),
+    Endpoint("RateLimitService/GetRule"),
+    Endpoint("RateLimitService/ListRules"),
+    Endpoint("RateLimitService/SetRule"),
+    Endpoint("SecurityService/ListStepUpPolicies"),
+    Endpoint("SecurityService/SetStepUpPolicy"),
+    Endpoint("SecurityService/VerifyStepUp"),
+];
+
+impl Endpoint {
+    pub(crate) fn parse(rpc: &str) -> Option<Self> {
+        ENDPOINTS.iter().copied().find(|endpoint| endpoint.0 == rpc)
+    }
+
+    pub(crate) fn from_json_path(path: &str) -> Option<Self> {
+        let target = path.trim_end_matches('/').strip_prefix("/api/admin/v1/")?;
+        Self::parse(if target == "session" {
+            "AuthService/GetSession"
+        } else {
+            target
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EndpointQuota {
+    pub(crate) max_requests: u32,
+    pub(crate) window_seconds: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EndpointRule {
+    pub(crate) revision: i64,
+    pub(crate) quota: Option<EndpointQuota>,
+}
+
+impl EndpointRule {
+    pub(crate) fn next_revision(self, expected: i64) -> Result<i64, ApiError> {
+        if self.revision != expected {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        expected
+            .checked_add(1)
+            .ok_or_else(|| ApiError::new(BusinessCode::InternalError))
+    }
+}

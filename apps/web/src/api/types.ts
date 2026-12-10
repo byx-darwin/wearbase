@@ -139,3 +139,4 @@ export type GetApplicationParams = Partial<GetApplicationRequest>;
 export type { ListStepUpPoliciesResponse, SetStepUpPolicyRequest, StepUpOperation, StepUpPolicyItem } from "../generated";
 
 export type { AuditEventItem, AuditMethod, AuditOutcome, ListEventsRequest, ListEventsResponse } from "../generated";
+export type { ListRateLimitRulesResponse, RateLimitRuleItem, SetRateLimitRuleRequest } from "../generated";

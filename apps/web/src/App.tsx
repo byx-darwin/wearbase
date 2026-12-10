@@ -11,6 +11,7 @@ import { EnterpriseCallback } from "./pages/EnterpriseCallback";
 import { Login } from "./pages/Login";
 import { Permissions } from "./pages/Permissions";
 import { Review } from "./pages/Review";
+import { RateLimits } from "./pages/RateLimits";
 import { Roles } from "./pages/Roles";
 import { StepUpPolicies } from "./pages/StepUpPolicies";
 import { TotpSetup } from "./pages/TotpSetup";
@@ -85,6 +86,14 @@ export default function App() {
           element={
             <RequirePermission permission="security:policy:manage">
               <StepUpPolicies />
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="rate-limits"
+          element={
+            <RequirePermission permission="rate-limit:manage">
+              <RateLimits />
             </RequirePermission>
           }
         />

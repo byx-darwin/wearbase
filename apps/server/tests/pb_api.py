@@ -476,7 +476,7 @@ class PbApiTest(unittest.TestCase):
     def test_pb_rate_limit(self):
         self.start_server(rate_limit=2)
 
-        # Two allowed requests exhaust the single-app bucket.
+        # Two allowed requests exhaust the inherited interface bucket.
         for _ in range(2):
             self.start_login(1)  # APPLY
 
@@ -493,6 +493,7 @@ class PbApiTest(unittest.TestCase):
         self.assertEqual(first_varint(business, 1), 42901)
         self.assertEqual(first_str(business, 2), "rate_limited")
         rate_limit = parse(str_fields(business, 5)[0])
+        self.assertEqual(first_str(rate_limit, 2), "ENDPOINT")
         retry_after = first_varint(rate_limit, 1)
         self.assertIsNotNone(retry_after, "retry window must be present")
         # The header and the typed detail must come from the same decision.

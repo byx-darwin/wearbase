@@ -91,7 +91,7 @@ class AdminApiTest(unittest.TestCase):
         connection.request(method, route, body=payload, headers=headers or {})
         response = connection.getresponse()
         raw = response.read()
-        data = json.loads(raw) if raw else None
+        data = json.loads(raw) if raw and "json" in (response.getheader("Content-Type") or "") else None
         return response, data
 
     def cookies_of(self, response):
@@ -277,6 +277,67 @@ class AdminApiTest(unittest.TestCase):
 
         response, denied = self.request("POST", listing, {}, headers(reviewer))
         self.assertEqual(response.status, 403, denied)
+
+    def test_should_isolate_interface_quotas_and_share_one_interface_between_users(self):
+        self.start_server()
+        _, admin = self.login("admin-code")
+        _, reviewer = self.login("reviewer-code")
+
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}",
+                    "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        rule = "/api/admin/v1/RateLimitService/"
+        rpc = "IamService/ListUsers"
+        response, saved = self.request("POST", rule + "SetRule",
+            {"endpoint": rpc, "maxRequests": 2, "windowSeconds": 60, "expectedRevision": "0"},
+            headers(admin))
+        self.assertEqual(response.status, 200, saved)
+        response, found = self.request("POST", rule + "GetRule", {"endpoint": rpc}, headers(admin))
+        self.assertEqual(response.status, 200, found)
+        self.assertEqual(found["data"]["maxRequests"], 2)
+        self.assertEqual(found["data"]["windowSeconds"], 60)
+        response, forbidden = self.request("POST", rule + "GetRule", {"endpoint": rpc}, headers(reviewer))
+        self.assertEqual(response.status, 403, forbidden)
+
+        invalid = {"endpoint": rpc, "maxRequests": 2, "windowSeconds": 60, "expectedRevision": "1"}
+        for patch, field in (
+            ({"endpoint": "IamService/Unknown"}, "endpoint"),
+            ({"maxRequests": 0}, "maxRequests"),
+            ({"windowSeconds": 3601}, "windowSeconds"),
+            ({"resetToDefault": True}, "resetToDefault"),
+        ):
+            with self.subTest(field=field):
+                response, error = self.request("POST", rule + "SetRule", {**invalid, **patch}, headers(admin))
+                self.assertEqual(response.status, 400, error)
+                self.assertEqual(error["code"], 40001)
+                self.assertEqual(error["data"]["fields"][0]["field"], field)
+        response, current = self.request("POST", rule + "GetRule", {"endpoint": rpc}, headers(admin))
+        self.assertEqual(response.status, 200, current)
+        self.assertEqual(current["data"]["revision"], "1")
+
+        users = "/api/admin/v1/" + rpc
+        for cookies in (admin, reviewer):
+            response, data = self.request("POST", users, {}, headers(cookies))
+            self.assertEqual(response.status, 200, data)
+        response, blocked = self.request("POST", users, {}, headers(admin))
+        self.assertEqual(response.status, 429, blocked)
+        self.assertEqual(blocked["code"], 42901)
+        self.assertEqual(blocked["data"]["scope"], "ENDPOINT")
+        self.assertEqual(int(response.getheader("Retry-After")), blocked["data"]["retryAfterSeconds"])
+        response, other = self.request("POST", "/api/admin/v1/IamService/ListRoles", {}, headers(admin))
+        self.assertEqual(response.status, 200, other)
+
+    def test_should_use_legacy_limit_as_a_default_per_interface(self):
+        self.start_server(RATE_LIMIT="2")
+        for _ in range(2):
+            response, body = self.request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "APPLY"})
+            self.assertEqual(response.status, 200, body)
+        response, _ = self.request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "APPLY"})
+        self.assertEqual(response.status, 429)
+        response, body = self.request("GET", "/api/admin/v1/session")
+        self.assertEqual(response.status, 401, body)
 
     def test_admin_flow(self):
         self.start_server()

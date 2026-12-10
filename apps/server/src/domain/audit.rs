@@ -14,9 +14,9 @@ pub(crate) enum SensitiveOperation {
 impl SensitiveOperation {
     pub(crate) fn from_rpc(method: &str) -> Option<Self> {
         match method {
-            "AssignRole" => Some(Self::AssignRole),
-            "SetRolePermissions" => Some(Self::SetRolePermissions),
-            "SetStepUpPolicy" => Some(Self::SetStepUpPolicy),
+            "IamService/AssignRole" => Some(Self::AssignRole),
+            "IamService/SetRolePermissions" => Some(Self::SetRolePermissions),
+            "SecurityService/SetStepUpPolicy" => Some(Self::SetStepUpPolicy),
             _ => None,
         }
     }

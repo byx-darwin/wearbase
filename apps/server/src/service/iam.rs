@@ -118,7 +118,7 @@ pub(crate) async fn set_role_permissions_with_audit(
     if !principal.can(Permission::RolePermissionWrite) {
         return Err(ApiError::new(BusinessCode::PermissionDenied));
     }
-    let permissions = parse_permissions(&request.permissions)?;
+    let permissions = parse_role_permissions(&request.role_id, &request.permissions)?;
     let change =
         role_permissions_change(&request.role_id, &permissions, request.expected_revision)?;
     let auth =
@@ -419,7 +419,10 @@ async fn preview_assign_role(
 }
 
 /// Parses and de-duplicates a permission code list, rejecting unknown codes.
-pub(crate) fn parse_permissions(codes: &[String]) -> Result<Vec<Permission>, ApiError> {
+pub(crate) fn parse_role_permissions(
+    role_id: &str,
+    codes: &[String],
+) -> Result<Vec<Permission>, ApiError> {
     if codes.len() > 64 || codes.iter().any(|code| code.len() > 64) {
         return Err(ApiError::invalid_field(vec![FieldError {
             field: "permissions",
@@ -437,6 +440,10 @@ pub(crate) fn parse_permissions(codes: &[String]) -> Result<Vec<Permission>, Api
         if !permissions.contains(&permission) {
             permissions.push(permission);
         }
+    }
+    // Older clients can omit newly seeded permissions when replacing the built-in role.
+    if role_id == "admin" && !permissions.contains(&Permission::RateLimitManage) {
+        permissions.push(Permission::RateLimitManage);
     }
     Ok(permissions)
 }

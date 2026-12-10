@@ -12,6 +12,7 @@
 //! roll back together.
 
 mod audit;
+mod endpoint_limit;
 
 use secrecy::SecretString;
 use time::OffsetDateTime;
