@@ -23,6 +23,22 @@ pub mod admin {
 
         include!(concat!(env!("OUT_DIR"), "/wearbase.admin.v1.rs"));
         include!(concat!(env!("OUT_DIR"), "/wearbase.admin.v1.serde.rs"));
+
+        impl std::fmt::Debug for StorageCredentials {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_struct("StorageCredentials")
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl std::fmt::Debug for SmtpCredentials {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_struct("SmtpCredentials")
+                    .finish_non_exhaustive()
+            }
+        }
     }
 }
 

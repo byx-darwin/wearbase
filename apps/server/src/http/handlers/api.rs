@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 pub use crate::routes::api::register;
 use crate::{
     domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
+    http::errors,
     proto::admin::v1,
     service::{self, AppState},
     store::SessionRecord,
@@ -47,11 +48,8 @@ fn success(data: Value) -> Response {
 )]
 fn error(err: ApiError) -> Response {
     let status = err.code().http_status();
-    let body = match err.data() {
-        Some(data) => json!({ "code": err.business_code(), "msg": err.msg(), "data": data }),
-        None => json!({ "code": err.business_code(), "msg": err.msg() }),
-    };
-    let mut response: Response = Json(body).into_response().with_status(status);
+    let mut response = errors::json(&err).into_response().with_status(status);
+    errors::mark_encoded(&mut response);
     if let Some(seconds) = err.retry_after_seconds() {
         response = response.with_header("retry-after", seconds.to_string());
     }
@@ -491,6 +489,9 @@ pub(crate) async fn list_permissions(app: Inject<AppState>, request: Request) ->
 }
 
 pub(crate) fn audit_request_id(request: &Request) -> String {
+    if let Some(id) = errors::server_request_id(request) {
+        return id.to_owned();
+    }
     if request.header("x-request-id").is_none()
         && let Some(id) = request.id()
     {
@@ -624,6 +625,60 @@ pub(crate) async fn set_step_up_policy(app: Inject<AppState>, request: Request) 
         |response| step_up_policy_json(&response),
     )
     .await
+}
+
+pub(crate) async fn dispatch_integration(
+    app: Inject<AppState>,
+    request: Request,
+    method: &str,
+) -> Response {
+    use crate::domain::audit::SensitiveOperation;
+    match SensitiveOperation::from_rpc(method) {
+        Some(SensitiveOperation::SetStorageConfig) => {
+            return audited_write(
+                &app,
+                &request,
+                SensitiveOperation::SetStorageConfig,
+                service::integration::set_storage_config,
+                |response| json!(response),
+            )
+            .await;
+        }
+        Some(SensitiveOperation::SetNotificationConfig) => {
+            return audited_write(
+                &app,
+                &request,
+                SensitiveOperation::SetNotificationConfig,
+                service::integration::set_notification_config,
+                |response| json!(response),
+            )
+            .await;
+        }
+        _ => {}
+    }
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let result = async {
+        let session = resolve_session(&app, &request).await?;
+        let principal = service::resolve_principal(&app, &session).await?;
+        macro_rules! invoke {
+            ($operation:ident, $input:ident, $write:literal $(, $family:ident)?) => {{
+                if $write {
+                    check_write_binding(&app, &request, &session)?;
+                }
+                let input: v1::$input = parse_body(&request)?;
+                let response = service::integration::$operation(&app, &principal, &session.token, &input
+                    $(, crate::domain::integration::IntegrationFamily::$family)?).await?;
+                serde_json::to_value(response).map_err(|_| ApiError::internal())
+            }};
+        }
+        service::integration::dispatch_integration!(method, invoke)
+    }.await;
+    match result {
+        Ok(value) => success(value),
+        Err(err) => error(err),
+    }
 }
 
 pub(crate) async fn list_audit_events(app: Inject<AppState>, request: Request) -> Response {

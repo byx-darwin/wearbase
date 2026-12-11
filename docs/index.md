@@ -14,6 +14,7 @@
 - [Release](./release.md) — release checklist, changelog, and distribution packaging.
 - [Deployment](./deployment.md) — PostgreSQL bootstrap, HTTPS routing, and enterprise sign-in acceptance.
 - [WearBase v0.2 安全与运营规格](./specs/wf-2026-12-10-001-spec.md) — 企业登录渠道、操作二次验证、审计与两层限流。
+- [WearBase v0.3 存储与通知规格](./specs/wf-2026-12-10-002-spec.md) — OSS/COS 测试对象读写、短信与邮件沙箱及结果查询。
 
 ## Reference
 

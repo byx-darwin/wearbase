@@ -17,6 +17,7 @@
 //! and must be protected in the same way (never exposed to scripts).
 
 use prost::Message;
+use wearbase_server_support::protobuf;
 
 use crate::{
     domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
@@ -210,6 +211,28 @@ async fn dispatch_audited(
             .await?;
             PbOutcome::ok(&response, request_id)
         }
+        SensitiveOperation::SetStorageConfig => {
+            let response = service::audit::execute(
+                state,
+                metadata,
+                operation,
+                || decode(body),
+                service::integration::set_storage_config,
+            )
+            .await?;
+            PbOutcome::ok(&response, request_id)
+        }
+        SensitiveOperation::SetNotificationConfig => {
+            let response = service::audit::execute(
+                state,
+                metadata,
+                operation,
+                || decode(body),
+                service::integration::set_notification_config,
+            )
+            .await?;
+            PbOutcome::ok(&response, request_id)
+        }
     };
     Ok(outcome)
 }
@@ -247,7 +270,7 @@ async fn principal_for(
 
 /// Decodes a request message of type `M`, mapping failures to `invalid_field`.
 fn decode<M: Message + Default>(body: &[u8]) -> Result<M, ApiError> {
-    M::decode(body).map_err(|_| {
+    protobuf::decode_body(body).map_err(|_| {
         ApiError::invalid_field(vec![FieldError {
             field: "body",
             reason: "invalid_pb",
@@ -495,8 +518,32 @@ async fn dispatch_inner(
             Ok(PbOutcome::ok(&response, request_id))
         }
 
-        _ => Err(ApiError::new(BusinessCode::NotFound)),
+        _ => dispatch_integration(state, method, body, metadata, now, request_id).await,
     }
+}
+
+async fn dispatch_integration(
+    state: &AppState,
+    method: &str,
+    body: &[u8],
+    metadata: &PbMetadata,
+    now: time::OffsetDateTime,
+    request_id: String,
+) -> Result<PbOutcome, ApiError> {
+    let session = resolve_session(state, metadata, now).await?;
+    let principal = principal_for(state, &session).await?;
+    macro_rules! invoke {
+        ($operation:ident, $input:ident, $write:literal $(, $family:ident)?) => {{
+            if $write {
+                check_write_binding(state, metadata, &session)?;
+            }
+            let input: v1::$input = decode(body)?;
+            let response = service::integration::$operation(state, &principal, &session.token, &input
+                $(, crate::domain::integration::IntegrationFamily::$family)?).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }};
+    }
+    service::integration::dispatch_integration!(method, invoke)
 }
 
 /// Converts an empty string to `None` for optional request fields.

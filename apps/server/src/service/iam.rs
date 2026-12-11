@@ -311,7 +311,7 @@ pub(crate) fn role_permissions_change<'a>(
     })
 }
 
-fn step_up_token(candidate: Option<&str>) -> &str {
+pub(super) fn step_up_token(candidate: Option<&str>) -> &str {
     candidate
         .filter(|token| {
             token.len() == 32
@@ -445,8 +445,15 @@ pub(crate) fn parse_role_permissions(
         }
     }
     // Older clients can omit newly seeded permissions when replacing the built-in role.
-    if role_id == "admin" && !permissions.contains(&Permission::RateLimitManage) {
-        permissions.push(Permission::RateLimitManage);
+    if role_id == "admin" {
+        for permission in [Permission::RateLimitManage]
+            .into_iter()
+            .chain(Permission::INTEGRATION)
+        {
+            if !permissions.contains(&permission) {
+                permissions.push(permission);
+            }
+        }
     }
     Ok(permissions)
 }

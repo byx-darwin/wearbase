@@ -19,6 +19,8 @@ const methodLabels: Record<AuditMethod, string> = {
   AUDIT_METHOD_ASSIGN_ROLE: "分配用户角色",
   AUDIT_METHOD_SET_ROLE_PERMISSIONS: "修改角色权限",
   AUDIT_METHOD_SET_STEP_UP_POLICY: "保存二次验证策略",
+  AUDIT_METHOD_SET_STORAGE_CONFIG: "保存对象存储配置",
+  AUDIT_METHOD_SET_NOTIFICATION_CONFIG: "保存通知渠道配置",
 };
 
 const outcomeLabels: Record<AuditOutcome, string> = {

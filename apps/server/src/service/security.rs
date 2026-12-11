@@ -129,8 +129,12 @@ pub async fn verify_step_up(
     request: &v1::VerifyStepUpRequest,
 ) -> Result<v1::VerifyStepUpResponse, ApiError> {
     let permissions;
-    let target = match (&request.assign_role, &request.set_role_permissions) {
-        (Some(input), None) => {
+    let target = match (
+        &request.assign_role,
+        &request.set_role_permissions,
+        &request.integration_config,
+    ) {
+        (Some(input), None, None) => {
             require(principal, Permission::UserRoleAssign)?;
             StepUpTarget::AssignRole(iam::role_assignment(
                 &input.user_id,
@@ -138,7 +142,7 @@ pub async fn verify_step_up(
                 input.expected_revision,
             )?)
         }
-        (None, Some(input)) => {
+        (None, Some(input), None) => {
             require(principal, Permission::RolePermissionWrite)?;
             permissions = iam::parse_role_permissions(&input.role_id, &input.permissions)?;
             StepUpTarget::SetRolePermissions(iam::role_permissions_change(
@@ -146,6 +150,23 @@ pub async fn verify_step_up(
                 &permissions,
                 input.expected_revision,
             )?)
+        }
+        (None, None, Some(input)) => {
+            let connection = crate::domain::integration::ManagedConnection::from_inputs(
+                input.storage_connection.as_ref(),
+                input.smtp_connection.as_ref(),
+            )?;
+            let change = crate::domain::integration::IntegrationChange::new(
+                input.provider,
+                &input.credential_ref,
+                input.expected_revision,
+                connection,
+            )?;
+            let required = [change.action.permission()];
+            require(principal, change.action.permission())?;
+            let auth = write_auth(principal, session_token, &required);
+            super::integration::prepare_config_change(state, &auth, change, connection).await?;
+            StepUpTarget::IntegrationConfig(change)
         }
         _ => return Err(invalid_field("operation", "exactly_one_required")),
     };

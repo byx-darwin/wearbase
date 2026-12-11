@@ -1,11 +1,14 @@
 //! Resolves admin quota windows and manages revisioned endpoint and user rules.
 
-use time::{Duration, OffsetDateTime};
+use std::num::NonZeroU64;
+
+use time::OffsetDateTime;
+use wearbase_server_support::rate_limit::{Bucket, Quota as CounterQuota};
 
 use super::{AppConfig, AppState, Principal, security::write_auth};
 use crate::{
     domain::{
-        ApiError, Bucket, BusinessCode, FieldError, Permission,
+        ApiError, BusinessCode, FieldError, Permission,
         quota::{ENDPOINTS, Endpoint, Quota, QuotaRule, RuleTarget},
     },
     proto::admin::v1,
@@ -83,12 +86,13 @@ fn counter_namespace(
     )
 }
 
-fn bucket(namespace: &str, quota: Quota) -> Bucket<'_> {
-    Bucket {
+fn bucket(namespace: &str, quota: Quota) -> Result<Bucket<'_>, ApiError> {
+    let window = NonZeroU64::new(u64::from(quota.window_seconds))
+        .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
+    Ok(Bucket::new(
         namespace,
-        max_requests: u64::from(quota.max_requests),
-        window: Duration::seconds(i64::from(quota.window_seconds)),
-    }
+        CounterQuota::new(u64::from(quota.max_requests), window),
+    ))
 }
 
 pub(crate) async fn check(
@@ -117,17 +121,14 @@ pub(crate) async fn check(
             )
         })
     });
+    let personal = personal
+        .as_ref()
+        .map(|(namespace, quota)| bucket(namespace, *quota))
+        .transpose()?;
     state
         .ratelimiter
-        .check_buckets(
-            bucket(&namespace, quota),
-            personal
-                .as_ref()
-                .map(|(namespace, quota)| bucket(namespace, *quota)),
-            now,
-        )
-        .await?
-        .check()
+        .check_buckets(bucket(&namespace, quota)?, personal, now)
+        .await
 }
 
 pub(crate) async fn list_rules(

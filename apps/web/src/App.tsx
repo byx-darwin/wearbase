@@ -8,6 +8,7 @@ import { ApplicationStatus } from "./pages/ApplicationStatus";
 import { AuditEvents } from "./pages/AuditEvents";
 import { Apply } from "./pages/Apply";
 import { EnterpriseCallback } from "./pages/EnterpriseCallback";
+import { Integrations } from "./pages/Integrations";
 import { Login } from "./pages/Login";
 import { Permissions } from "./pages/Permissions";
 import { Review } from "./pages/Review";
@@ -57,6 +58,8 @@ export default function App() {
         }
       >
         <Route index element={<AdminHome />} />
+        <Route path="storage" element={<Integrations key="storage" section="storage" />} />
+        <Route path="notifications" element={<Integrations key="notification" section="notification" />} />
         <Route
           path="users"
           element={

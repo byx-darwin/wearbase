@@ -9,6 +9,7 @@
 pub(crate) mod audit;
 mod confirmation;
 mod enterprise;
+pub(crate) mod integration;
 pub(crate) mod quota;
 mod ratelimit;
 pub(crate) mod step_up;
@@ -22,7 +23,6 @@ pub use enterprise::{
     DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerification,
     IdentityVerifier, MockEnterpriseProvider, NoopIdentityVerifier, WecomIdentityVerifier,
 };
-pub(crate) use ratelimit::Bucket;
 pub use ratelimit::RateLimiter;
 use serde::Serialize;
 pub use totp::{TotpSecret, TotpVerifier, VerifyOutcome};
@@ -50,9 +50,33 @@ pub enum Permission {
     AuditRead,
     /// Read and manage request rate limit rules.
     RateLimitManage,
+    /// 配置测试对象存储。
+    StorageConfigure,
+    /// 执行对象存储测试。
+    StorageTest,
+    /// 查看对象存储测试结果。
+    StorageRead,
+    /// 配置通知沙箱。
+    NotificationConfigure,
+    /// 管理通知模板。
+    NotificationTemplate,
+    /// 执行通知沙箱测试。
+    NotificationTest,
+    /// 查看通知测试结果。
+    NotificationRead,
 }
 
 impl Permission {
+    pub(crate) const INTEGRATION: [Self; 7] = [
+        Self::StorageConfigure,
+        Self::StorageTest,
+        Self::StorageRead,
+        Self::NotificationConfigure,
+        Self::NotificationTemplate,
+        Self::NotificationTest,
+        Self::NotificationRead,
+    ];
+
     /// The wire code for this permission, e.g. `user:read`.
     #[must_use]
     pub fn code(self) -> &'static str {
@@ -66,6 +90,13 @@ impl Permission {
             Self::SecurityPolicyManage => "security:policy:manage",
             Self::AuditRead => "audit:read",
             Self::RateLimitManage => "rate-limit:manage",
+            Self::StorageConfigure => "storage:configure",
+            Self::StorageTest => "storage:test",
+            Self::StorageRead => "storage:read",
+            Self::NotificationConfigure => "notification:configure",
+            Self::NotificationTemplate => "notification:template",
+            Self::NotificationTest => "notification:test",
+            Self::NotificationRead => "notification:read",
         }
     }
 
@@ -82,6 +113,13 @@ impl Permission {
             Self::SecurityPolicyManage => "管理二次验证策略",
             Self::AuditRead => "读取审计记录",
             Self::RateLimitManage => "管理限流配置",
+            Self::StorageConfigure => "配置测试对象存储",
+            Self::StorageTest => "执行对象存储测试",
+            Self::StorageRead => "查看对象存储测试结果",
+            Self::NotificationConfigure => "配置通知沙箱",
+            Self::NotificationTemplate => "管理通知模板",
+            Self::NotificationTest => "执行通知沙箱测试",
+            Self::NotificationRead => "查看通知测试结果",
         }
     }
 
@@ -102,13 +140,20 @@ impl Permission {
             "security:policy:manage" => Some(Self::SecurityPolicyManage),
             "audit:read" => Some(Self::AuditRead),
             "rate-limit:manage" => Some(Self::RateLimitManage),
+            "storage:configure" => Some(Self::StorageConfigure),
+            "storage:test" => Some(Self::StorageTest),
+            "storage:read" => Some(Self::StorageRead),
+            "notification:configure" => Some(Self::NotificationConfigure),
+            "notification:template" => Some(Self::NotificationTemplate),
+            "notification:test" => Some(Self::NotificationTest),
+            "notification:read" => Some(Self::NotificationRead),
             _ => None,
         }
     }
 
     /// Every known permission, in display order.
     #[must_use]
-    pub fn all() -> [Self; 9] {
+    pub fn all() -> [Self; 16] {
         [
             Self::UserRead,
             Self::RoleRead,
@@ -119,6 +164,13 @@ impl Permission {
             Self::SecurityPolicyManage,
             Self::AuditRead,
             Self::RateLimitManage,
+            Self::StorageConfigure,
+            Self::StorageTest,
+            Self::StorageRead,
+            Self::NotificationConfigure,
+            Self::NotificationTemplate,
+            Self::NotificationTest,
+            Self::NotificationRead,
         ]
     }
 }

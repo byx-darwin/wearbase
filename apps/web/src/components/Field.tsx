@@ -21,7 +21,7 @@ export function Field({ label, htmlFor, error, hint, required, children }: Field
         ) : null}
       </label>
       {children}
-      {hint && !error ? <span className="field__hint">{hint}</span> : null}
+      {hint && !error ? <span className="field__hint" id={`${htmlFor}-hint`}>{hint}</span> : null}
       {error ? (
         <span className="field__error" role="alert">
           {error}

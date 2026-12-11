@@ -84,10 +84,12 @@ class AdminApiTest(unittest.TestCase):
                 self.server.kill()
                 self.server.wait()
 
-    def request(self, method, route, body=None, headers=None):
+    def request(self, method, route, body=None, headers=None, *, chunked=False):
         connection = http.client.HTTPConnection(*self.address, timeout=8)
         self.addCleanup(connection.close)
-        payload = None if body is None else json.dumps(body)
+        payload = body if body is None or isinstance(body, bytes) else json.dumps(body)
+        if chunked:
+            payload = iter((payload,))
         connection.request(method, route, body=payload, headers=headers or {})
         response = connection.getresponse()
         raw = response.read()
@@ -125,6 +127,46 @@ class AdminApiTest(unittest.TestCase):
         )
         self.assertEqual(verified["code"], 200, verified)
         return verified["data"], self.cookies_of(response)
+
+    def test_should_return_json_envelope_for_routing_errors(self):
+        self.start_server()
+        prefix = "/api/admin/v1/AuthService/"
+        supplied = "client-routing-marker"
+        for method, route, status in (
+            ("POST", prefix + "NoSuchMethod", 404),
+            ("GET", prefix + "StartLogin", 405),
+        ):
+            with self.subTest(method=method, status=status):
+                response, error = self.request(method, route, headers={"X-Request-Id": supplied})
+                self.assertEqual(response.status, status)
+                self.assertEqual(error, {"code": 40401, "msg": "not_found"})
+                if status == 405:
+                    self.assertEqual(response.getheader("Allow"), "POST")
+                request_id = response.getheader("X-Request-Id")
+                self.assertTrue(request_id)
+                self.assertNotEqual(request_id, supplied)
+
+    def test_should_limit_json_request_bodies_to_two_mib(self):
+        self.start_server()
+        route = "/api/admin/v1/AuthService/StartLogin"
+        headers = {"Content-Type": "application/json"}
+        body = b'{"purpose":"APPLY"}'.ljust(2 * 1024 * 1024)
+        response, result = self.request("POST", route, body, headers)
+        self.assertEqual(response.status, 200, result)
+
+        expect_headers = {**headers, "Content-Length": str(len(body) + 1), "Expect": "100-continue"}
+        for request_body, request_headers, chunked in (
+            (None, expect_headers, False),
+            (body + b" ", headers, True),
+        ):
+            with self.subTest(chunked=chunked):
+                response, error = self.request("POST", route, request_body, request_headers, chunked=chunked)
+                self.assertEqual(response.status, 413, error)
+                self.assertEqual(error, {
+                    "code": 40001, "msg": "invalid_field",
+                    "data": {"fields": [{"field": "body", "reason": "too_large"}]},
+                })
+                self.assertTrue(response.getheader("X-Request-Id"))
 
     def test_should_allow_correcting_display_name_without_spending_proof(self):
         self.start_server()

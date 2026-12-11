@@ -1,7 +1,7 @@
 // 只读的共享 IDL 解析与契约断言辅助（package wearbase.admin.v1）。
 //
 // Web 运行路径使用 HTTP/JSON（ProtoJSON lowerCamelCase）映射，唯一契约源是
-// `proto/wearbase/admin/v1/{identity,iam}.proto`。本模块只解析 IDL 供契约测试断言
+// `proto/wearbase/admin/v1/{identity,iam,integrations}.proto`。本模块只解析 IDL 供契约测试断言
 // 服务/RPC/消息/枚举与错误详情，不生成、不覆写任何派生类型。派生类型由契约/Rust
 // 唯一写入的 `apps/web/src/generated/`（生成器 `proto/gen-web-types.mjs`）提供，
 // Web 直接消费，不手写 DTO、不维护自有派生。
@@ -9,7 +9,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-const PROTO_FILES = ["identity.proto", "iam.proto"];
+const PROTO_FILES = ["identity.proto", "iam.proto", "integrations.proto"];
 
 function moduleDir(): string {
   // import.meta.url 指向本文件位置；向上逐级寻找仓库根（同时含 proto/ 与 apps/）。

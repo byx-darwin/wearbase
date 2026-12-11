@@ -66,3 +66,47 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 1. 通过 HTTPS 直接打开 `/login` 和 `/login/callback`，确认浏览器加载 Web 页面。访问 `/api/version`，核对返回的服务端版本与发布包一致。
 2. 用配置的企微测试应用扫码，确认回到同一 HTTPS 域名。首位管理员完成 TOTP 绑定后进入后台，下次扫码进入日常验证码校验。
 3. 用另一企微成员发起申请，管理员按编号批准并授予只读角色。确认普通用户可完成首次绑定、访问已授权页面并正常退出。
+
+## v0.3 存储与通知测试环境
+
+在隔离测试部署中设置 `APP_ENV=staging`、`STORE_DRIVER=sql`，并先运行数据库迁移。使用部署环境管理连接时，在 `WEARBASE_INTEGRATION_PROFILES` 的 JSON 数组登记测试资源的非密钥配置。每项的 `credentialRef` 以小写字母或数字开头，其余字符可用小写字母、数字和下划线，最长 48 字符。后台选择配置时使用这个引用。
+
+| `provider` | 该项需要的字段 |
+| --- | --- |
+| `OSS` | `credentialRef`、`region`、`bucket`、`objectPrefix` |
+| `COS` | `credentialRef`、`region`、`bucket`（含 APPID 后缀）、`objectPrefix` |
+| `ALIYUN_SMS` | `credentialRef`、`region`、`signName`（实际签名文本）、`allowedTestNumbers` |
+| `TENCENT_SMS` | `credentialRef`、`region`、`signName`、`sdkAppId`、`allowedTestNumbers` |
+| `SMTP` | `credentialRef`、`smtpHost`、`smtpPort`、`sender`、`allowedTestEmails` 和可选 `senderName` |
+
+例如 OSS 项使用 `credentialRef` 值 `oss_test`，部署时通过服务的受限运行环境注入 `WEARBASE_INTEGRATION_OSS_TEST_ACCESS_KEY_ID`、`WEARBASE_INTEGRATION_OSS_TEST_SECRET_ACCESS_KEY`，临时凭据还需 `WEARBASE_INTEGRATION_OSS_TEST_SESSION_TOKEN`。COS 和短信通道将变量名中的 `OSS_TEST` 替换成对应引用的大写形式。部署管理的 SMTP 使用下文列出的账号和密码变量。为测试部署单独准备凭据与资源。集成配置可用于 `staging`、`testing`、`local` 或 `development` 环境。自动化夹具通过 `APP_ENV=testing` 和 `WEARBASE_INTEGRATION_FIXTURES=true` 启用，夹具与真云配置互斥。
+
+### OSS 与 COS
+
+在 WearBase 测试后台打开「对象存储」，选择 OSS 或 COS。在「配置方式」选择「控制台配置」，填写地域、完整 Bucket 名、非空测试前缀及该前缀专用的 AccessKey。COS 的地域形如 `ap-guangzhou`，Bucket 名需要带 APPID 后缀。临时凭据可填写对应的 SessionToken。首次保存需要完整的密钥对，之后保留密钥或填写新的一对。保存通过既有逐笔 TOTP，配置立即生效。配置详情仅显示地域、Bucket 和前缀。
+
+服务端使用部署中已有的 `APP_KEY` 加密后台录入的连接数据。在预发布服务器启用此功能前先应用新版本数据库迁移，并确保各实例使用同一持久化应用密钥。已经由部署环境管理的凭据可继续在后台选择。
+
+
+1. 分别登记测试负责人、区域及私有 Bucket 内的非空 `objectPrefix`。给 WearBase 凭据授予该前缀的对象读取和写入权限，并在测试资源上设置前缀范围的生命周期清理。测试对象上限为 64 KiB。对象键相对于该前缀填写，使用英文、数字、点、下划线、连字符及分隔路径段的斜线。 [OSS 前缀权限](https://www.alibabacloud.com/help/zh/oss/user-guide/access-control-base-on-ram-policy) · [COS 最小权限](https://cloud.tencent.com/document/product/436/38618)
+2. 用有权限的后台账号分别保存两家的连接，保存时完成逐笔 TOTP。为每次验收使用新的测试对象键，防止覆盖先前的验收对象。每家分别写入与读回同一份测试内容，对照内容并记录两项操作的记录 ID。
+
+### 阿里云与腾讯云国内短信
+
+1. 在两家短信控制台登记与业务主体匹配的实名资质、已生效的签名和审核通过的模板。阿里云测试手机号按控制台流程绑定。腾讯云创建独立短信应用并记录 SDK AppID。 [阿里云测试短信](https://help.aliyun.com/zh/sms/user-guide/send-test-messages-1/) · [腾讯云国内短信](https://cloud.tencent.com/document/product/382/37745)
+2. 在预发布运行环境登记各自的测试凭据和 `allowedTestNumbers` 列表，使用已授权的中国大陆内部测试号码。阿里云凭据需要 `dysms:SendSms` 与 `dysms:QuerySendDetails`。腾讯云凭据需要 `sms:SendSms` 与 `sms:PullSmsSendStatusByPhoneNumber`。腾讯云这两个操作在 CAM 中为操作级，可进一步限制调用来源 IP。 [阿里云下发查询](https://help.aliyun.com/zh/sms/developer-reference/api-dysmsapi-2017-05-25-querysenddetails) · [腾讯云操作授权](https://cloud.tencent.com/document/product/598/85395)
+3. 在 WearBase 通知渠道分别选择阿里云或腾讯云。保存模板时填写云模板编号，正文为审核版预览副本。阿里云变量名对应云模板的变量。腾讯云按定义顺序填入模板位置。试发一次只提交一个白名单号码，实际手机会收到短信。用返回的记录 ID 查询运营商回执。发送响应不明确时保留待确认状态，避免自动补发。 [阿里云发送接口](https://help.aliyun.com/zh/sms/developer-reference/api-dysmsapi-2017-05-25-sendsms) · [腾讯云发送接口](https://cloud.tencent.com/document/product/382/55981)
+
+### SMTP 邮件
+
+先应用数据库迁移，并确保预发布各实例共用同一持久化 `APP_KEY`。从旧版升级时，从运行环境移除 `AMAZON_SES` 配置。邮件历史记录可按原记录 ID 查询。
+
+1. 在 WearBase 打开「通知渠道 → SMTP 邮件 → 控制台配置」。填写 SMTP 主机、隐式 TLS 端口（通常为 465）、发件邮箱、可选的发件人名称、SMTP 账号与密码，以及测试收件白名单。SMTP 握手会校验主机证书。 [隐式 TLS 邮件提交](https://www.rfc-editor.org/rfc/rfc8314.html#section-3.3)
+2. 通过逐笔 TOTP 保存。服务端用 `APP_KEY` 加密保存连接，配置即时生效。只修改发件资料或白名单时，可将账号和密码同时留空以保留凭据。更换 SMTP 主机或端口时，重新填写完整账号和密码。
+3. 保存邮件模板并预览后，向白名单内单个收件邮箱试发。结果 `ACCEPTED` 表示 SMTP 服务器已接收，可在授权测试邮箱核验收件。服务端明确拒绝会显示失败。连接中断等不明确情况会保留待确认，避免自动重发。 [SMTP 接收与投递责任](https://www.rfc-editor.org/rfc/rfc5321.html#section-6.1)
+
+已有部署管理的 SMTP 凭据可通过「部署登记的凭据引用」选择。若引用为 `smtp_test`，运行环境使用 `WEARBASE_INTEGRATION_SMTP_TEST_SMTP_USERNAME` 和 `WEARBASE_INTEGRATION_SMTP_TEST_SMTP_PASSWORD` 提供账号和密码。
+
+模板变量写作 `{{name}}`。变量名以英文字母或下划线开头，后续可用英文字母、数字和下划线，最长 48 字符。HTML 正文只允许在普通文本节点插入变量，例如 `<p>{{name}}</p>`。标签、属性、注释和脚本、样式、标题等特殊文本区使用静态内容。
+
+PostgreSQL 测试部署应运行 Laravel 的 `schedule:work` 或每分钟执行 `schedule:run`。存储结果和通知结果默认各保留 90 天，可分别设置 `STORAGE_RESULT_RETENTION_DAYS` 和 `NOTIFICATION_RESULT_RETENTION_DAYS`，取值为 1 至 365。调度任务每天清理过期结果，也可单独执行 `./wearbase-server integration-results:prune`。对象数据的清理由测试 Bucket 的前缀生命周期规则处理。

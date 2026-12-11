@@ -47,6 +47,18 @@ describe("IDL-derived client types (method + message granularity)", () => {
         "SetRolePermissionsResponse",
       ],
       ["IamService", "AssignRole", "AssignRoleRequest", "AssignRoleResponse"],
+      ["StorageService", "GetProviderConfig", "GetIntegrationConfigRequest", "IntegrationConfig"],
+      ["StorageService", "SetProviderConfig", "SetIntegrationConfigRequest", "IntegrationConfig"],
+      ["StorageService", "PutTestObject", "PutTestObjectRequest", "TestObjectResponse"],
+      ["StorageService", "GetTestObject", "GetTestObjectRequest", "TestObjectResponse"],
+      ["StorageService", "GetResult", "GetIntegrationResultRequest", "IntegrationResult"],
+      ["NotificationService", "GetChannelConfig", "GetIntegrationConfigRequest", "IntegrationConfig"],
+      ["NotificationService", "SetChannelConfig", "SetIntegrationConfigRequest", "IntegrationConfig"],
+      ["NotificationService", "ListTemplates", "ListNotificationTemplatesRequest", "ListNotificationTemplatesResponse"],
+      ["NotificationService", "SaveTemplate", "SaveNotificationTemplateRequest", "IntegrationTemplate"],
+      ["NotificationService", "PreviewTemplate", "PreviewNotificationRequest", "NotificationPreview"],
+      ["NotificationService", "SendTest", "SendTestNotificationRequest", "IntegrationResult"],
+      ["NotificationService", "GetResult", "GetIntegrationResultRequest", "IntegrationResult"],
     ] as const;
 
     for (const [service, method, request, response] of consumed) {

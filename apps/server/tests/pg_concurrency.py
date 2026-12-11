@@ -23,7 +23,9 @@ then the HTTP/PB parity scenarios against the same candidate binary:
 * the same 40901/40902/50301 scenarios driven through both the HTTP/JSON and
   the protobuf entry points, checking the full diff (40901), the absence of
   confirmation details (40902/50301), and that business data, revisions, and
-  pending confirmations were not changed by the failed write.
+  pending confirmations were not changed by the failed write;
+* console-managed OSS and COS writes bound to TOTP grants across transports,
+  encrypted PostgreSQL persistence, and mock cloud operations after restart.
 
 Environment:
     WEARBASE_TEST_PG_ADMIN_URL  admin connection to an empty maintenance DB
@@ -86,6 +88,13 @@ ADMIN_PERMISSIONS = [
     "security:policy:manage",
     "audit:read",
     "rate-limit:manage",
+    "storage:configure",
+    "storage:test",
+    "storage:read",
+    "notification:configure",
+    "notification:template",
+    "notification:test",
+    "notification:read",
 ]
 MAINTENANCE_DATABASES = {"postgres", "template1"}
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
@@ -444,7 +453,8 @@ def seed(database, *, protect_role_permissions=False):
         TRUNCATE access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
                  admin_sessions, admin_confirmations, admin_audit_events,
-                 admin_endpoint_limits, admin_personal_limits;
+                 admin_endpoint_limits, admin_personal_limits, admin_integration_configs,
+                 admin_notification_templates, admin_integration_results;
         UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
             required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
@@ -454,7 +464,10 @@ def seed(database, *, protect_role_permissions=False):
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
             ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
             ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录'),
-            ('rate-limit:manage', '管理限流规则');
+            ('rate-limit:manage', '管理限流规则'), ('storage:configure', '配置测试对象存储'),
+            ('storage:test', '执行对象存储测试'), ('storage:read', '查看对象存储测试结果'),
+            ('notification:configure', '配置通知沙箱'), ('notification:template', '管理通知模板'),
+            ('notification:test', '执行通知沙箱测试'), ('notification:read', '查看通知测试结果');
         INSERT INTO role_permissions (role_id, permission_code)
             SELECT 'admin', code FROM permissions;
         INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
@@ -646,6 +659,27 @@ def verify_step_up_request(operation, code, headers=None, *, pb=False):
                       tag_varint(3, int(operation["expectedRevision"]))])
     return pb_request("/pb/admin/v1/SecurityService/VerifyStepUp",
                       message([tag_bytes(1, code.encode()), tag_bytes(2, target)]), headers)
+
+
+def pb_managed_storage_draft(draft, provider, connection_field):
+    connection = draft["storageConnection"]
+    credentials = connection["credentials"]
+    connection_wire = message([
+        tag_bytes(1, connection["region"].encode()),
+        tag_bytes(2, connection["bucket"].encode()),
+        tag_bytes(3, connection["objectPrefix"].encode()),
+        tag_bytes(4, message([
+            tag_bytes(1, credentials["accessKeyId"].encode()),
+            tag_bytes(2, credentials["secretAccessKey"].encode()),
+            tag_bytes(3, credentials["sessionToken"].encode()),
+        ])),
+    ])
+    return message([
+        tag_varint(1, provider),
+        tag_bytes(2, draft["credentialRef"].encode()),
+        tag_varint(3, int(draft["expectedRevision"])),
+        tag_bytes(connection_field, connection_wire),
+    ])
 
 
 def cookies_of(response):
@@ -900,8 +934,11 @@ class PgBootstrapTest(unittest.TestCase):
         self.assertEqual(fetch(self.database.dsn,
             "SELECT operation || ':' || required || ':' || ttl_seconds "
             "FROM admin_step_up_policies ORDER BY operation;"),
-            "ASSIGN_ROLE:true:120\nSET_ROLE_PERMISSIONS:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "4")
+            "ASSIGN_ROLE:true:120\nSET_ALIYUN_SMS_CONFIG:true:120\nSET_AMAZON_SES_CONFIG:true:120\n"
+            "SET_AWS_SMS_CONFIG:true:120\n"
+            "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120\n"
+            "SET_SMTP_CONFIG:true:120\nSET_TENCENT_SMS_CONFIG:true:120")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "5")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -1099,6 +1136,363 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def test_should_persist_smtp_relay_acceptance_separately(self):
+        overrides = {
+            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
+            "WEARBASE_INTEGRATION_FIXTURES": "true",
+        }
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+
+        def rpc(method, fields, status=200):
+            response, raw = http_request("POST", f"/api/admin/v1/NotificationService/{method}", fields, address=address)
+            self.assertEqual(response.status, status, method)
+            self.assertNotIn("smtp-db-fixture", raw.decode())
+            return envelope(raw).get("data")
+
+        settings = {
+            "host": "smtp.example.test", "port": 465, "sender": "mailer@example.test",
+            "allowedTestEmails": ["success@smtp.example.test"],
+        }
+        draft = {"provider": "SMTP", "credentialRef": "console-managed", "expectedRevision": "0"}
+        replacement = {"settings": settings, "credentials": {
+            "username": "smtp-db-fixture-user", "password": "smtp-db-fixture-password",
+        }}
+        config = rpc("SetChannelConfig", {**draft, "smtpConnection": replacement})
+        self.assertEqual(config["managedSmtp"], settings)
+        where = " FROM admin_integration_configs WHERE provider = 7"
+        sealed = fetch(self.database.dsn, "SELECT managed_smtp_ciphertext" + where)
+        self.assertTrue(sealed)
+        self.assertNotIn("smtp-db-fixture", sealed)
+
+        self.stop_quota_process(process)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+        config = rpc("GetChannelConfig", {"provider": "SMTP"})
+        self.assertEqual(config["managedSmtp"], settings)
+
+        draft["expectedRevision"] = "1"
+        rpc("SetChannelConfig", {**draft, "smtpConnection": {
+            "settings": {**settings, "port": 2465},
+        }}, 400)
+        pb_settings = b"".join((
+            tag_bytes(1, settings["host"].encode()), tag_varint(2, settings["port"]),
+            tag_bytes(3, settings["sender"].encode()), tag_bytes(4, b"WearBase"),
+            tag_bytes(5, settings["allowedTestEmails"][0].encode()),
+        ))
+        response, body = pb_request("/pb/admin/v1/NotificationService/SetChannelConfig",
+                                    tag_varint(1, 7) + tag_bytes(2, b"console-managed") + tag_varint(3, 1)
+                                    + tag_bytes(6, tag_bytes(1, pb_settings)), address=address)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(first_varint(parse(body), 3), 2)
+        self.assertNotIn(b"smtp-db-fixture", body)
+        self.assertEqual(rpc("GetChannelConfig", {"provider": "SMTP"})["managedSmtp"]["senderName"], "WearBase")
+
+        rpc("SaveTemplate", {"expectedRevision": "0", "template": {
+            "provider": "SMTP", "templateId": "smtp-preview", "subject": "Hello {{name}}",
+            "text": "Hello {{name}}", "html": "<p>Hello {{name}}</p>", "variables": ["name"],
+        }})
+        target = "success@smtp.example.test"
+        rpc("SendTest", {"provider": "SMTP", "templateId": "smtp-preview",
+                         "variables": {"name": "WearBase"}, "target": "outside@example.test"}, 400)
+        result = rpc("SendTest", {"provider": "SMTP", "templateId": "smtp-preview",
+                                "variables": {"name": "WearBase"}, "target": target})
+        self.assertEqual(result["status"], "ACCEPTED")
+        self.assertNotIn(target, json.dumps(result))
+        record = sql_literal(result["recordId"])
+        self.assertEqual(fetch(self.database.dsn, f"SELECT status FROM admin_integration_results WHERE id = {record};"), "ACCEPTED")
+        response, body = pb_request("/pb/admin/v1/NotificationService/GetResult",
+                                    tag_bytes(1, result["recordId"].encode()), address=address)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(first_str(parse(body), 4), "ACCEPTED")
+        self.assertNotIn(target.encode(), body)
+
+    def test_should_clear_domestic_sms_number_after_final_receipt(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, WEARBASE_INTEGRATION_FIXTURES="true")
+        self.addCleanup(self.stop_quota_process, process)
+
+        def rpc(method, fields, expected=200):
+            response, raw = http_request("POST", f"/api/admin/v1/NotificationService/{method}", fields, address=address)
+            self.assertEqual(response.status, expected, method)
+            return envelope(raw)
+
+        for provider, template_id, number, terminal in (
+            ("ALIYUN_SMS", "SMS_123456", "13800000000", "SUCCEEDED"),
+            ("TENCENT_SMS", "123456", "+8613900000000", "FAILED"),
+        ):
+            with self.subTest(provider=provider):
+                rpc("SetChannelConfig", {"provider": provider, "credentialRef": "fixture", "expectedRevision": "0"})
+                rpc("SaveTemplate", {"expectedRevision": "0", "template": {
+                    "provider": provider, "templateId": "test", "providerTemplateId": template_id,
+                    "text": "验证码 {{code}}", "variables": ["code"],
+                }})
+                request = {"provider": provider, "templateId": "test", "variables": {"code": "123456"}}
+                blocked = rpc("SendTest", {**request, "target": "+8613700000000"}, 400)
+                self.assertEqual(blocked["code"], 40001)
+                result = rpc("SendTest", {**request, "target": number})["data"]
+                self.assertEqual(result["status"], "PENDING")
+                self.assertNotIn(number.removeprefix("+86"), json.dumps(result))
+                record = sql_literal(result["recordId"])
+                where = f" FROM admin_integration_results WHERE id = {record};"
+                self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NOT NULL)" + where), "t")
+                self.assertEqual(fetch(self.database.dsn, "SELECT (target LIKE '%" + number.removeprefix("+86") + "%')" + where), "f")
+                resolved = rpc("GetResult", {"recordId": result["recordId"]})["data"]
+                self.assertEqual(resolved["status"], terminal)
+                self.assertNotIn(number.removeprefix("+86"), json.dumps(resolved))
+                self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NULL)" + where), "t")
+
+    def test_should_persist_console_managed_storage_across_restart(self):
+        run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true "
+                 "WHERE operation IN ('SET_OSS_CONFIG', 'SET_COS_CONFIG');")
+        overrides = {
+            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
+            "WEARBASE_INTEGRATION_FIXTURES": "true",
+        }
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+        headers, secret = self._bind_step_up_admin(address)
+        instant = time.time()
+        json_base = "/api/admin/v1/"
+        pb_base = "/pb/admin/v1/"
+        set_config = "StorageService/SetProviderConfig"
+        get_config = "StorageService/GetProviderConfig"
+        providers = (
+            ("OSS", 1, "cn-shenzhen", "console-oss-test"),
+            ("COS", 2, "ap-beijing", "console-cos-test-1250000000"),
+        )
+        metadata = {}
+        credential_values = {}
+
+        def assert_hidden(raw):
+            self.assertFalse(any(value in raw for values in credential_values.values() for value in values),
+                             "response exposed credential material")
+
+        def rpc(method, payload, *, auth=None, status=200):
+            response, raw = http_request("POST", json_base + method, payload, auth, address=address)
+            assert_hidden(raw)
+            self.assertEqual(response.status, status, method)
+            return envelope(raw)
+
+        def pb_rpc(method, payload, *, auth=None):
+            response, raw = pb_request(pb_base + method, payload, auth, address=address)
+            assert_hidden(raw)
+            self.assertEqual(response.status, 200, method)
+            return parse(raw)
+
+        def assert_json_config(config, provider):
+            self.assertEqual(config["provider"], provider)
+            self.assertEqual(config["credentialRef"], "console-managed")
+            self.assertEqual(config["revision"], "1")
+            self.assertTrue(config["managedStorageAllowed"])
+            self.assertTrue(config["managedStorage"] == metadata[provider],
+                            f"{provider} returned unexpected managed metadata")
+
+        def assert_pb_config(fields, provider, wire_provider):
+            self.assertEqual(first_varint(fields, 1), wire_provider)
+            self.assertEqual(first_str(fields, 2), "console-managed")
+            self.assertEqual(first_varint(fields, 3), 1)
+            self.assertEqual(first_varint(fields, 6), 1)
+            public = sorted(parse(first_bytes(fields, 5) or b""))
+            self.assertTrue(public == [
+                (field, 2, metadata[provider][name].encode())
+                for field, name in ((1, "region"), (2, "bucket"), (3, "objectPrefix"))
+            ], f"{provider} returned unexpected PB metadata")
+
+        for provider, wire_provider, region, bucket in providers:
+            metadata[provider] = {"region": region, "bucket": bucket, "objectPrefix": "console-test/"}
+            credentials = {
+                "accessKeyId": secrets.token_hex(16),
+                "secretAccessKey": secrets.token_hex(24),
+                "sessionToken": secrets.token_hex(24),
+            }
+            credential_values[provider] = [value.encode() for value in credentials.values()]
+            draft = {"provider": provider, "credentialRef": "console-managed", "expectedRevision": "0",
+                     "storageConnection": {**metadata[provider], "credentials": credentials}}
+
+            rejected = rpc(set_config, draft, auth=headers, status=403)
+            self.assertEqual(rejected["code"], 40303)
+
+            if provider == "OSS":
+                code = totp_code(secret, instant)
+                verified = rpc("SecurityService/VerifyStepUp", {"integrationConfig": draft, "code": code}, auth=headers)
+                grant = verified["data"]["stepUpToken"]
+            else:
+                # Enrolment consumed the previous step and OSS consumed the current step.
+                code = totp_code(secret, instant + 30)
+                verified = pb_rpc("SecurityService/VerifyStepUp", message([
+                    tag_bytes(1, code.encode()),
+                    tag_bytes(4, pb_managed_storage_draft(draft, wire_provider, 4)),
+                ]), auth=headers)
+                grant = first_str(verified, 1)
+            self.assertTrue(grant)
+
+            altered_key = secrets.token_hex(24)
+            credential_values[provider].append(altered_key.encode())
+            altered = {**draft, "stepUpToken": grant, "storageConnection": {
+                **draft["storageConnection"], "credentials": {**credentials, "secretAccessKey": altered_key},
+            }}
+            rejected = rpc(set_config, altered, auth=headers, status=403)
+            self.assertEqual(rejected["code"], 40303)
+
+            if provider == "OSS":
+                payload = pb_managed_storage_draft(draft, wire_provider, 5) + tag_bytes(4, grant.encode())
+                assert_pb_config(pb_rpc(set_config, payload, auth=headers), provider, wire_provider)
+            else:
+                saved = rpc(set_config, {**draft, "stepUpToken": grant}, auth=headers)
+                assert_json_config(saved["data"], provider)
+
+            sealed = fetch(self.database.dsn, "SELECT managed_storage_ciphertext "
+                           f"FROM admin_integration_configs WHERE provider = {wire_provider};").encode()
+            self.assertTrue(sealed, f"{provider} is missing persisted ciphertext")
+            public_and_private = credential_values[provider] + [value.encode() for value in metadata[provider].values()]
+            self.assertFalse(any(value in sealed for value in public_and_private),
+                             f"{provider} stored plaintext connection data")
+            decoded = base64.b64decode(sealed, validate=True)
+            payload = json.loads(decoded)
+            self.assertTrue(payload.get("iv") and payload.get("value") and (payload.get("mac") or payload.get("tag")),
+                            f"{provider} is missing the authenticated Laravel payload")
+            ciphertext = base64.b64decode(payload["value"], validate=True)
+            self.assertFalse(any(value in decoded or value in ciphertext for value in public_and_private),
+                             f"{provider} stored connection data in base64 without encryption")
+
+        self.stop_quota_process(process)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+
+        object_contents = {provider: base64.b64encode(provider.encode()).decode() for provider, *_ in providers}
+        for provider, wire_provider, _, _ in providers:
+            config = rpc(get_config, {"provider": provider})
+            assert_json_config(config["data"], provider)
+            assert_pb_config(pb_rpc(get_config, tag_varint(1, wire_provider)), provider, wire_provider)
+
+            written = rpc("StorageService/PutTestObject", {
+                "provider": provider, "objectKey": "after-restart", "content": object_contents[provider],
+            })
+            self.assertEqual(written["data"]["result"]["status"], "SUCCEEDED")
+
+        for provider, _, _, _ in providers:
+            result = rpc("StorageService/GetTestObject", {"provider": provider, "objectKey": "after-restart"})["data"]
+            self.assertEqual(result["result"]["status"], "SUCCEEDED")
+            self.assertEqual(result["content"], object_contents[provider])
+
+    def test_should_store_and_prune_integration_results_independently(self):
+        overrides = {
+            "WEARBASE_INTEGRATION_FIXTURES": "true",
+            "STORAGE_RESULT_RETENTION_DAYS": "1",
+        }
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.terminate)
+
+        def rpc(method, payload, expected=200):
+            response, raw = http_request("POST", f"/api/admin/v1/{method}", payload, address=address)
+            self.assertEqual(response.status, expected, raw)
+            return response, envelope(raw).get("data")
+
+        run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true WHERE operation = 'SET_OSS_CONFIG';")
+        oss = {"provider": "OSS", "credentialRef": "fixture", "expectedRevision": "0"}
+        rpc("StorageService/SetProviderConfig", oss, 403)
+        headers, secret = self._bind_step_up_admin(address)
+        response, raw = http_request("POST", "/api/admin/v1/SecurityService/VerifyStepUp", {
+            "integrationConfig": oss, "code": totp_code(secret, time.time()),
+        }, headers, address=address)
+        self.assertEqual(response.status, 200, raw)
+        token = envelope(raw)["data"]["stepUpToken"]
+        response, raw = pb_request("/pb/admin/v1/StorageService/SetProviderConfig", message([
+            tag_varint(1, 1), tag_bytes(2, b"fixture"), tag_bytes(4, token.encode()),
+        ]), headers, address=address)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(first_varint(parse(raw), 3), 1)
+        _, audited = rpc("AuditService/ListEvents", {"requestId": response.getheader("X-Request-Id")})
+        self.assertEqual(audited["items"][0]["method"], "AUDIT_METHOD_SET_STORAGE_CONFIG")
+        _, config = rpc("StorageService/SetProviderConfig", {
+            "provider": "COS", "credentialRef": "fixture", "expectedRevision": "0",
+        })
+        self.assertEqual(config["revision"], "1")
+        _, config = rpc("NotificationService/SetChannelConfig", {
+            "provider": "AWS_SMS", "credentialRef": "fixture", "expectedRevision": "0",
+        })
+        self.assertEqual(config["revision"], "1")
+        _, template = rpc("NotificationService/SaveTemplate", {
+            "expectedRevision": "0", "template": {"provider": "AWS_SMS", "templateId": "expiry",
+                "text": "Hello {{name}}", "variables": ["name"]},
+        })
+        self.assertEqual(template["revision"], "1")
+
+        content = base64.b64encode(b"wearbase-integration-fixture").decode()
+        storage_results = []
+        for provider in ("OSS", "COS"):
+            payload = {"provider": provider, "objectKey": "retention-item"}
+            _, written = rpc("StorageService/PutTestObject", {**payload, "content": content})
+            _, read = rpc("StorageService/GetTestObject", payload)
+            self.assertEqual((written["result"]["status"], read["result"]["status"]), ("SUCCEEDED", "SUCCEEDED"))
+            self.assertEqual(read["content"], content)
+            storage_results.append(read["result"]["recordId"])
+
+        _, rejection = rpc("StorageService/PutTestObject", {
+            "provider": "OSS", "objectKey": "reject-write", "content": content,
+        })
+        self.assertEqual(rejection["result"]["status"], "FAILED")
+        rpc("StorageService/GetTestObject", {"provider": "OSS", "objectKey": "../escape"}, 400)
+
+        notification_results = []
+        for target, final in (("+14254147755", "SUCCEEDED"), ("+14254147167", "FAILED")):
+            _, submitted = rpc("NotificationService/SendTest", {
+                "provider": "AWS_SMS", "templateId": "expiry", "target": target,
+                "variables": {"name": "fixture"},
+            })
+            self.assertEqual(submitted["status"], "PENDING")
+            _, resolved = rpc("NotificationService/GetResult", {"recordId": submitted["recordId"]})
+            self.assertEqual(resolved["status"], final)
+            self.assertNotIn(target, json.dumps(resolved))
+            notification_results.append(resolved["recordId"])
+
+        _, unavailable = rpc("NotificationService/SendTest", {
+            "provider": "AWS_SMS", "templateId": "expiry", "target": "+14254147970",
+            "variables": {"name": "fixture"},
+        }, 503)
+        recovery_id = unavailable["integrationRecordId"]
+        self.assertEqual(fetch(self.database.dsn, "SELECT status || ':' || (message_id IS NULL) "
+            f"FROM admin_integration_results WHERE id = {sql_literal(recovery_id)};"), "PENDING:true")
+        _, recovered = rpc("NotificationService/GetResult", {"recordId": recovery_id})
+        self.assertEqual(recovered["status"], "SUCCEEDED")
+        self.assertEqual(fetch(self.database.dsn, "SELECT status || ':' || (message_id IS NOT NULL) "
+            f"FROM admin_integration_results WHERE id = {sql_literal(recovery_id)};"), "SUCCEEDED:true")
+
+        old_storage, fresh_storage = storage_results
+        old_notification, fresh_notification = notification_results
+        adjustments = ((old_storage, 2), (old_notification, 91), (fresh_notification, 2))
+        for record, age_days in adjustments:
+            run_psql(self.database.dsn, "UPDATE admin_integration_results SET occurred_at = "
+                     f"EXTRACT(EPOCH FROM NOW())::bigint - {age_days} * 86400 WHERE id = {sql_literal(record)};")
+
+        for _ in range(2):
+            pruned = subprocess.run([str(BINARY), "integration-results:prune"],
+                env={**server_environment(self.database.dsn), **overrides},
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(pruned.returncode, 0, _last_line(pruned.stderr))
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_integration_results WHERE id IN "
+            f"({sql_literal(old_storage)}, {sql_literal(old_notification)});"), "0")
+
+        for service, old, fresh in (("StorageService", old_storage, fresh_storage),
+                                    ("NotificationService", old_notification, fresh_notification)):
+            rpc(f"{service}/GetResult", {"recordId": old}, 404)
+            _, data = rpc(f"{service}/GetResult", {"recordId": fresh})
+            self.assertEqual(data["recordId"], fresh)
+            response, raw = pb_request(f"/pb/admin/v1/{service}/GetResult", tag_bytes(1, old.encode()), address=address)
+            self.assertEqual(response.status, 404, raw)
+            response, raw = pb_request(f"/pb/admin/v1/{service}/GetResult", tag_bytes(1, fresh.encode()), address=address)
+            self.assertEqual(response.status, 200, raw)
+            self.assertEqual(first_str(parse(raw), 1), fresh)
 
     def test_should_share_interface_quota_across_redis_instances_and_transports(self):
         redis_url = os.environ.get("REDIS_URL")
@@ -1312,16 +1706,16 @@ class PgAcceptanceTest(unittest.TestCase):
             process.kill()
             process.wait()
 
-    def _bind_step_up_admin(self):
-        response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"})
+    def _bind_step_up_admin(self, address=None):
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"}, address=address)
         self.assertEqual(response.status, 200)
         nonce = cookies_of(response)["wb_login_nonce"]
         response, raw = http_request("POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
                                      {"code": "admin-code", "state": envelope(raw)["data"]["state"]},
-                                     {"Cookie": f"wb_login_nonce={nonce}"})
+                                     {"Cookie": f"wb_login_nonce={nonce}"}, address=address)
         self.assertEqual(response.status, 200)
         challenge = envelope(raw)["data"]["challenge"]
-        response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge})
+        response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge}, address=address)
         self.assertEqual(response.status, 200)
         secret = envelope(raw)["data"]["secret"]
         # Enroll with the previous time step so step-up can consume the current
@@ -1330,7 +1724,7 @@ class PgAcceptanceTest(unittest.TestCase):
         if remaining < 3:
             time.sleep(remaining + 0.1)
         response, _ = http_request("POST", "/api/admin/v1/AuthService/VerifyTotp",
-                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)})
+                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)}, address=address)
         self.assertEqual(response.status, 200)
         cookies = cookies_of(response)
         return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"]}, secret
@@ -1495,11 +1889,14 @@ class PgAcceptanceTest(unittest.TestCase):
             "(token, public_id, user_id, permissions, csrf_token, expires_at) VALUES "
             "('sess-audit-viewer', 'public-audit-viewer', 'uA', 'user:read', 'csrf-audit-viewer', 4102444800);")
         viewer_headers = {"Cookie": "wb_session=sess-audit-viewer", "X-CSRF-Token": "csrf-audit-viewer"}
+        submitted_id = "client-pb-label"
         response, raw = pb_request("/pb/admin/v1/SecurityService/SetStepUpPolicy",
             message([tag_varint(1, 1), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)]),
-            viewer_headers)
+            {**viewer_headers, "X-Request-Id": submitted_id})
         self.assertEqual(response.status, 403, raw)
         denied_id = response.getheader("x-request-id")
+        self.assertTrue(denied_id)
+        self.assertNotEqual(denied_id, submitted_id)
         self.assertEqual(pb_business(raw)["code"], 40302)
 
         response, raw = pb_request(pb_audit_path, tag_bytes(1, successful_id.encode()))
@@ -1514,6 +1911,7 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.status, 200, raw)
         events = envelope(raw)["data"]["items"]
         self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["requestId"], denied_id)
         self.assertEqual(events[0]["businessCode"], 40302)
         self.assertEqual(events[0]["actorUserId"], "uA")
         self.assertEqual(set(events[0]), {

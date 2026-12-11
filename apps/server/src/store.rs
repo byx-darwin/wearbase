@@ -26,6 +26,8 @@ use crate::{
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
 };
 
+pub(crate) mod integration;
+
 /// A shared, cloneable handle to the in-memory store.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
@@ -44,6 +46,7 @@ struct State {
     sessions: HashMap<String, SessionRecord>,
     confirmations: ConfirmationService,
     audit: MemoryAudit,
+    integrations: integration::IntegrationData,
     endpoint_rules: HashMap<Endpoint, QuotaRule>,
     personal_rules: HashMap<String, QuotaRule>,
     step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
@@ -655,6 +658,7 @@ impl MemoryStore {
                 sessions: HashMap::new(),
                 confirmations: ConfirmationService::new(),
                 audit: MemoryAudit::default(),
+                integrations: integration::IntegrationData::default(),
                 endpoint_rules: HashMap::new(),
                 personal_rules: HashMap::new(),
                 step_up_policies: STEP_UP_OPERATIONS
@@ -1213,6 +1217,15 @@ impl MemoryStore {
             }
             StepUpTarget::SetRolePermissions(change) => {
                 check_role_permissions(&state, change, auth)?;
+            }
+            StepUpTarget::IntegrationConfig(change) => {
+                change.next_revision(
+                    state
+                        .integrations
+                        .configs
+                        .get(&change.provider)
+                        .map_or(0, |config| config.revision),
+                )?;
             }
         }
         let policy = read_step_up_policy(&state, target.operation())?;

@@ -15,6 +15,8 @@ mod config;
 mod deployment;
 pub mod domain;
 mod http;
+mod integration_prune;
+mod integrations;
 pub mod pb;
 pub mod pb_transport;
 pub mod proto;

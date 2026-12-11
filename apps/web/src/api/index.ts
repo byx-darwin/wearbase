@@ -36,6 +36,7 @@ import type {
   RateLimitRuleItem,
   SetRateLimitRuleRequest,
   SetStepUpPolicyRequest,
+  StepUpOperation,
   StepUpPolicyItem,
   VerifyStepUpRequest,
   VerifyStepUpResponse,
@@ -67,16 +68,21 @@ function isAuditEvent(value: unknown): boolean {
     /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
     (actorUserId === undefined || typeof actorUserId === "string") &&
     (method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
-      method === "AUDIT_METHOD_SET_STEP_UP_POLICY") &&
+      method === "AUDIT_METHOD_SET_STEP_UP_POLICY" || method === "AUDIT_METHOD_SET_STORAGE_CONFIG" ||
+      method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG") &&
     typeof occurredAt === "string" && Number.isFinite(Date.parse(occurredAt)) &&
     ((outcome === "AUDIT_OUTCOME_SUCCEEDED" && businessCode === 200) ||
       (outcome === "AUDIT_OUTCOME_REJECTED" && typeof businessCode === "number" &&
         Number.isInteger(businessCode) && businessCode >= 40000));
 }
 
+const stepUpOperations = [
+  "ASSIGN_ROLE", "SET_ROLE_PERMISSIONS", "SET_OSS_CONFIG", "SET_COS_CONFIG", "SET_AWS_SMS_CONFIG",
+  "SET_AMAZON_SES_CONFIG", "SET_ALIYUN_SMS_CONFIG", "SET_TENCENT_SMS_CONFIG", "SET_SMTP_CONFIG",
+] as const satisfies readonly StepUpOperation[];
+
 function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
-  return isObject(value) &&
-    (value.operation === "ASSIGN_ROLE" || value.operation === "SET_ROLE_PERMISSIONS") &&
+  return isObject(value) && stepUpOperations.some((operation) => value.operation === operation) &&
     typeof value.required === "boolean" && typeof value.ttlSeconds === "number" &&
     Number.isInteger(value.ttlSeconds) && value.ttlSeconds >= 30 && value.ttlSeconds <= 600 &&
     typeof value.revision === "string" && /^[1-9]\d{0,18}$/.test(value.revision);
@@ -503,8 +509,12 @@ export const api = {
       body: {},
       manual: options.manual === true,
       validate: (data) => {
-        if (!isObject(data) || !Array.isArray(data.items) || data.items.length !== 2 ||
-            !data.items.every(isStepUpPolicy) || new Set(data.items.map((item) => item.operation)).size !== 2) {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length > stepUpOperations.length ||
+            !data.items.every(isStepUpPolicy)) {
+          throw invalidResponse();
+        }
+        const actual = new Set(data.items.map((item) => item.operation));
+        if (actual.size !== data.items.length || !actual.has("ASSIGN_ROLE") || !actual.has("SET_ROLE_PERMISSIONS")) {
           throw invalidResponse();
         }
       },
@@ -524,8 +534,9 @@ export const api = {
   },
 
   verifyStepUp(params: { code: string } & (
-    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never } |
-    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never }
+    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never; integrationConfig?: never } |
+    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never; integrationConfig?: never } |
+    { integrationConfig: NonNullable<VerifyStepUpRequest["integrationConfig"]>; assignRole?: never; setRolePermissions?: never }
   )): Promise<VerifyStepUpResponse> {
     return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {
       body: params,

@@ -12,6 +12,7 @@
 //! roll back together.
 
 mod audit;
+mod integration;
 mod quota;
 
 use secrecy::SecretString;
@@ -870,6 +871,9 @@ impl SqlStore {
             match target {
                 StepUpTarget::AssignRole(assignment) => self.check_role_assignment(assignment, auth).await?,
                 StepUpTarget::SetRolePermissions(change) => self.check_role_permissions(change, auth).await?,
+                StepUpTarget::IntegrationConfig(change) => {
+                    change.next_revision(Self::select_integration_config(change.provider).await?.revision)?;
+                }
             }
             let policy = self.step_up_policy(target.operation()).await?;
             policy.verify_enabled()?;

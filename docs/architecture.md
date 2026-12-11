@@ -29,6 +29,12 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 
 [console.rs](../apps/server/src/console.rs) 实现 `serve` 的监听和启动。[volo_adapter.rs](../apps/server/src/volo_adapter.rs) 处理连接信息、HTTP body 和流式响应与 Laravel 的适配。运维路由由路由组入口注册，健康检查、流式演示和 Laravel 会话演示的处理函数在 [operations.rs](../apps/server/src/http/handlers/operations.rs)。
 
+## 服务端模板基线与协议兼容
+
+服务端传输层集成自 rust-lib-template 的 `57b38579c589690bc21d887c73f61d47d2e6a6a2`。模板的 PB 编解码和双层配额接口由 [server-support](../crates/server-support/src/lib.rs) 提供。WearBase 继续解析业务规则并执行原有的 Redis 原子计数，跨实例的 Redis 窗口以纪元对齐，本地内存窗口从首次使用起算。 [模板提交](https://github.com/byx-darwin/rust-lib-template/commit/57b38579c589690bc21d887c73f61d47d2e6a6a2)
+
+[HTTP 错误边界](../apps/server/src/http/errors.rs) 在 Laravel 路由器之前为 `/api` 和 `/pb` 生成服务端请求 ID。该 ID 贯穿内核、`X-Request-Id` 响应头和敏感操作审计。框架错误按路径输出 WearBase 原有 JSON `{code,msg,data?}` 或 `google.rpc.Status`，PB 第一项详情仍是 `wearbase.admin.v1.BusinessError`。例如未知路由和错误方法使用业务码 `40401`，HTTP 分别保留 `404` 和 `405`。请求体超过 Laravel 接口上限时，HTTP 保留 `413`，业务码为 `40001`，字段原因为 `body/too_large`。响应保留 `Allow`、`Retry-After` 等协议头。
+
 ## 修改入口
 
 | 要改的内容 | 从这里开始 | 对应验证 |

@@ -14,11 +14,11 @@ use laravel::{
     http::{Request, Response},
     prelude::Inject,
 };
-use prost::Message;
+use wearbase_server_support::protobuf::CONTENT_TYPE;
 
 pub use crate::routes::pb::register;
 use crate::{
-    api,
+    api, pb,
     pb_transport::{self, PbMetadata, PbOutcome},
     service::AppState,
 };
@@ -53,44 +53,46 @@ pub(crate) async fn dispatch_pb(
         fetch_site: request.header("sec-fetch-site").map(str::to_owned),
     };
 
-    let response =
-        match pb_transport::dispatch(&app, method, &body, &metadata, now, &request_id).await {
-            PbOutcome::Ok(ok) => {
-                let mut response =
-                    Response::new(ok.message).with_header("content-type", "application/x-protobuf");
-                if let Some(token) = ok.session_token {
-                    response = response
-                        .with_cookie(api::session_cookie(&token, app.config.secure_cookies));
-                }
-                if let Some(csrf) = ok.csrf_token {
-                    response = response.with_cookie(api::csrf_cookie(&csrf));
-                }
-                if let Some(nonce) = ok.browser_nonce {
-                    response = response
-                        .with_cookie(api::login_nonce_cookie(&nonce, app.config.secure_cookies));
-                }
-                if ok.clear_session {
-                    // Match the scope the cookies were issued with so the browser
-                    // actually deletes both the credential and the readable CSRF
-                    // token, rather than leaving them behind for the next request.
-                    response = response
-                        .without_cookie(api::session_removal_cookie(app.config.secure_cookies))
-                        .without_cookie(api::csrf_removal_cookie());
-                }
-                response
+    let response = match pb_transport::dispatch(&app, method, &body, &metadata, now, &request_id)
+        .await
+    {
+        PbOutcome::Ok(ok) => {
+            let mut response = Response::new(ok.message).with_header("content-type", CONTENT_TYPE);
+            if let Some(token) = ok.session_token {
+                response =
+                    response.with_cookie(api::session_cookie(&token, app.config.secure_cookies));
             }
-            PbOutcome::Err(err) => {
-                let mut response = Response::new(err.status.encode_to_vec())
-                    .with_status(err.http_status)
-                    .with_header("content-type", "application/x-protobuf");
-                // The header and the typed detail are both derived from the one
-                // rate-limit decision; an absent wait value omits both.
-                if let Some(value) = retry_after_header(&err) {
-                    response = response.with_header("retry-after", value);
-                }
-                response
+            if let Some(csrf) = ok.csrf_token {
+                response = response.with_cookie(api::csrf_cookie(&csrf));
             }
-        };
+            if let Some(nonce) = ok.browser_nonce {
+                response = response
+                    .with_cookie(api::login_nonce_cookie(&nonce, app.config.secure_cookies));
+            }
+            if ok.clear_session {
+                // Match the scope the cookies were issued with so the browser
+                // actually deletes both the credential and the readable CSRF
+                // token, rather than leaving them behind for the next request.
+                response = response
+                    .without_cookie(api::session_removal_cookie(app.config.secure_cookies))
+                    .without_cookie(api::csrf_removal_cookie());
+            }
+            response
+        }
+        PbOutcome::Err(err) => {
+            let retry_after = retry_after_header(&err);
+            let mut response = Response::new(pb::encode_status(err.status))
+                .with_status(err.http_status)
+                .with_header("content-type", CONTENT_TYPE);
+            // The header and the typed detail are both derived from the one
+            // rate-limit decision; an absent wait value omits both.
+            if let Some(value) = retry_after {
+                response = response.with_header("retry-after", value);
+            }
+            crate::http::errors::mark_encoded(&mut response);
+            response
+        }
+    };
     if audited {
         response.with_header("x-request-id", request_id)
     } else {

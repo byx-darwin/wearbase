@@ -1,13 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { NavLink } from "react-router-dom";
-import { useSession } from "../auth/session";
+import { integrationPermissions } from "../api/integrations";
+import { hasPermission, useSession } from "../auth/session";
 import { useRateLimit } from "../auth/ratelimit";
 import { Button } from "./Button";
 
 interface NavItem {
   to: string;
   label: string;
-  permission: string;
+  permission: string | readonly string[];
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -17,6 +18,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/admin/security/step-up", label: "二次验证策略", permission: "security:policy:manage" },
   { to: "/admin/audit", label: "审计记录", permission: "audit:read" },
   { to: "/admin/rate-limits", label: "限流配置", permission: "rate-limit:manage" },
+  { to: "/admin/storage", label: "对象存储", permission: integrationPermissions.storage },
+  { to: "/admin/notifications", label: "通知渠道", permission: integrationPermissions.notification },
   { to: "/admin/access/review", label: "申请审批", permission: "access:review" },
 ];
 
@@ -26,7 +29,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const permittedItems = NAV_ITEMS.filter((item) =>
-    session?.permissions.includes(item.permission),
+    typeof item.permission === "string"
+      ? hasPermission(session, item.permission)
+      : item.permission.some((permission) => hasPermission(session, permission)),
   );
 
   // 退出成功/会话失效后由 RequireAuth（会话清空）重定向登录；结果未知时

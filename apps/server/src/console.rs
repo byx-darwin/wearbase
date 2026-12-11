@@ -34,9 +34,11 @@ impl VoloServe {
             .with_context(|| format!("failed to listen on {host} port {port}"))?;
         console.line(format!("Listening on {}", listener.local_addr()?));
 
-        let result = Server::new(volo_adapter::LaravelService(app.clone().into_router()))
-            .run(DefaultIncoming::from(listener))
-            .await;
+        let result = Server::new(volo_adapter::LaravelService(crate::app::router(
+            app.clone(),
+        )))
+        .run(DefaultIncoming::from(listener))
+        .await;
         result
             .map_err(Error::from_boxed)
             .context("Volo-HTTP server failed")?;

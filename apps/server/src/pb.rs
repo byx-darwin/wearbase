@@ -12,6 +12,7 @@
 
 use prost::Message;
 use prost_types::Any;
+use wearbase_server_support::protobuf;
 
 use crate::{
     domain::{ApiError, BusinessCode},
@@ -44,6 +45,10 @@ pub fn status_for(error: &ApiError) -> Status {
         fields: field_violations(data),
         confirmation: confirmation_detail(error.code(), data),
         rate_limit: rate_limit_detail(error.code(), error),
+        integration_record_id: data
+            .and_then(|value| value.get("integrationRecordId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     };
     Status {
         code: error.code().rpc_code(),
@@ -53,6 +58,11 @@ pub fn status_for(error: &ApiError) -> Status {
             value: detail.encode_to_vec(),
         }],
     }
+}
+
+/// Encodes the mapped `google.rpc.Status` with the original order of its details.
+pub(crate) fn encode_status(status: Status) -> Vec<u8> {
+    protobuf::encode_status(status.code, status.message, status.details)
 }
 
 /// The PB metadata entry that carries the request id, equivalent to the HTTP
@@ -150,7 +160,8 @@ mod tests {
             BusinessCode::ServiceUnavailable,
         ] {
             let error = ApiError::new(code);
-            let status = status_for(&error);
+            let status = Status::decode(encode_status(status_for(&error)).as_slice())
+                .expect("decode the status encoded for HTTP");
 
             // google.rpc.Code matches the contract's PB status column.
             assert_eq!(status.code, code.rpc_code());
