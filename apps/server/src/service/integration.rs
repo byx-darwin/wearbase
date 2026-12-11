@@ -2,6 +2,9 @@
 
 mod domestic;
 mod email;
+pub(crate) mod sms_scene;
+mod sms_test;
+pub(crate) mod topology;
 
 use super::{AppState, Principal, rfc3339, security::write_auth};
 use crate::{
@@ -33,6 +36,46 @@ pub(crate) fn authorize(
         Err(ApiError::new(BusinessCode::PermissionDenied))
     }
 }
+
+#[allow(
+    clippy::unused_async,
+    reason = "uses the shared async integration dispatch"
+)]
+pub(crate) async fn list_providers(
+    _state: &AppState,
+    principal: &Principal,
+    _session: &str,
+    _request: &v1::ListIntegrationProvidersRequest,
+    family: IntegrationFamily,
+) -> Result<v1::ListIntegrationProvidersResponse, ApiError> {
+    let granted = [
+        family.config_permission(),
+        family.test_permission(),
+        family.read_permission(),
+    ]
+    .into_iter()
+    .any(|permission| principal.can(permission))
+        || (family == IntegrationFamily::Notification
+            && principal.can(Permission::NotificationTemplate));
+    if !granted {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let providers: &[IntegrationProvider] = match family {
+        IntegrationFamily::Storage => &[IntegrationProvider::Oss, IntegrationProvider::Cos],
+        IntegrationFamily::Notification => &[
+            IntegrationProvider::AliyunSms,
+            IntegrationProvider::TencentSms,
+            IntegrationProvider::Smtp,
+        ],
+    };
+    Ok(v1::ListIntegrationProvidersResponse {
+        providers: providers.iter().copied().map(i32::from).collect(),
+    })
+}
+
+pub(crate) use sms_scene::list as list_sms_scenes;
+pub(crate) use sms_test::{start as start_sms_scene_test, verify as verify_sms_scene_test};
+pub(crate) use topology::get as get_storage_topology;
 
 fn config_view(
     state: &AppState,
@@ -679,8 +722,27 @@ pub(crate) async fn reconcile_notification(
 macro_rules! dispatch_integration {
     ($method:expr, $invoke:ident) => {
         match $method {
+            "StorageService/ListProviders" => {
+                $invoke!(
+                    list_providers,
+                    ListIntegrationProvidersRequest,
+                    false,
+                    Storage
+                )
+            }
+            "NotificationService/ListProviders" => {
+                $invoke!(
+                    list_providers,
+                    ListIntegrationProvidersRequest,
+                    false,
+                    Notification
+                )
+            }
             "StorageService/GetProviderConfig" => {
                 $invoke!(get_config, GetIntegrationConfigRequest, false, Storage)
+            }
+            "StorageService/GetTopology" => {
+                $invoke!(get_storage_topology, GetStorageTopologyRequest, false)
             }
             "StorageService/PutTestObject" => $invoke!(put_object, PutTestObjectRequest, true),
             "StorageService/GetTestObject" => $invoke!(get_object, GetTestObjectRequest, true),
@@ -690,6 +752,9 @@ macro_rules! dispatch_integration {
             "NotificationService/GetChannelConfig" => {
                 $invoke!(get_config, GetIntegrationConfigRequest, false, Notification)
             }
+            "NotificationService/ListSmsScenes" => {
+                $invoke!(list_sms_scenes, ListSmsScenesRequest, false)
+            }
             "NotificationService/ListTemplates" => {
                 $invoke!(list_templates, ListNotificationTemplatesRequest, false)
             }
@@ -698,6 +763,12 @@ macro_rules! dispatch_integration {
             }
             "NotificationService/PreviewTemplate" => {
                 $invoke!(preview_template, PreviewNotificationRequest, false)
+            }
+            "NotificationService/StartSmsSceneTest" => {
+                $invoke!(start_sms_scene_test, StartSmsSceneTestRequest, true)
+            }
+            "NotificationService/VerifySmsSceneTest" => {
+                $invoke!(verify_sms_scene_test, VerifySmsSceneTestRequest, true)
             }
             "NotificationService/SendTest" => {
                 $invoke!(send_test, SendTestNotificationRequest, true)

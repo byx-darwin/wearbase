@@ -1,0 +1,47 @@
+.profile-device__heading,
+.profile-device__actions {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.profile-device__heading {
+  justify-content: space-between;
+}
+
+.profile-device__heading h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.profile-device p {
+  margin-block: 8px;
+  color: var(--muted);
+}
+
+.profile-device__form,
+.profile-device__enrollment {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  margin-block-start: 12px;
+}
+
+.profile-device__enrollment img {
+  max-width: 100%;
+  height: auto;
+}
+
+.profile-device__enrollment code {
+  overflow-wrap: anywhere;
+}
+
+.profile-sections {
+  display: grid;
+  gap: 16px;
+}
+
+.profile-email .profile-device__heading p {
+  overflow-wrap: anywhere;
+}

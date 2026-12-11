@@ -13,7 +13,7 @@ describe("Login page", () => {
         </RateLimitProvider>
       </MemoryRouter>,
     );
-    expect(screen.getByRole("heading", { name: /WearBase 运营后台/ })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "登录管理控制台" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "使用企业账号登录" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "申请开通" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "查询申请" })).toBeInTheDocument();

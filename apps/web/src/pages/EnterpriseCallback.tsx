@@ -12,6 +12,8 @@ import {
   handOffVerifyFailure,
 } from "../auth/applicationHandoff";
 import { useAuthFlow } from "../auth/flow";
+import { takeAdminReturnTo } from "../auth/landing";
+import { consumeTotpReplacementIntent } from "../auth/totpReplacement";
 import {
   clearLastApplicationIdIfNotOwnedBy,
   consumeResumeToStatus,
@@ -26,7 +28,7 @@ import { FullPageLoader } from "../components/FullPageLoader";
 export function EnterpriseCallback() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { setChallenge } = useAuthFlow();
+  const { setChallenge, setReplacementChallenge } = useAuthFlow();
   const [error, setError] = useState<string | null>(null);
   const started = useRef(false);
 
@@ -44,6 +46,28 @@ export function EnterpriseCallback() {
 
     // 立即移除地址栏中的回调 code/state，成功与失败均不留在浏览器历史。
     navigate("/login/callback", { replace: true });
+    const replacingDevice = state && !extraStates.length && consumeTotpReplacementIntent(state);
+    if (replacingDevice) {
+      const returnToProfile = (message?: string) => {
+        navigate("/admin/profile", { replace: true, state: message ? { replacementError: message } : undefined });
+      };
+      if (!code || extraCodes.length || searchParams.has("error")) {
+        returnToProfile("企业身份核验失败，请重新发起设备更换。");
+        return;
+      }
+      void api.verifyTotpReplacementIdentity(state, code).then(
+        ({ challenge }) => {
+          setReplacementChallenge(challenge);
+          returnToProfile();
+        },
+        (err: unknown) => {
+          returnToProfile(err instanceof ApiError && !err.isChallengeExpired()
+            ? err.userMessage()
+            : "企业身份核验已失效，请重新发起设备更换。");
+        },
+      );
+      return;
+    }
     if (!state || !code || extraStates.length || extraCodes.length || searchParams.has("error")) {
       setError("企业身份核验失败，请重新发起企业登录。");
       return;
@@ -118,12 +142,13 @@ export function EnterpriseCallback() {
         setChallenge(result.challenge);
         navigate(result.totpBindingRequired ? "/security/totp/setup" : "/security/totp/verify", {
           replace: true,
+          state: { returnTo: takeAdminReturnTo(state) },
         });
       })
       .catch((err: unknown) => {
         setError(err instanceof ApiError ? err.userMessage() : "企业身份核验失败，请重试。");
       });
-  }, [navigate, searchParams, setChallenge]);
+  }, [navigate, searchParams, setChallenge, setReplacementChallenge]);
 
   if (error) {
     return (

@@ -10,6 +10,7 @@ import {
   getApplicationProof,
   setApplicationProof,
 } from "../auth/proof";
+import { api } from "../api";
 import { RateLimitProvider } from "../auth/ratelimit";
 import { Apply } from "./Apply";
 
@@ -39,6 +40,7 @@ function renderApply() {
 
 async function submitAs(name: string) {
   fireEvent.change(screen.getByLabelText(/姓名/), { target: { value: name } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "提交申请" }));
 }
 
@@ -47,6 +49,7 @@ describe("Apply write error classification (B1)", () => {
     clearApplicationDraft();
     clearApplicationProof();
     setApplicationProof("fixture-code-new", "sub-new");
+    vi.spyOn(api, "listDepartments").mockResolvedValue({ items: [] });
   });
 
   afterEach(() => {

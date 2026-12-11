@@ -189,8 +189,8 @@ for (const name of errorMessages) {
 writeFileSync(path.join(outDir, "errors.ts"), `${errorLines.join("\n").trimEnd()}\n`);
 
 // identity.ts — AccessService + AuthService request/response types.
-const identityServices = ["AccessService", "AuthService"];
-const identityMessages = new Set(["SessionView"]);
+const identityServices = ["AccessService", "AuthService", "ProfileService"];
+const identityMessages = new Set(["SessionView", "AccessApplicationSummary", "DepartmentItem"]);
 for (const serviceName of identityServices) {
   const service = services.get(serviceName) ?? new Map();
   for (const rpc of service.values()) {
@@ -209,7 +209,7 @@ for (const name of identityMessages) {
 writeFileSync(path.join(outDir, "identity.ts"), `${identityLines.join("\n").trimEnd()}\n`);
 
 // iam.ts — IAM and security request/response types and item views.
-const iamMessages = new Set(["UserItem", "RoleItem", "PermissionItem", "RoleAssignmentOperation", "RolePermissionsOperation", "AuditEventItem", "RateLimitRuleItem"]);
+const iamMessages = new Set(["UserItem", "RoleItem", "RoleGrantScope", "RoleRpcScope", "PermissionItem", "ApiResourceItem", "RoleAssignmentOperation", "RolePermissionsOperation", "AuditEventItem", "RateLimitRuleItem"]);
 for (const serviceName of ["IamService", "SecurityService", "AuditService", "RateLimitService"]) {
   for (const rpc of services.get(serviceName)?.values() ?? []) {
     iamMessages.add(rpc.request);
@@ -225,11 +225,13 @@ const endpointNames = [...services.entries()]
   .flatMap(([service, methods]) => [...methods.keys()].map((method) => `${service}/${method}`))
   .sort();
 iamLines.push("export const ADMIN_ENDPOINTS = [", ...endpointNames.map((name) => `  "${name}",`), "] as const;", "");
+const navigationPaths = readFileSync(path.join(repoRoot, "proto", "admin-navigation-paths.txt"), "utf8").trim().split(/\r?\n/);
+iamLines.push("export const ADMIN_MENU_PATHS = [", ...navigationPaths.map((entry) => `  ${JSON.stringify(entry)},`), "] as const;", "");
 writeFileSync(path.join(outDir, "iam.ts"), `${iamLines.join("\n").trimEnd()}\n`);
 
 const integrationMessages = new Set([
   "IntegrationConfigChange", "ManagedStorageConfig", "StorageConnectionInput", "StorageCredentials",
-  "ManagedSmtpConfig", "SmtpConnectionInput", "SmtpCredentials",
+  "ManagedSmtpConfig", "SmtpConnectionInput", "SmtpCredentials", "StorageBucket", "StorageLocation",
 ]);
 for (const serviceName of ["StorageService", "NotificationService"]) {
   for (const rpc of services.get(serviceName)?.values() ?? []) {

@@ -10,7 +10,14 @@ pub(crate) enum SensitiveOperation {
     SetRolePermissions,
     SetStepUpPolicy,
     SetStorageConfig,
+    SaveStorageTopology,
     SetNotificationConfig,
+    SaveSmsScene,
+    ConfirmTotpReplacement,
+    ConfirmProfileEmail,
+    SaveDepartment,
+    SaveMenuRule,
+    UpdateUser,
 }
 
 impl SensitiveOperation {
@@ -20,7 +27,14 @@ impl SensitiveOperation {
             "IamService/SetRolePermissions" => Some(Self::SetRolePermissions),
             "SecurityService/SetStepUpPolicy" => Some(Self::SetStepUpPolicy),
             "StorageService/SetProviderConfig" => Some(Self::SetStorageConfig),
+            "StorageService/SaveTopology" => Some(Self::SaveStorageTopology),
             "NotificationService/SetChannelConfig" => Some(Self::SetNotificationConfig),
+            "NotificationService/SaveSmsScene" => Some(Self::SaveSmsScene),
+            "IamService/UpdateUser" => Some(Self::UpdateUser),
+            "IamService/SaveMenuRule" => Some(Self::SaveMenuRule),
+            "AccessService/SaveDepartment" => Some(Self::SaveDepartment),
+            "AuthService/ConfirmTotpReplacement" => Some(Self::ConfirmTotpReplacement),
+            "ProfileService/ConfirmEmail" => Some(Self::ConfirmProfileEmail),
             _ => None,
         }
     }
@@ -30,8 +44,14 @@ impl SensitiveOperation {
             Self::AssignRole => AuditMethod::AssignRole,
             Self::SetRolePermissions => AuditMethod::SetRolePermissions,
             Self::SetStepUpPolicy => AuditMethod::SetStepUpPolicy,
-            Self::SetStorageConfig => AuditMethod::SetStorageConfig,
+            Self::SetStorageConfig | Self::SaveStorageTopology => AuditMethod::SetStorageConfig,
             Self::SetNotificationConfig => AuditMethod::SetNotificationConfig,
+            Self::SaveSmsScene => AuditMethod::SaveSmsScene,
+            Self::UpdateUser => AuditMethod::UpdateUser,
+            Self::SaveDepartment => AuditMethod::SaveDepartment,
+            Self::SaveMenuRule => AuditMethod::SaveMenuRule,
+            Self::ConfirmTotpReplacement => AuditMethod::ConfirmTotpReplacement,
+            Self::ConfirmProfileEmail => AuditMethod::ConfirmProfileEmail,
         }
     }
 }

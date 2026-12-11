@@ -26,6 +26,7 @@ const PENDING: Application = {
   status: "PENDING",
   displayName: "待审员工",
   roleId: undefined,
+  departmentId: undefined,
   revision: "1",
 };
 
@@ -149,6 +150,29 @@ describe("Review confirmation expiry", () => {
 });
 
 describe("Review application switching", () => {
+  it("loads pending applications and expands the selected applicant for review", async () => {
+    const list = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/ListApplications")) {
+        const body = JSON.parse(String(init?.body));
+        return Response.json({ code: 200, msg: "ok", data: { items: body.status === "APPROVED" ? [] : [PENDING], nextPageToken: "" } });
+      }
+      throw new Error("Unexpected network request");
+    });
+    const get = vi.spyOn(api, "getApplication").mockResolvedValue(PENDING);
+    renderReview();
+
+    fireEvent.click(await screen.findByRole("button", { name: "查看 待审员工 的申请" }));
+    expect(await screen.findByRole("heading", { name: "申请详情" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "批准" })).toBeInTheDocument();
+    expect(get).toHaveBeenCalledWith({ applicationId: PENDING.applicationId }, { manual: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "已批准" }));
+    expect(await screen.findByText("没有符合条件的申请")).toBeInTheDocument();
+    expect(list).toHaveBeenLastCalledWith(expect.stringMatching(/ListApplications$/), expect.objectContaining({
+      body: JSON.stringify({ status: "APPROVED", pageSize: 10 }),
+    }));
+  });
+
   it("should submit a fresh draft for a different application", async () => {
     vi.spyOn(api, "getApplication")
       .mockResolvedValueOnce(PENDING)

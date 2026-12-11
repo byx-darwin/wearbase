@@ -177,61 +177,36 @@ async fn dispatch_audited(
         now,
     };
     let request_id = request_id.to_owned();
+    macro_rules! apply_audited {
+        ($apply:path) => {{
+            let response =
+                service::audit::execute(state, metadata, operation, || decode(body), $apply)
+                    .await?;
+            PbOutcome::ok(&response, request_id)
+        }};
+    }
     let outcome = match operation {
-        SensitiveOperation::AssignRole => {
-            let response = service::audit::execute(
-                state,
-                metadata,
-                operation,
-                || decode(body),
-                service::iam::assign_role_with_audit,
-            )
-            .await?;
-            PbOutcome::ok(&response, request_id)
-        }
+        SensitiveOperation::AssignRole => apply_audited!(service::iam::assign_role_with_audit),
+        SensitiveOperation::UpdateUser => apply_audited!(service::user_directory::update),
+        SensitiveOperation::SaveDepartment => apply_audited!(service::departments::save),
+        SensitiveOperation::SaveMenuRule => apply_audited!(service::menu_rules::save),
         SensitiveOperation::SetRolePermissions => {
-            let response = service::audit::execute(
-                state,
-                metadata,
-                operation,
-                || decode(body),
-                service::iam::set_role_permissions_with_audit,
-            )
-            .await?;
-            PbOutcome::ok(&response, request_id)
+            apply_audited!(service::iam::set_role_permissions_with_audit)
         }
-        SensitiveOperation::SetStepUpPolicy => {
-            let response = service::audit::execute(
-                state,
-                metadata,
-                operation,
-                || decode(body),
-                service::audit::write_step_up_policy,
-            )
-            .await?;
-            PbOutcome::ok(&response, request_id)
-        }
+        SensitiveOperation::SetStepUpPolicy => apply_audited!(service::audit::write_step_up_policy),
         SensitiveOperation::SetStorageConfig => {
-            let response = service::audit::execute(
-                state,
-                metadata,
-                operation,
-                || decode(body),
-                service::integration::set_storage_config,
-            )
-            .await?;
-            PbOutcome::ok(&response, request_id)
+            apply_audited!(service::integration::set_storage_config)
         }
+        SensitiveOperation::SaveStorageTopology => {
+            apply_audited!(service::integration::topology::save)
+        }
+        SensitiveOperation::ConfirmTotpReplacement => {
+            apply_audited!(service::auth::replacement::confirm)
+        }
+        SensitiveOperation::ConfirmProfileEmail => apply_audited!(service::profile_email::confirm),
+        SensitiveOperation::SaveSmsScene => apply_audited!(service::integration::sms_scene::save),
         SensitiveOperation::SetNotificationConfig => {
-            let response = service::audit::execute(
-                state,
-                metadata,
-                operation,
-                || decode(body),
-                service::integration::set_notification_config,
-            )
-            .await?;
-            PbOutcome::ok(&response, request_id)
+            apply_audited!(service::integration::set_notification_config)
         }
     };
     Ok(outcome)
@@ -302,6 +277,22 @@ async fn dispatch_inner(
     .await?;
 
     match method {
+        "ProfileService/GetEmail" => {
+            let session = resolve_session(state, metadata, now).await?;
+            let _: v1::GetProfileEmailRequest = decode(body)?;
+            let view = service::profile_email::get(state, &session).await?;
+            Ok(PbOutcome::ok(&view, request_id))
+        }
+        "ProfileService/SendEmailCode" => {
+            let session = resolve_session(state, metadata, now).await?;
+            check_write_binding(state, metadata, &session)?;
+            let input = decode(body)?;
+            let view = service::profile_email::send(state, &session, &input, now).await?;
+            Ok(PbOutcome::ok(&view, request_id))
+        }
+        _ if crate::domain::quota::is_totp_replacement(method) => {
+            dispatch_totp_replacement(state, method, body, metadata, now, request_id).await
+        }
         // ── AuthService ──────────────────────────────────────────────────
         "AuthService/StartLogin" => {
             let request: v1::StartLoginRequest = decode(body)?;
@@ -373,10 +364,11 @@ async fn dispatch_inner(
         // ── AccessService ────────────────────────────────────────────────
         "AccessService/Apply" => {
             let request: v1::ApplyRequest = decode(body)?;
-            let response = service::access::apply(
+            let response = service::access::apply_in_department(
                 state,
                 &request.application_proof,
                 &request.display_name,
+                request.department_id.as_deref(),
                 now,
             )
             .await?;
@@ -410,6 +402,25 @@ async fn dispatch_inner(
                 now,
             )
             .await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "AccessService/ListDepartments" => {
+            let request: v1::ListDepartmentsRequest = decode(body)?;
+            let principal = if request.application_proof.is_some() {
+                None
+            } else {
+                let session = resolve_session(state, metadata, now).await?;
+                Some(principal_for(state, &session).await?)
+            };
+            let response =
+                service::departments::list(state, principal.as_ref(), &request, now).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "AccessService/ListApplications" => {
+            let request: v1::ListAccessApplicationsRequest = decode(body)?;
+            let session = resolve_session(state, metadata, now).await?;
+            let principal = principal_for(state, &session).await?;
+            let response = service::access::list_applications(state, &principal, &request).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AccessService/Review" => {
@@ -467,6 +478,20 @@ async fn dispatch_inner(
                 service::iam::list_permissions(&principal, request.page_size, &request.page_token)?;
             Ok(PbOutcome::ok(&response, request_id))
         }
+        "IamService/ListApiResources" => {
+            let session = resolve_session(state, metadata, now).await?;
+            let principal = principal_for(state, &session).await?;
+            let _: v1::ListApiResourcesRequest = decode(body)?;
+            let response = service::iam::list_api_resources(&principal)?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "IamService/ListMenuRules" => {
+            let _: v1::ListMenuRulesRequest = decode(body)?;
+            let session = resolve_session(state, metadata, now).await?;
+            principal_for(state, &session).await?;
+            let response = service::menu_rules::list(state).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
         "RateLimitService/ListRules" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
@@ -480,6 +505,16 @@ async fn dispatch_inner(
             let request: v1::GetRateLimitRuleRequest = decode(body)?;
             let response =
                 service::quota::get_rule(state, &principal, &session.token, &request).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "RateLimitService/SetDefaultRule" => {
+            let session = resolve_session(state, metadata, now).await?;
+            check_write_binding(state, metadata, &session)?;
+            let principal = principal_for(state, &session).await?;
+            let request: v1::SetDefaultRateLimitRuleRequest = decode(body)?;
+            let response =
+                service::quota::set_default_rule(state, &principal, &session.token, &request)
+                    .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/SetRule" => {
@@ -519,6 +554,43 @@ async fn dispatch_inner(
         }
 
         _ => dispatch_integration(state, method, body, metadata, now, request_id).await,
+    }
+}
+
+async fn dispatch_totp_replacement(
+    state: &AppState,
+    method: &str,
+    body: &[u8],
+    metadata: &PbMetadata,
+    now: time::OffsetDateTime,
+    request_id: String,
+) -> Result<PbOutcome, ApiError> {
+    use service::auth::replacement;
+
+    let session = resolve_session(state, metadata, now).await?;
+    check_write_binding(state, metadata, &session)?;
+    match method {
+        "AuthService/StartTotpReplacement" => {
+            let _: v1::StartTotpReplacementRequest = decode(body)?;
+            let start = replacement::start(state, &session, now).await?;
+            let mut response = PbOutcome::ok(&start.view, request_id);
+            if let PbOutcome::Ok(ok) = &mut response {
+                ok.browser_nonce = Some(start.browser_nonce);
+            }
+            Ok(response)
+        }
+        "AuthService/VerifyTotpReplacementIdentity" => {
+            let input = decode(body)?;
+            let nonce = metadata.browser_nonce.as_deref().unwrap_or_default();
+            let view = replacement::verify_identity(state, &session, nonce, &input, now).await?;
+            Ok(PbOutcome::ok(&view, request_id))
+        }
+        "AuthService/BeginTotpReplacement" => {
+            let input = decode(body)?;
+            let view = replacement::begin(state, &session, &input, now).await?;
+            Ok(PbOutcome::ok(&view, request_id))
+        }
+        _ => Err(ApiError::new(BusinessCode::NotFound)),
     }
 }
 

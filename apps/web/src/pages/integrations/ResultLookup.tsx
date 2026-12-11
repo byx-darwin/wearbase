@@ -89,6 +89,7 @@ export function IntegrationError({ error, onRecord, smtpSend = false }: {
   const recordId = error.hasApprovedEnvelope() && typeof details?.integrationRecordId === "string" &&
     /^[a-z0-9_.:-]{1,128}$/i.test(details.integrationRecordId) ? details.integrationRecordId : undefined;
   const violations = error.isInvalidField() ? error.fieldErrors() : [];
+  const usedByScene = violations.some((detail) => detail.field === "template" && detail.reason === "used_by_sms_scene");
   const smsNotAllowed = violations.some((detail) => detail?.field === "target" && detail.reason === "not_in_sms_test_allowlist");
   const emailNotAllowed = violations.some((detail) => detail?.field === "target" && detail.reason === "not_in_smtp_test_allowlist");
   const smtpUncertain = smtpSend && error.isUncertainOutcome();
@@ -98,6 +99,7 @@ export function IntegrationError({ error, onRecord, smtpSend = false }: {
     return label ? [label] : [];
   });
   const message = error.isNotFound() ? "找不到该记录，记录可能已过期。"
+    : usedByScene ? "该模板已用于验证码场景。请先替换场景中的模板，再修改此模板的验证码变量。"
     : smtpUncertain ? "邮件发送结果待确认。请核对后再决定是否重试。"
     : smsNotAllowed ? "该手机号未加入部署白名单。"
     : emailNotAllowed ? "该邮箱未加入部署白名单。"

@@ -22,11 +22,12 @@ export function DiffView({ diff }: { diff: ConfirmationDiff }) {
       {[...keys].map((key) => {
         const beforeValue = diff.before[key];
         const afterValue = diff.after[key];
+        const label = key === "grantScope" ? "可授予角色" : key === "rpcScope" ? "接口授权" : key;
         if (Array.isArray(beforeValue) && Array.isArray(afterValue)) {
           const { removed, added } = diffArrays(beforeValue, afterValue);
           return (
             <div key={key}>
-              <div className="card-row__label">{key}</div>
+              <div className="card-row__label">{label}</div>
               {removed.map((value) => (
                 <div key={`-${value}`} className="diff-line diff-line--remove">
                   <span aria-hidden="true">−</span>
@@ -49,15 +50,26 @@ export function DiffView({ diff }: { diff: ConfirmationDiff }) {
         }
         return (
           <div key={key}>
-            <div className="card-row__label">{key}</div>
+            <div className="card-row__label">{label}</div>
             <div className="diff-line">
-              <span className="mono">{JSON.stringify(beforeValue)}</span>
+              <span className="mono">{(key === "grantScope" || key === "rpcScope") ? grantScopeLabel(beforeValue, key) : JSON.stringify(beforeValue)}</span>
               <span aria-hidden="true">→</span>
-              <span className="mono">{JSON.stringify(afterValue)}</span>
+              <span className="mono">{(key === "grantScope" || key === "rpcScope") ? grantScopeLabel(afterValue, key) : JSON.stringify(afterValue)}</span>
             </div>
           </div>
         );
       })}
     </div>
   );
+}
+
+
+function grantScopeLabel(value: unknown, key: string): string {
+  if (value && typeof value === "object") {
+    const scope = value as { inherited?: unknown; roleIds?: unknown; rpcNames?: unknown };
+    if (scope.inherited === true) return "按权限判断";
+    const ids = key === "rpcScope" ? scope.rpcNames : scope.roleIds;
+    if (Array.isArray(ids)) return ids.length ? ids.join("、") : key === "rpcScope" ? "不可调用" : "不可授予";
+  }
+  return "未知";
 }

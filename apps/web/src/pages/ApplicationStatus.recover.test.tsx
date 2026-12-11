@@ -44,6 +44,7 @@ describe("application status recovery after a full-page enterprise redirect", ()
       status: "PENDING",
       displayName: "新员工",
       roleId: undefined,
+      departmentId: undefined,
       revision: "1",
     });
 

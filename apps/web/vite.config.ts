@@ -1,18 +1,22 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 
-// WearBase 单 App 运营后台构建与测试配置。
-// - 开发服务器代理同源 /api 到 Mock（见 src/mocks），生产构建不包含 Mock。
-// - Vitest 使用 jsdom 运行组件与映射层测试。
+// The live app always uses the real admin API, including in development.
+const apiTarget = process.env.WEARBASE_ADMIN_API_TARGET ?? "http://127.0.0.1:8080";
+
 export default defineConfig({
   plugins: [react()],
+  publicDir: false,
+  resolve: { dedupe: ["react", "react-dom", "@astryxdesign/core", "@astryxdesign/theme-neutral"] },
   server: {
     port: 5173,
     strictPort: true,
+    proxy: { "/api": apiTarget },
   },
   preview: {
     port: 4173,
     strictPort: true,
+    proxy: { "/api": apiTarget },
   },
   build: {
     outDir: "dist",

@@ -105,6 +105,8 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 2. 通过逐笔 TOTP 保存。服务端用 `APP_KEY` 加密保存连接，配置即时生效。只修改发件资料或白名单时，可将账号和密码同时留空以保留凭据。更换 SMTP 主机或端口时，重新填写完整账号和密码。
 3. 保存邮件模板并预览后，向白名单内单个收件邮箱试发。结果 `ACCEPTED` 表示 SMTP 服务器已接收，可在授权测试邮箱核验收件。服务端明确拒绝会显示失败。连接中断等不明确情况会保留待确认，避免自动重发。 [SMTP 接收与投递责任](https://www.rfc-editor.org/rfc/rfc5321.html#section-6.1)
 
+「个人详情 → 邮箱绑定」使用当前 SMTP 连接，并沿用测试收件白名单。配置完成后，可在授权收件邮箱验证绑定和更改流程。无可用 SMTP 配置时，系统返回暂不可用。生产独立发件通道尚无配置入口。
+
 已有部署管理的 SMTP 凭据可通过「部署登记的凭据引用」选择。若引用为 `smtp_test`，运行环境使用 `WEARBASE_INTEGRATION_SMTP_TEST_SMTP_USERNAME` 和 `WEARBASE_INTEGRATION_SMTP_TEST_SMTP_PASSWORD` 提供账号和密码。
 
 模板变量写作 `{{name}}`。变量名以英文字母或下划线开头，后续可用英文字母、数字和下划线，最长 48 字符。HTML 正文只允许在普通文本节点插入变量，例如 `<p>{{name}}</p>`。标签、属性、注释和脚本、样式、标题等特殊文本区使用静态内容。

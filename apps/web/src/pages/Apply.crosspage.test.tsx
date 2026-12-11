@@ -28,6 +28,7 @@ function renderFlow(initialEntries: string[] = ["/access/apply"]) {
 
 async function submitUncertain() {
   fireEvent.change(screen.getByLabelText(/姓名/), { target: { value: "新员工" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "提交申请" }));
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "查询申请进度" })).toBeInTheDocument(),
@@ -51,6 +52,7 @@ describe("Apply uncertain submission across pages", () => {
       status: "PENDING",
       displayName: "新员工",
       roleId: undefined,
+      departmentId: undefined,
       revision: "1",
     });
 

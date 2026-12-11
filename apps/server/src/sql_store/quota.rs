@@ -6,7 +6,7 @@ use super::SqlStore;
 use crate::{
     domain::{
         ApiError, BusinessCode,
-        quota::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget},
+        quota::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget, RuleWithDefault},
     },
     service::Clock,
     store::WriteAuth,
@@ -24,17 +24,29 @@ impl SqlStore {
         now: time::OffsetDateTime,
     ) -> Result<RequestRules, ApiError> {
         use laravel::db;
+        let scoped = endpoint.role_scoped();
         let name = endpoint.name();
         let now = now.unix_timestamp();
         let row = db::query!(
             "SELECT e.revision, e.max_requests, e.window_seconds, p.user_id,
                     p.revision AS personal_revision, p.max_requests AS personal_max,
-                    p.window_seconds AS personal_window
+                    p.window_seconds AS personal_window,
+                    d.revision AS default_revision, d.max_requests AS default_max,
+                    d.window_seconds AS default_window, COALESCE(acl.allowed, true) AS rpc_allowed
              FROM (VALUES (CAST({name} AS text))) AS target(endpoint)
              LEFT JOIN admin_endpoint_limits e ON e.endpoint = target.endpoint
+             LEFT JOIN admin_default_limit d ON d.singleton
              LEFT JOIN admin_sessions s ON s.token = {token} AND s.expires_at > {now}
              LEFT JOIN admin_personal_limits p ON p.user_id = s.user_id AND p.max_requests IS NOT \
-             NULL"
+             NULL
+             LEFT JOIN LATERAL (
+                SELECT CASE WHEN bool_or(r.id = 'admin') THEN true
+                    WHEN bool_or(r.allowed_rpcs IS NOT NULL)
+                    THEN COALESCE(bool_or(jsonb_exists(r.allowed_rpcs, target.endpoint)), false)
+                    ELSE true END AS allowed
+                FROM user_roles u JOIN roles r ON r.id = u.role_id
+                WHERE {scoped} AND u.user_id = s.user_id
+             ) acl ON true"
         )
         .use_write_connection()
         .select_one()
@@ -42,6 +54,11 @@ impl SqlStore {
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
         let endpoint = row_rule(&row)?;
+        let default = rule_from_columns(
+            row.try_get("default_revision").map_err(|_| unavailable())?,
+            row.try_get("default_max").map_err(|_| unavailable())?,
+            row.try_get("default_window").map_err(|_| unavailable())?,
+        )?;
         let user_id: Option<String> = row.try_get("user_id").map_err(|_| unavailable())?;
         let personal = user_id
             .map(|id| -> Result<_, ApiError> {
@@ -54,7 +71,26 @@ impl SqlStore {
                 Ok((id, rule))
             })
             .transpose()?;
-        Ok(RequestRules { endpoint, personal })
+        Ok(RequestRules {
+            rpc_allowed: row.try_get("rpc_allowed").map_err(|_| unavailable())?,
+            endpoint,
+            default,
+            personal,
+        })
+    }
+
+    async fn default_quota_rule() -> Result<QuotaRule, ApiError> {
+        use laravel::db;
+        let row = db::query!(
+            "SELECT revision, max_requests, window_seconds FROM admin_default_limit WHERE \
+             singleton"
+        )
+        .use_write_connection()
+        .select_one()
+        .await
+        .map_err(|_| unavailable())?;
+        row.as_ref()
+            .map_or_else(|| Ok(QuotaRule::default()), row_rule)
     }
 
     async fn target_rule(&self, target: RuleTarget<'_>) -> Result<QuotaRule, ApiError> {
@@ -92,11 +128,14 @@ impl SqlStore {
         target: RuleTarget<'_>,
         auth: &WriteAuth<'_>,
         clock: &dyn Clock,
-    ) -> Result<QuotaRule, ApiError> {
+    ) -> Result<RuleWithDefault, ApiError> {
         laravel::db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
             self.authorize_locked(auth, clock.now_utc()).await?;
-            Ok(self.target_rule(target).await?)
+            Ok(RuleWithDefault {
+                rule: self.target_rule(target).await?,
+                default: Self::default_quota_rule().await?,
+            })
         })
         .await
         .map_err(|error| super::recover_api_error(&error))
@@ -106,7 +145,7 @@ impl SqlStore {
         &self,
         auth: &WriteAuth<'_>,
         clock: &dyn Clock,
-    ) -> Result<HashMap<Endpoint, QuotaRule>, ApiError> {
+    ) -> Result<(HashMap<Endpoint, QuotaRule>, QuotaRule), ApiError> {
         use laravel::db;
         db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
@@ -126,7 +165,7 @@ impl SqlStore {
                     rules.insert(endpoint, row_rule(row)?);
                 }
             }
-            Ok(rules)
+            Ok((rules, Self::default_quota_rule().await?))
         })
         .await
         .map_err(|error| super::recover_api_error(&error))
@@ -139,7 +178,7 @@ impl SqlStore {
         expected_revision: i64,
         auth: &WriteAuth<'_>,
         clock: &dyn Clock,
-    ) -> Result<QuotaRule, ApiError> {
+    ) -> Result<RuleWithDefault, ApiError> {
         use laravel::db;
         db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
@@ -187,7 +226,50 @@ impl SqlStore {
             if updated.rows_affected() == 0 {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
             }
-            Ok(QuotaRule { revision, quota })
+            Ok(RuleWithDefault {
+                rule: QuotaRule { revision, quota },
+                default: Self::default_quota_rule().await?,
+            })
+        })
+        .await
+        .map_err(|error| super::recover_api_error(&error))
+    }
+
+    pub(crate) async fn set_default_quota_rule(
+        &self,
+        quota: Quota,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        clock: &dyn Clock,
+    ) -> Result<QuotaRule, ApiError> {
+        use laravel::db;
+        let max_requests = i32::try_from(quota.max_requests).map_err(|_| ApiError::internal())?;
+        let window_seconds =
+            i32::try_from(quota.window_seconds).map_err(|_| ApiError::internal())?;
+        db::transaction(async |_tx| {
+            self.lock_sensitive_write().await?;
+            self.authorize_locked(auth, clock.now_utc()).await?;
+            let revision = Self::default_quota_rule()
+                .await?
+                .next_revision(expected_revision)?;
+            let result = db::query!(
+                "INSERT INTO admin_default_limit (singleton, revision, max_requests, \
+                 window_seconds)
+                 VALUES (true, {revision}, {max_requests}, {window_seconds})
+                 ON CONFLICT (singleton) DO UPDATE SET revision = EXCLUDED.revision,
+                   max_requests = EXCLUDED.max_requests, window_seconds = EXCLUDED.window_seconds
+                 WHERE admin_default_limit.revision = {expected_revision}"
+            )
+            .insert()
+            .await
+            .map_err(|_| unavailable())?;
+            if result.rows_affected() == 0 {
+                return Err(ApiError::new(BusinessCode::RevisionConflict).into());
+            }
+            Ok(QuotaRule {
+                revision,
+                quota: Some(quota),
+            })
         })
         .await
         .map_err(|error| super::recover_api_error(&error))

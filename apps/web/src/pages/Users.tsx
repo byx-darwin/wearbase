@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
 import type { AssignRoleRequest, Role, User } from "../api/types";
@@ -13,6 +13,7 @@ import {
   setPendingWrite,
   type PendingWritePhase,
 } from "../lib/pendingWrites";
+import { departmentPath } from "../lib/departments";
 import { useAllPages } from "../lib/useAllPages";
 import { Alert } from "../components/Alert";
 import { Button } from "../components/Button";
@@ -27,6 +28,10 @@ import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { StatusBadge } from "../components/StatusBadge";
 import { ForbiddenPage } from "./errors/ForbiddenPage";
+import { Pencil } from "lucide-react";
+import { UserProfileDrawer } from "./UserProfileDrawer";
+import "./integrations/operations.css";
+
 
 interface AssignState {
   user: User;
@@ -76,6 +81,21 @@ export function Users() {
     { enabled: canReadRoles },
   );
 
+  const departmentKey = useSessionQueryKey(["departments"]);
+  const directory = useQuery({
+    queryKey: departmentKey,
+    queryFn: () => api.listDepartments(),
+    retry: false,
+  });
+  const [departmentId, setDepartmentId] = useState("");
+  const [search, setSearch] = useState("");
+  const [editing, setEditing] = useState<User>();
+  const [page, setPage] = useState(0);
+  const pageSize = 20;
+  const canManage = hasPermission(session, "user:manage");
+  const canShowActions = canAssign || canManage;
+
+  const departments = directory.data?.items ?? [];
   const [assignState, setAssignState] = useState<AssignState | null>(null);
   const [pending, setPending] = useState<PendingAssign | null>(null);
   const [confirmation, setConfirmation] = useState<AssignConfirmation | null>(null);
@@ -91,7 +111,17 @@ export function Users() {
     return <ForbiddenPage />;
   }
 
-  const users = usersQuery.data ?? [];
+  const needle = search.trim().toLowerCase();
+  const users = (usersQuery.data ?? []).filter(user =>
+    (!departmentId || user.departmentId === departmentId) &&
+    (!needle || [user.userId, user.displayName].some(value => value.toLowerCase().includes(needle))));
+  const pageIndex = Math.min(page, Math.max(0, Math.ceil(users.length / pageSize) - 1));
+  const visibleUsers = users.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize);
+  function loginTime(user: User) {
+    return user.lastLoginAt ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" })
+      .format(new Date(user.lastLoginAt)) : "—";
+  }
+
   const roles = rolesQuery.data ?? [];
   const readOnly = pending !== null;
 
@@ -327,10 +357,23 @@ export function Users() {
     <>
       <PageHeader
         title="用户管理"
-        subtitle="查看后台用户及其角色（单 App，无需选择应用）"
+        actions={departments.length ? <Field label="部门" htmlFor="userDepartmentFilter">
+          <select id="userDepartmentFilter" className="input" value={departmentId}
+            onChange={event => { setDepartmentId(event.target.value); setPage(0); }}>
+            <option value="">全部部门</option>
+            {departments.map(item => <option key={item.id} value={item.id}>{departmentPath(departments, item.id)}</option>)}
+          </select>
+        </Field> : undefined}
       />
 
       {notice ? <Alert kind={notice.kind}>{notice.text}</Alert> : null}
+      <div className="wearbase-operations-toolbar">
+        <Field label="搜索用户" htmlFor="userSearch">
+          <input className="input" id="userSearch" type="search" value={search}
+            onChange={event => { setSearch(event.target.value); setPage(0); }} />
+        </Field>
+      </div>
+
 
       <ListState
         loading={usersQuery.isLoading}
@@ -351,16 +394,19 @@ export function Users() {
                   <tr>
                     <th>用户</th>
                     <th>用户 ID</th>
+                    {departments.length ? <th>部门</th> : null}
                     <th>状态</th>
                     <th>角色</th>
-                    {canAssign ? <th>操作</th> : null}
+                    <th>最近登录</th>
+                    {canShowActions ? <th>操作</th> : null}
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((user) => (
+                  {visibleUsers.map((user) => (
                     <tr key={user.userId}>
                       <td>{user.displayName}</td>
                       <td className="mono">{user.userId}</td>
+                      {departments.length ? <td>{user.departmentId ? departmentPath(departments, user.departmentId) : "—"}</td> : null}
                       <td>
                         <StatusBadge status={user.status} />
                       </td>
@@ -371,13 +417,14 @@ export function Users() {
                           </span>
                         ))}
                       </td>
-                      {canAssign ? (
-                        <td>
-                          <Button variant="secondary" onClick={() => openAssign(user)}>
-                            分配角色
-                          </Button>
-                        </td>
-                      ) : null}
+                      <td>{loginTime(user)}</td>
+                      {canShowActions ? <td>
+                        {canManage ? <Button className="wearbase-operation-icon" variant="ghost"
+                          aria-label={`编辑 ${user.displayName}`} onClick={() => setEditing(user)}>
+                          <Pencil size={18} aria-hidden="true" />
+                        </Button> : null}
+                        {canAssign ? <Button variant="secondary" onClick={() => openAssign(user)}>分配角色</Button> : null}
+                      </td> : null}
                     </tr>
                   ))}
                 </tbody>
@@ -385,12 +432,16 @@ export function Users() {
             </div>
 
             <div className="card-rows">
-              {users.map((user) => (
+              {visibleUsers.map((user) => (
                 <div className="card-row" key={user.userId}>
                   <div className="card-row__label">用户</div>
                   <div className="card-row__value">{user.displayName}</div>
                   <div className="card-row__label">用户 ID</div>
                   <div className="card-row__value mono">{user.userId}</div>
+                  {user.departmentId ? <>
+                    <div className="card-row__label">部门</div>
+                    <div className="card-row__value">{departmentPath(departments, user.departmentId) || user.departmentId}</div>
+                  </> : null}
                   <div className="card-row__label">状态</div>
                   <div className="card-row__value">
                     <StatusBadge status={user.status} />
@@ -403,6 +454,11 @@ export function Users() {
                       </span>
                     ))}
                   </div>
+                  <div className="card-row__label">最近登录</div>
+                  <div className="card-row__value">{loginTime(user)}</div>
+                  {canManage ? <Button variant="secondary" block onClick={() => setEditing(user)}>
+                    编辑资料
+                  </Button> : null}
                   {canAssign ? (
                     <div style={{ marginTop: 12 }}>
                       <Button variant="secondary" block onClick={() => openAssign(user)}>
@@ -413,9 +469,34 @@ export function Users() {
                 </div>
               ))}
             </div>
+            {users.length > pageSize ? <nav className="wearbase-operations-pager" aria-label="用户列表分页">
+              <span>第 {pageIndex + 1} 页，共 {Math.ceil(users.length / pageSize)} 页</span>
+              <div>
+                <Button variant="secondary" disabled={pageIndex === 0} onClick={() => setPage(pageIndex - 1)}>上一页</Button>
+                <Button variant="secondary" disabled={(pageIndex + 1) * pageSize >= users.length}
+                  onClick={() => setPage(pageIndex + 1)}>下一页</Button>
+              </div>
+            </nav> : null}
           </>
         )}
       </ListState>
+
+      {editing ? <UserProfileDrawer key={editing.userId} user={editing} departments={departments} self={editing.userId === session?.userId}
+        onClose={() => setEditing(undefined)}
+        onReload={async (id) => {
+          const latest = await usersQuery.refetchManual();
+          if (latest.error) throw latest.error;
+          const user = latest.data?.find(item => item.userId === id);
+          if (!user) throw new Error("User removed");
+          setEditing(user);
+          return user;
+        }}
+        onSaved={() => {
+          setEditing(undefined);
+          setNotice({ kind: "success", text: "用户资料已保存" });
+          void usersQuery.refetchManual();
+          void directory.refetch();
+        }} /> : null}
 
       <Dialog
         open={assignState !== null && confirmation === null && stepUp === null}

@@ -23,6 +23,8 @@ const USER_A: User = {
   displayName: "测试 A",
   status: "ACTIVE",
   roleIds: [],
+  departmentId: undefined,
+  lastLoginAt: undefined,
   revision: "1",
 };
 
@@ -40,6 +42,7 @@ function AdminSignIn() {
 }
 
 function renderUsers() {
+  vi.spyOn(api, "listDepartments").mockResolvedValue({ items: [] });
   const queryClient = new QueryClient();
   return render(
     <QueryClientProvider client={queryClient}>

@@ -128,6 +128,308 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(verified["code"], 200, verified)
         return verified["data"], self.cookies_of(response)
 
+    def test_should_persist_registered_menu_preferences_and_audit_the_write(self):
+        self.start_server()
+        _, admin = self.login("admin-code")
+        _, reviewer = self.login("reviewer-code")
+        list_route = "/api/admin/v1/IamService/ListMenuRules"
+        save_route = "/api/admin/v1/IamService/SaveMenuRule"
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        self.assertEqual(self.request("POST", list_route, {})[0].status, 401)
+        response, initial = self.request("POST", list_route, {}, headers(reviewer))
+        self.assertEqual((response.status, initial["data"]["items"]), (200, []))
+        draft = {"path": "/admin/users", "title": "成员账号", "sortOrder": 50, "hidden": True, "expectedRevision": "0"}
+        self.assertEqual(self.request("POST", save_route, draft, headers(reviewer))[0].status, 403)
+        for path in ("https://example.test/", "/admin/unknown", "/admin/rules"):
+            self.assertEqual(self.request("POST", save_route, {**draft, "path": path}, headers(admin))[0].status, 400)
+        response, saved = self.request("POST", save_route, draft, headers(admin))
+        self.assertEqual(response.status, 200, saved)
+        request_id = response.getheader("X-Request-Id")
+        self.assertEqual(saved["data"], {"path": "/admin/users", "title": "成员账号",
+                         "sortOrder": 50, "hidden": True, "revision": "1"})
+        self.assertEqual(self.request("POST", save_route, draft, headers(admin))[0].status, 409)
+        _, listing = self.request("POST", list_route, {}, headers(reviewer))
+        self.assertEqual(listing["data"]["items"], [saved["data"]])
+        self.assertEqual(self.request("POST", "/api/admin/v1/IamService/ListUsers", {}, headers(reviewer))[0].status, 200)
+
+        _, events = self.request("POST", "/api/admin/v1/AuditService/ListEvents",
+            {"requestId": request_id}, headers(admin))
+        self.assertEqual(events["data"]["items"][0]["method"], "AUDIT_METHOD_SAVE_MENU_RULE")
+        _, reset = self.request("POST", save_route, {"path": "/admin/users", "expectedRevision": "1"}, headers(admin))
+        self.assertEqual(reset["data"], {"path": "/admin/users", "revision": "2"})
+
+    def test_should_list_routed_api_resources_only_with_dictionary_permission(self):
+        self.start_server()
+        route = "/api/admin/v1/IamService/ListApiResources"
+        response, _ = self.request("POST", route, {})
+        self.assertEqual(response.status, 401)
+
+        _, reviewer = self.login("reviewer-code")
+        _, admin = self.login("admin-code")
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}"}
+
+        response, body = self.request("POST", route, {}, headers(reviewer))
+        self.assertEqual(response.status, 403)
+        self.assertEqual(body["code"], 40302)
+        response, body = self.request("POST", route, {}, headers(admin))
+        self.assertEqual(response.status, 200)
+        items = {item["rpc"]: item for item in body["data"]["items"]}
+        self.assertEqual(len(items), len(body["data"]["items"]))
+        session = {key: value for key, value in items["AuthService/GetSession"].items() if key != "roleScoped"}
+        self.assertEqual(session, {
+            "rpc": "AuthService/GetSession", "jsonMethod": "GET",
+            "jsonPath": "/api/admin/v1/session",
+            "protobufPath": "/pb/admin/v1/AuthService/GetSession",
+        })
+        self.assertEqual(items["IamService/ListApiResources"]["jsonMethod"], "POST")
+        self.assertGreater(len(items), 20)
+
+    def test_should_edit_user_and_revoke_sessions_when_disabled(self):
+        self.start_server()
+        base = "/api/admin/v1/"
+
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}",
+                    "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        admin, admin_cookie = self.login("admin-code")
+        reviewer, reviewer_cookie = self.login("reviewer-code")
+        body = {"userId": reviewer["userId"], "displayName": "Updated Reviewer",
+                "status": "DISABLED", "expectedRevision": "1"}
+        route = base + "IamService/UpdateUser"
+        response, result = self.request("POST", route, body, headers(reviewer_cookie))
+        self.assertEqual(response.status, 403, result)
+        response, result = self.request("POST", route, {**body, "userId": admin["userId"]}, headers(admin_cookie))
+        self.assertEqual(response.status, 403, result)
+        response, result = self.request("POST", route, body, headers(admin_cookie))
+        self.assertEqual(response.status, 200, result)
+        record = result["data"]
+        self.assertEqual(record["displayName"], "Updated Reviewer")
+        self.assertEqual(record["status"], "DISABLED")
+        self.assertEqual(record["revision"], "2")
+        self.assertTrue(record["lastLoginAt"])
+        response, result = self.request("GET", base + "session", headers=headers(reviewer_cookie))
+        self.assertEqual(response.status, 401, result)
+        response, start = self.request("POST", base + "AuthService/StartLogin", {"purpose": "LOGIN"})
+        nonce = self.cookies_of(response)["wb_login_nonce"]
+        response, result = self.request("POST", base + "AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": "reviewer-code"},
+            {"Cookie": f"wb_login_nonce={nonce}"})
+        self.assertEqual(response.status, 403, result)
+        response, result = self.request("POST", route, body, headers(admin_cookie))
+        self.assertEqual(response.status, 409, result)
+
+    def test_should_provision_selected_department_and_protect_directory_changes(self):
+        self.start_server()
+        base = "/api/admin/v1/"
+        request = lambda route, body=None, headers=None: self.request("POST", base + route, body or {}, headers)
+
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}",
+                    "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        _, admin = self.login("admin-code")
+        _, reviewer = self.login("reviewer-code")
+        save = "AccessService/SaveDepartment"
+        list_route = "AccessService/ListDepartments"
+        response, body = request(list_route)
+        self.assertEqual(response.status, 401, body)
+        response, body = request(save, {"name": "Operations"}, headers(reviewer))
+        self.assertEqual(response.status, 403, body)
+        response, body = request(save, {"name": "Operations"}, headers(admin))
+        self.assertEqual(response.status, 200, body)
+        parent = body["data"]["id"]
+        response, body = request(save, {"name": "QA", "parentId": parent}, headers(admin))
+        self.assertEqual(response.status, 200, body)
+        child = body["data"]["id"]
+        response, body = request(save, {"id": parent, "name": "Operations", "parentId": child,
+                                       "expectedRevision": "1"}, headers(admin))
+        self.assertEqual(response.status, 400, body)
+
+        response, start = request("AuthService/StartLogin", {"purpose": "APPLY"})
+        nonce = self.cookies_of(response)["wb_login_nonce"]
+        _, completed = request("AuthService/CompleteEnterpriseLogin",
+                               {"state": start["data"]["state"], "code": "fixture-code"},
+                               {"Cookie": f"wb_login_nonce={nonce}"})
+        proof = completed["data"]["applicationProof"]
+        response, body = request(list_route, {"applicationProof": proof})
+        self.assertEqual(response.status, 200, body)
+        self.assertEqual([row["id"] for row in body["data"]["items"]], [parent, child])
+        self.assertFalse(any("memberCount" in row for row in body["data"]["items"]))
+        application = {"applicationProof": proof, "displayName": "Department Fixture"}
+        response, body = request("AccessService/Apply", {**application, "departmentId": "0" * 32})
+        self.assertEqual(response.status, 400, body)
+        response, body = request("AccessService/Apply", {**application, "departmentId": child})
+        self.assertEqual(response.status, 200, body)
+        application_id = body["data"]["applicationId"]
+        response, body = request("AccessService/GetApplication", {"applicationId": application_id}, headers(reviewer))
+        self.assertEqual(response.status, 200, body)
+        self.assertEqual(body["data"]["departmentId"], child)
+        response, body = request("AccessService/Review", {"applicationId": application_id,
+                                 "decision": "APPROVE", "expectedRevision": "1"}, headers(reviewer))
+        self.assertEqual(response.status, 200, body)
+        response, body = request("IamService/ListUsers", {}, headers(admin))
+        self.assertEqual(response.status, 200, body)
+        fixture = next(row for row in body["data"]["items"] if row["displayName"] == "Department Fixture")
+        self.assertEqual(fixture["departmentId"], child)
+        self.assertEqual(fixture["roleIds"], [])
+        response, body = request(save, {"id": child, "delete": True, "expectedRevision": "1"}, headers(admin))
+        self.assertEqual(response.status, 409, body)
+
+    def test_should_list_access_applications_only_for_reviewers(self):
+        self.start_server()
+        route = "/api/admin/v1/AccessService/ListApplications"
+        response, denied = self.request("POST", route, {})
+        self.assertEqual(response.status, 401, denied)
+        response, start = self.request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "APPLY"})
+        nonce = self.cookies_of(response)["wb_login_nonce"]
+        _, completed = self.request(
+            "POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": "fixture-code"},
+            {"Cookie": f"wb_login_nonce={nonce}"},
+        )
+        proof = completed["data"]["applicationProof"]
+        _, applied = self.request("POST", "/api/admin/v1/AccessService/Apply", {
+            "applicationProof": proof, "displayName": "Directory Fixture",
+        })
+        _, cookies = self.login("reviewer-code")
+        headers = {"Cookie": f"wb_session={cookies['wb_session']}"}
+        response, listing = self.request("POST", route, {"search": "directory", "status": "PENDING"}, headers)
+        self.assertEqual(response.status, 200, listing)
+        items = listing["data"].get("items", [])
+        self.assertEqual([item["applicationId"] for item in items], [applied["data"]["applicationId"]])
+        self.assertEqual(items[0]["displayName"], "Directory Fixture")
+        self.assertNotIn("subject", items[0])
+        self.assertNotIn("note", items[0])
+        _, filtered = self.request("POST", route, {"search": "directory", "status": "REJECTED"}, headers)
+        self.assertEqual(filtered["data"].get("items", []), [])
+
+    def test_should_rotate_authenticator_only_after_reauthentication_and_both_codes(self):
+        self.start_server()
+        prefix = "/api/admin/v1/AuthService/"
+        origin = "https://admin.example.test"
+
+        def call(rpc, body, headers=None, status=200):
+            response, result = self.request("POST", prefix + rpc, body, headers)
+            self.assertEqual(response.status, status, (result or {}).get("msg"))
+            return response, result.get("data")
+
+        def login_challenge():
+            nonce_response, start = call("StartLogin", {"purpose": "LOGIN"})
+            nonce = self.cookies_of(nonce_response)["wb_login_nonce"]
+            _, login = call("CompleteEnterpriseLogin", {"state": start["state"], "code": "admin-code"},
+                            {"Cookie": f"wb_login_nonce={nonce}"})
+            return login["challenge"]
+
+        initial = login_challenge()
+        _, binding = call("BeginTotpBinding", {"challenge": initial})
+        now = time.time()
+        old_secret = binding["secret"]
+        signed_in, _ = call("VerifyTotp", {"challenge": initial, "code": totp_code(old_secret, now - 30)})
+        cookies = self.cookies_of(signed_in)
+        browser = {"Cookie": f"wb_session={cookies['wb_session']}",
+                   "X-CSRF-Token": cookies["XSRF-TOKEN"], "Origin": origin}
+        call("StartTotpReplacement", {}, {**browser, "Origin": "https://other.example.test"}, 401)
+        start_response, start = call("StartTotpReplacement", {}, browser)
+        reauth_browser = {**browser, "Cookie": browser["Cookie"] + "; wb_totp_replacement_nonce=" +
+                         self.cookies_of(start_response)["wb_totp_replacement_nonce"]}
+        callback = {"state": start["state"], "code": "admin-code"}
+        call("VerifyTotpReplacementIdentity", callback, browser, 401)
+        _, reauth = call("VerifyTotpReplacementIdentity", callback, reauth_browser)
+        challenge = reauth["challenge"]
+        call("VerifyTotpReplacementIdentity", callback, reauth_browser, 401)
+        old_code = totp_code(old_secret, now)
+        call("VerifyTotp", {"challenge": challenge, "code": old_code}, status=401)
+        call("BeginTotpReplacement", {"challenge": challenge, "code": ""}, browser, 401)
+        _, pending = call("BeginTotpReplacement", {"challenge": challenge, "code": old_code}, browser)
+        call("BeginTotpReplacement", {"challenge": challenge, "code": old_code}, browser, 401)
+        call("ConfirmTotpReplacement", {"ticket": pending["ticket"], "code": ""}, browser, 401)
+        current_login = login_challenge()
+        call("VerifyTotp", {"challenge": current_login, "code": totp_code(old_secret, now + 30)})
+        device = {"ticket": pending["ticket"], "code": totp_code(pending["secret"], now - 30)}
+        confirmed, _ = call("ConfirmTotpReplacement", device, browser)
+        request_id = confirmed.getheader("X-Request-Id")
+        self.assertTrue(request_id)
+        call("ConfirmTotpReplacement", device, browser, 401)
+        response, audit = self.request("POST", "/api/admin/v1/AuditService/ListEvents",
+                                       {"requestId": request_id}, browser)
+        self.assertEqual(response.status, 200)
+        matches = audit["data"]["items"]
+        self.assertEqual([(
+            event["requestId"], event["actorUserId"], event["method"], event["outcome"]
+        ) for event in matches], [
+            (request_id, "admin", "AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT", "AUDIT_OUTCOME_SUCCEEDED")
+        ])
+        current_login = login_challenge()
+        call("VerifyTotp", {"challenge": current_login, "code": totp_code(old_secret, now + 30)}, status=401)
+        call("VerifyTotp", {"challenge": current_login, "code": totp_code(pending["secret"], now)})
+
+    def test_should_enforce_explicit_grant_scope_on_role_assignment_and_approval(self):
+        self.start_server(SENSITIVE_CONFIRMATION="true")
+        _, admin = self.login("admin-code")
+        _, reviewer = self.login("reviewer-code")
+        def credentials(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+        admin_browser, reviewer_browser = credentials(admin), credentials(reviewer)
+        def call(path, payload, browser, expected):
+            response, result = self.request("POST", "/api/admin/v1/" + path, payload, browser)
+            self.assertEqual(response.status, expected, (result or {}).get("msg"))
+            return result["data"]
+        policy = {"operation": "SET_ROLE_PERMISSIONS", "ttlSeconds": 120, "required": False, "expectedRevision": "1"}
+        call("SecurityService/SetStepUpPolicy", policy, admin_browser, 200)
+        write = {"roleId": "reviewer", "expectedRevision": "1",
+                 "permissions": ["access:review", "user:read", "role:read", "user:role:assign"],
+                 "grantScope": {"roleIds": []}}
+        preview = call("IamService/SetRolePermissions", write, admin_browser, 409)
+        self.assertEqual(preview["diff"]["after"]["grantScope"], {"roleIds": []})
+        write["confirmationToken"] = preview["confirmationToken"]
+        call("IamService/SetRolePermissions", write, admin_browser, 200)
+        response, denied = self.request("POST", "/api/admin/v1/IamService/AssignRole",
+            {"userId": "admin_reviewer", "roleId": "viewer", "expectedRevision": "1"}, reviewer_browser)
+        self.assertEqual((response.status, denied["code"]), (403, 40302))
+        nonce_response, start = self.request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "APPLY"})
+        nonce = self.cookies_of(nonce_response)["wb_login_nonce"]
+        _, read = self.request("POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": "fixture-code"}, {"Cookie": f"wb_login_nonce={nonce}"})
+        _, application = self.request("POST", "/api/admin/v1/AccessService/Apply",
+            {"applicationProof": read["data"]["applicationProof"], "displayName": "Scope Fixture"})
+        response, denied = self.request("POST", "/api/admin/v1/AccessService/Review",
+            {"applicationId": application["data"]["applicationId"], "decision": "APPROVE", "roleId": "viewer",
+             "expectedRevision": "1"}, reviewer_browser)
+        self.assertEqual((response.status, denied["code"]), (403, 40302))
+
+    def test_should_apply_a_role_rpc_allowlist_on_authenticated_requests(self):
+        self.start_server(SENSITIVE_CONFIRMATION="false")
+        _, admin = self.login("admin-code")
+        def session(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+        response, _ = self.request("POST", "/api/admin/v1/SecurityService/SetStepUpPolicy",
+            {"operation": "SET_ROLE_PERMISSIONS", "required": False, "ttlSeconds": 120, "expectedRevision": "1"},
+            session(admin))
+        self.assertEqual(response.status, 200)
+        response, written = self.request("POST", "/api/admin/v1/IamService/SetRolePermissions", {
+            "roleId": "reviewer", "permissions": ["access:review", "role:read", "user:read", "user:role:assign"],
+            "expectedRevision": "1", "rpcScope": {"rpcNames": ["IamService/ListRoles"]},
+        }, session(admin))
+        self.assertEqual(response.status, 200, (written or {}).get("msg"))
+        _, reviewer = self.login("reviewer-code")
+        response, denied = self.request("POST", "/api/admin/v1/IamService/ListUsers", {}, session(reviewer))
+        self.assertEqual((response.status, denied["code"]), (403, 40302))
+        response, _ = self.request("POST", "/api/admin/v1/IamService/ListRoles", {}, session(reviewer))
+        self.assertEqual(response.status, 200)
+        response, _ = self.request("GET", "/api/admin/v1/session", headers=session(reviewer))
+        self.assertEqual(response.status, 200)
+        response, _ = self.request("POST", "/api/admin/v1/AuthService/Logout", {}, session(reviewer))
+        self.assertEqual(response.status, 200)
+
     def test_should_return_json_envelope_for_routing_errors(self):
         self.start_server()
         prefix = "/api/admin/v1/AuthService/"
@@ -319,6 +621,45 @@ class AdminApiTest(unittest.TestCase):
 
         response, denied = self.request("POST", listing, {}, headers(reviewer))
         self.assertEqual(response.status, 403, denied)
+
+    def test_should_change_default_quota_without_overriding_custom_endpoints(self):
+        self.start_server()
+        _, admin = self.login("admin-code")
+        _, reviewer = self.login("reviewer-code")
+
+        def headers(cookies):
+            return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"],
+                    "Origin": "https://admin.example.test"}
+
+        base = "/api/admin/v1/RateLimitService/"
+        users = "IamService/ListUsers"
+        roles = "IamService/ListRoles"
+        _, original = self.request("POST", base + "ListRules", {}, headers(admin))
+        self.assertEqual(original["data"]["defaultRule"]["revision"], "0")
+        self.assertEqual(self.request("POST", base + "SetRule", {
+            "endpoint": users, "maxRequests": 2, "windowSeconds": 120, "expectedRevision": "0",
+        }, headers(admin))[0].status, 200)
+
+        updated = {"maxRequests": 5, "windowSeconds": 120, "expectedRevision": "0"}
+        self.assertEqual(self.request("POST", base + "SetDefaultRule", updated, headers(reviewer))[0].status, 403)
+        self.assertEqual(self.request("POST", base + "SetDefaultRule", updated, {
+            "Cookie": f"wb_session={admin['wb_session']}", "Origin": "https://admin.example.test",
+        })[0].status, 401)
+        response, saved = self.request("POST", base + "SetDefaultRule", updated, headers(admin))
+        self.assertEqual(response.status, 200, saved)
+        self.assertEqual(saved["data"], {"maxRequests": 5, "windowSeconds": 120, "revision": "1"})
+        self.assertEqual(self.request("POST", base + "SetDefaultRule", updated, headers(admin))[0].status, 409)
+        self.assertEqual(self.request("POST", base + "SetDefaultRule",
+            {**updated, "maxRequests": 0, "expectedRevision": "1"}, headers(admin))[0].status, 400)
+
+        _, listing = self.request("POST", base + "ListRules", {}, headers(admin))
+        self.assertEqual(listing["data"]["defaultRule"], saved["data"])
+        by_endpoint = {row["endpoint"]: row for row in listing["data"]["items"]}
+        self.assertEqual((by_endpoint[users]["maxRequests"], by_endpoint[users]["inherited"]), (2, False))
+        self.assertEqual((by_endpoint[roles]["maxRequests"], by_endpoint[roles]["inherited"]), (5, True))
+        _, restored = self.request("POST", base + "SetRule",
+            {"endpoint": users, "expectedRevision": "1", "resetToDefault": True}, headers(admin))
+        self.assertEqual((restored["data"]["maxRequests"], restored["data"]["inherited"]), (5, True))
 
     def test_should_isolate_interface_quotas_and_share_one_interface_between_users(self):
         self.start_server()

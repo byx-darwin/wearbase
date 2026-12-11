@@ -7,11 +7,13 @@
 //! cross-module contract.
 
 pub(crate) mod audit;
-mod confirmation;
+pub(crate) mod confirmation;
 mod enterprise;
 pub(crate) mod integration;
+pub(crate) mod profile_email;
 pub(crate) mod quota;
 mod ratelimit;
+pub(crate) mod role_grants;
 pub(crate) mod step_up;
 pub(crate) mod totp;
 
@@ -34,12 +36,16 @@ use crate::proto::admin::v1;
 pub enum Permission {
     /// Read the user list (`user:read`).
     UserRead,
+    /// Update an approved user's administrative profile and status.
+    UserManage,
     /// Read roles (`role:read`).
     RoleRead,
     /// Read the permission dictionary (`permission:read`).
     PermissionRead,
     /// Review access applications (`access:review`).
     AccessReview,
+    /// Maintain the department directory.
+    DepartmentManage,
     /// Assign roles to users (`user:role:assign`).
     UserRoleAssign,
     /// Replace a role's permission set (`role:permission:write`).
@@ -82,9 +88,11 @@ impl Permission {
     pub fn code(self) -> &'static str {
         match self {
             Self::UserRead => "user:read",
+            Self::UserManage => "user:manage",
             Self::RoleRead => "role:read",
             Self::PermissionRead => "permission:read",
             Self::AccessReview => "access:review",
+            Self::DepartmentManage => "department:manage",
             Self::UserRoleAssign => "user:role:assign",
             Self::RolePermissionWrite => "role:permission:write",
             Self::SecurityPolicyManage => "security:policy:manage",
@@ -105,9 +113,11 @@ impl Permission {
     pub fn name(self) -> &'static str {
         match self {
             Self::UserRead => "查看用户",
+            Self::UserManage => "管理用户",
             Self::RoleRead => "查看角色",
             Self::PermissionRead => "查看权限",
             Self::AccessReview => "审批申请",
+            Self::DepartmentManage => "管理部门",
             Self::UserRoleAssign => "分配角色",
             Self::RolePermissionWrite => "配置角色权限",
             Self::SecurityPolicyManage => "管理二次验证策略",
@@ -132,9 +142,11 @@ impl Permission {
     pub fn from_code(code: &str) -> Option<Self> {
         match code {
             "user:read" => Some(Self::UserRead),
+            "user:manage" => Some(Self::UserManage),
             "role:read" => Some(Self::RoleRead),
             "permission:read" => Some(Self::PermissionRead),
             "access:review" => Some(Self::AccessReview),
+            "department:manage" => Some(Self::DepartmentManage),
             "user:role:assign" => Some(Self::UserRoleAssign),
             "role:permission:write" => Some(Self::RolePermissionWrite),
             "security:policy:manage" => Some(Self::SecurityPolicyManage),
@@ -153,12 +165,14 @@ impl Permission {
 
     /// Every known permission, in display order.
     #[must_use]
-    pub fn all() -> [Self; 16] {
+    pub fn all() -> [Self; 18] {
         [
             Self::UserRead,
+            Self::UserManage,
             Self::RoleRead,
             Self::PermissionRead,
             Self::AccessReview,
+            Self::DepartmentManage,
             Self::UserRoleAssign,
             Self::RolePermissionWrite,
             Self::SecurityPolicyManage,

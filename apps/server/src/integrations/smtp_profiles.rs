@@ -99,7 +99,7 @@ fn validate_credentials(credentials: &v1::SmtpCredentials) -> Result<(), ApiErro
     Ok(())
 }
 
-fn canonical_address(value: &str) -> Option<String> {
+pub(crate) fn canonical_address(value: &str) -> Option<String> {
     if value.len() > 254 {
         return None;
     }

@@ -10,7 +10,7 @@ pub fn register(routes: &mut Router) {
     for endpoint in ENDPOINTS {
         let rpc = endpoint.name();
         routes.post(
-            &format!("/pb/admin/v1/{rpc}"),
+            &endpoint.protobuf_path(),
             move |app: Inject<AppState>, request: Request| async move {
                 dispatch_pb(app, request, rpc).await
             },

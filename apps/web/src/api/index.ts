@@ -1,6 +1,23 @@
 import { request } from "./client";
 import { ApiError } from "./errors";
 import type {
+  BeginTotpReplacementRequest,
+  BeginTotpReplacementResponse,
+  ConfirmProfileEmailRequest,
+  GetProfileEmailRequest,
+  GetProfileEmailResponse,
+  SendProfileEmailCodeRequest,
+  SendProfileEmailCodeResponse,
+  ConfirmTotpReplacementRequest,
+  ConfirmTotpReplacementResponse,
+  StartTotpReplacementRequest,
+  VerifyTotpReplacementIdentityResponse,
+} from "../generated";
+import type {
+  DepartmentItem, ListDepartmentsResponse, ListAccessApplicationsRequest,
+  ListAccessApplicationsResponse, SaveDepartmentRequest, UserItem, UpdateUserRequest,
+} from "../generated";
+import type {
   Application,
   ListEventsRequest,
   ListEventsResponse,
@@ -27,13 +44,18 @@ import type {
   ReviewRequest,
   ReviewResponse,
   SetRolePermissionsRequest,
+  RoleGrantScope,
+  RoleRpcScope,
+  Role,
   SetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
   ListStepUpPoliciesResponse,
   GetRateLimitRuleRequest,
   ListRateLimitRulesResponse,
+  RateLimitDefaultItem,
   RateLimitRuleItem,
+  SetDefaultRateLimitRuleRequest,
   SetRateLimitRuleRequest,
   SetStepUpPolicyRequest,
   StepUpOperation,
@@ -61,15 +83,29 @@ function isAuditId(value: unknown): value is string {
   return typeof value === "string" && /^[1-9]\d{0,18}$/.test(value);
 }
 
+function isDepartmentId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+}
+
+function isDepartment(value: unknown): value is DepartmentItem {
+  return isObject(value) && isDepartmentId(value.id) && isNonEmptyString(value.name) &&
+    (value.parentId === undefined || isDepartmentId(value.parentId)) &&
+    typeof value.revision === "string" && /^[1-9]\d{0,18}$/.test(value.revision) &&
+    (value.memberCount === undefined ||
+      (typeof value.memberCount === "number" && Number.isInteger(value.memberCount) && value.memberCount >= 0));
+}
+
 function isAuditEvent(value: unknown): boolean {
   if (!isObject(value)) return false;
   const { eventId, requestId, actorUserId, method, occurredAt, outcome, businessCode } = value;
   return isAuditId(eventId) && typeof requestId === "string" &&
     /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
     (actorUserId === undefined || typeof actorUserId === "string") &&
-    (method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
+    (method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
       method === "AUDIT_METHOD_SET_STEP_UP_POLICY" || method === "AUDIT_METHOD_SET_STORAGE_CONFIG" ||
-      method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG") &&
+      method === "AUDIT_METHOD_SAVE_DEPARTMENT" || method === "AUDIT_METHOD_SAVE_MENU_RULE" ||
+      method === "AUDIT_METHOD_SAVE_SMS_SCENE" || method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG" ||
+      method === "AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT" || method === "AUDIT_METHOD_CONFIRM_PROFILE_EMAIL") &&
     typeof occurredAt === "string" && Number.isFinite(Date.parse(occurredAt)) &&
     ((outcome === "AUDIT_OUTCOME_SUCCEEDED" && businessCode === 200) ||
       (outcome === "AUDIT_OUTCOME_REJECTED" && typeof businessCode === "number" &&
@@ -110,6 +146,17 @@ function isRateLimitRule(value: unknown): value is RateLimitRuleItem {
 
 function isMatchingRule(value: unknown, target: GetRateLimitRuleRequest): value is RateLimitRuleItem {
   return isRateLimitRule(value) && value.endpoint === target.endpoint && value.userId === target.userId;
+}
+
+function isDefaultRateLimitRule(value: unknown): value is RateLimitDefaultItem {
+  if (!isObject(value)) return false;
+  const { maxRequests, windowSeconds, revision } = value;
+  if (typeof revision !== "string" || !/^(0|[1-9]\d{0,18})$/.test(revision)) return false;
+  const deploymentDefault = revision === "0";
+  return typeof maxRequests === "number" && Number.isInteger(maxRequests)
+    && maxRequests >= (deploymentDefault ? 0 : 1) && maxRequests <= (deploymentDefault ? 0xffffffff : 1_000_000)
+    && typeof windowSeconds === "number" && Number.isInteger(windowSeconds)
+    && windowSeconds >= 1 && windowSeconds <= (deploymentDefault ? 0xffffffff : 3600);
 }
 
 function invalidResponse(): ApiError {
@@ -167,7 +214,8 @@ function assertApplication(data: unknown): void {
   if (data.revision !== undefined && typeof data.revision !== "string") {
     throw invalidResponse();
   }
-  if (data.roleId !== undefined && typeof data.roleId !== "string") {
+  if ((data.roleId !== undefined && typeof data.roleId !== "string") ||
+      (data.departmentId !== undefined && !isDepartmentId(data.departmentId))) {
     throw invalidResponse();
   }
 }
@@ -245,14 +293,25 @@ function isUserItem(value: unknown): boolean {
     (value.displayName === undefined || typeof value.displayName === "string") &&
     (value.status === undefined || typeof value.status === "string") &&
     isStringArray(value.roleIds) &&
-    (value.revision === undefined || typeof value.revision === "string")
+    (value.revision === undefined || typeof value.revision === "string") &&
+    (value.departmentId === undefined || isDepartmentId(value.departmentId)) &&
+    (value.lastLoginAt === undefined || (typeof value.lastLoginAt === "string" && Number.isFinite(Date.parse(value.lastLoginAt))))
   );
+}
+
+function isRoleScope(value: unknown, field: "roleIds" | "rpcNames"): boolean {
+  return value === undefined || (isObject(value) &&
+    (value[field] === undefined || isStringArray(value[field])) &&
+    (value.inherited === undefined || typeof value.inherited === "boolean"));
 }
 
 function isRoleItem(value: unknown): boolean {
   return (
     isObject(value) &&
     isNonEmptyString(value.roleId) &&
+    (value.canEditGrantScope === undefined || typeof value.canEditGrantScope === "boolean") &&
+    isRoleScope(value.grantScope, "roleIds") &&
+    isRoleScope(value.rpcScope, "rpcNames") &&
     (value.name === undefined || typeof value.name === "string") &&
     isStringArray(value.permissions) &&
     (value.revision === undefined || typeof value.revision === "string")
@@ -327,6 +386,89 @@ export const api = {
     });
   },
 
+  getProfileEmail(manual = false): Promise<GetProfileEmailResponse> {
+    const body: GetProfileEmailRequest = {};
+    return request<GetProfileEmailResponse>("/ProfileService/GetEmail", {
+      body,
+      manual,
+      validate(data) {
+        if (!isObject(data) || (data.email !== undefined && !isNonEmptyString(data.email))) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  sendProfileEmailCode(email: string): Promise<SendProfileEmailCodeResponse> {
+    const body: SendProfileEmailCodeRequest = { email };
+    return request<SendProfileEmailCodeResponse>("/ProfileService/SendEmailCode", {
+      body,
+      manual: true,
+      validate(data) {
+        if (!isObject(data) || !isNonEmptyString(data.challenge) ||
+            typeof data.expiresAt !== "string" || !Number.isFinite(Date.parse(data.expiresAt))) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  confirmProfileEmail(challenge: string, code: string): Promise<GetProfileEmailResponse> {
+    const body: ConfirmProfileEmailRequest = { challenge, code };
+    return request<GetProfileEmailResponse>("/ProfileService/ConfirmEmail", {
+      body,
+      manual: true,
+      validate(data) {
+        if (!isObject(data) || !isNonEmptyString(data.email)) throw invalidResponse();
+      },
+    });
+  },
+
+  startTotpReplacement(): Promise<StartLoginResponse> {
+    const body: StartTotpReplacementRequest = {};
+    return request<StartLoginResponse>("/AuthService/StartTotpReplacement", {
+      body,
+      manual: true,
+      validate: assertStartLoginResponse,
+    });
+  },
+
+  verifyTotpReplacementIdentity(state: string, code: string): Promise<VerifyTotpReplacementIdentityResponse> {
+    const body: CompleteEnterpriseLoginRequest = { state, code };
+    return request<VerifyTotpReplacementIdentityResponse>("/AuthService/VerifyTotpReplacementIdentity", {
+      body,
+      validate(data) {
+        if (!isObject(data) || !isNonEmptyString(data.challenge)) throw invalidResponse();
+      },
+    });
+  },
+
+  beginTotpReplacement(challenge: string, code: string): Promise<BeginTotpReplacementResponse> {
+    const body: BeginTotpReplacementRequest = { challenge, code };
+    return request<BeginTotpReplacementResponse>("/AuthService/BeginTotpReplacement", {
+      body,
+      manual: true,
+      validate(data) {
+        if (!isObject(data) || !isNonEmptyString(data.ticket) ||
+            typeof data.otpauthUri !== "string" || !data.otpauthUri.startsWith("otpauth://totp/")) {
+          throw invalidResponse();
+        }
+        assertBeginTotpBindingResponse(data);
+      },
+    });
+  },
+
+  confirmTotpReplacement(ticket: string, code: string): Promise<ConfirmTotpReplacementResponse> {
+    const body: ConfirmTotpReplacementRequest = { ticket, code };
+    return request<ConfirmTotpReplacementResponse>("/AuthService/ConfirmTotpReplacement", {
+      body,
+      manual: true,
+      validate(data) {
+        if (!isObject(data)) throw invalidResponse();
+      },
+    });
+  },
+
   async completeEnterpriseLogin(
     state: string,
     code: string,
@@ -339,8 +481,42 @@ export const api = {
     return normalizeEnterpriseLogin(data);
   },
 
-  apply(applicationProof: string, displayName: string): Promise<ApplyResponse> {
-    const body: ApplyRequest = { applicationProof, displayName };
+  updateUser(body: Partial<UpdateUserRequest>): Promise<UserItem> {
+    return request<UserItem>("/IamService/UpdateUser", {
+      body,
+      manual: true,
+      validate: (data) => {
+        if (!isUserItem(data) || !isObject(data) || data.userId !== body.userId ||
+            !isNonEmptyString(data.displayName) || !isNonEmptyString(data.revision)) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  listDepartments(applicationProof?: string, options: ManualOptions = {}): Promise<ListDepartmentsResponse> {
+    return request<ListDepartmentsResponse>("/AccessService/ListDepartments", {
+      body: { applicationProof },
+      usesApplicationProof: applicationProof !== undefined,
+      manual: options.manual === true,
+      validate: (data) => {
+        if (!isObject(data) || !Array.isArray(data.items) || !data.items.every(isDepartment)) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  saveDepartment(body: Partial<SaveDepartmentRequest>): Promise<DepartmentItem> {
+    return request<DepartmentItem>("/AccessService/SaveDepartment", {
+      body,
+      manual: true,
+      validate: (data) => { if (!isDepartment(data)) throw invalidResponse(); },
+    });
+  },
+
+  apply(applicationProof: string, displayName: string, departmentId?: string): Promise<ApplyResponse> {
+    const body: ApplyRequest = { applicationProof, displayName, departmentId };
     return request<ApplyResponse>("/AccessService/Apply", {
       body,
       usesApplicationProof: true,
@@ -358,6 +534,22 @@ export const api = {
       usesApplicationProof: Boolean(params.applicationProof),
       manual: options.manual === true,
       validate: assertApplication,
+    });
+  },
+
+  listAccessApplications(
+    body: Partial<ListAccessApplicationsRequest>,
+    options: ManualOptions = {},
+  ): Promise<ListAccessApplicationsResponse> {
+    return request<ListAccessApplicationsResponse>("/AccessService/ListApplications", {
+      body,
+      manual: options.manual === true,
+      validate: (data) => assertListEnvelope(data, (item) =>
+        isObject(item) && isNonEmptyString(item.applicationId) && isApplicationStatus(item.status) &&
+        isNonEmptyString(item.displayName) && typeof item.revision === "string" &&
+        (item.roleId === undefined || typeof item.roleId === "string") &&
+        (item.departmentId === undefined || isDepartmentId(item.departmentId)) &&
+        (item.submittedAt === undefined || isNonEmptyString(item.submittedAt))),
     });
   },
 
@@ -424,9 +616,9 @@ export const api = {
     pageToken = "",
     pageSize = 20,
     options: ManualOptions = {},
-  ): Promise<ListRolesResponse> {
+  ): Promise<Omit<ListRolesResponse, "items"> & { items: Role[] }> {
     const body: ListRolesRequest = { pageSize, pageToken };
-    return request<ListRolesResponse>("/IamService/ListRoles", {
+    return request<Omit<ListRolesResponse, "items"> & { items: Role[] }>("/IamService/ListRoles", {
       method: "POST",
       body,
       manual: options.manual === true,
@@ -476,7 +668,8 @@ export const api = {
       validate(data) {
         if (!isObject(data) || !Array.isArray(data.items) || data.items.length === 0 || data.items.length > 256 ||
             !data.items.every(isRateLimitRule) || data.items.some((item) => item.userId !== undefined) ||
-            new Set(data.items.map((item) => item.endpoint)).size !== data.items.length) {
+            new Set(data.items.map((item) => item.endpoint)).size !== data.items.length ||
+            (data.defaultRule !== undefined && !isDefaultRateLimitRule(data.defaultRule))) {
           throw invalidResponse();
         }
       },
@@ -498,6 +691,18 @@ export const api = {
       validate(data) {
         if (!isMatchingRule(data, { endpoint: params.endpoint, userId: params.userId }) || data.inherited !== params.resetToDefault ||
             data.revision === params.expectedRevision) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  setDefaultRateLimitRule(params: SetDefaultRateLimitRuleRequest): Promise<RateLimitDefaultItem> {
+    return request<RateLimitDefaultItem>("/RateLimitService/SetDefaultRule", {
+      body: params, manual: true,
+      validate(data) {
+        if (!isDefaultRateLimitRule(data) || data.revision === "0" || data.revision === params.expectedRevision
+          || data.maxRequests !== params.maxRequests || data.windowSeconds !== params.windowSeconds) {
           throw invalidResponse();
         }
       },
@@ -535,7 +740,9 @@ export const api = {
 
   verifyStepUp(params: { code: string } & (
     { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never; integrationConfig?: never } |
-    { setRolePermissions: NonNullable<VerifyStepUpRequest["setRolePermissions"]>; assignRole?: never; integrationConfig?: never } |
+    { setRolePermissions: Omit<NonNullable<VerifyStepUpRequest["setRolePermissions"]>, "grantScope" | "rpcScope"> & {
+      grantScope?: RoleGrantScope; rpcScope?: RoleRpcScope
+    }; assignRole?: never; integrationConfig?: never } |
     { integrationConfig: NonNullable<VerifyStepUpRequest["integrationConfig"]>; assignRole?: never; setRolePermissions?: never }
   )): Promise<VerifyStepUpResponse> {
     return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {

@@ -93,6 +93,8 @@ async fn set_role_permissions(
             expected_revision: revision,
             confirmation_token: preview.map(str::to_owned),
             step_up_token: None,
+            grant_scope: None,
+            rpc_scope: None,
         },
         now,
     )
@@ -1849,6 +1851,8 @@ fn permissions_operation(
             role_id: request.role_id.clone(),
             permissions: request.permissions.clone(),
             expected_revision: request.expected_revision,
+            grant_scope: request.grant_scope.clone(),
+            rpc_scope: request.rpc_scope.clone(),
         }),
         integration_config: None,
     }
@@ -2103,4 +2107,41 @@ async fn test_should_bind_permission_change_to_target_and_session_and_recheck_li
         .expect("read")
         .expect("reviewer");
     assert_eq!(reviewer.revision, 1);
+}
+
+#[tokio::test]
+async fn test_should_reject_totp_verification_for_a_different_role_delegation_scope() {
+    let (state, _, admin, credential, secret) = enrolled_assignment_admin().await;
+    let mut request = v1::SetRolePermissionsRequest {
+        role_id: "reviewer".to_owned(),
+        permissions: vec!["user:read".to_owned(), "user:role:assign".to_owned()],
+        expected_revision: 1,
+        grant_scope: Some(v1::RoleGrantScope {
+            role_ids: vec!["viewer".to_owned()],
+            inherited: false,
+        }),
+        ..v1::SetRolePermissionsRequest::default()
+    };
+    let verify = permissions_operation(
+        &request,
+        TotpVerifier::current_code(&secret, state.now()).expect("OTP"),
+    );
+    let grant = service::security::verify_step_up(&state, &admin, &credential, &verify)
+        .await
+        .expect("verify exact delegation scope");
+    request.step_up_token = Some(grant.step_up_token);
+    let mut changed = request.clone();
+    changed.grant_scope = Some(v1::RoleGrantScope {
+        role_ids: vec![],
+        inherited: true,
+    });
+    let mismatch =
+        service::iam::set_role_permissions(&state, &admin, &credential, &changed, state.now())
+            .await;
+    assert_code(&mismatch, BusinessCode::StepUpRequired);
+    let result =
+        service::iam::set_role_permissions(&state, &admin, &credential, &request, state.now())
+            .await
+            .expect("apply confirmed delegation scope");
+    assert_eq!(result.grant_scope, request.grant_scope);
 }

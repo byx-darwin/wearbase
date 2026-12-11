@@ -17,7 +17,8 @@ use crate::{
         ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
         TotpVerifier, VerifyOutcome,
         audit::{AuditQuery, AuditRow, AuditWrite},
-        quota::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget},
+        quota::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget, RuleWithDefault},
+        role_grants::{self, ActorScope, GrantScopeChange},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
@@ -26,7 +27,12 @@ use crate::{
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
 };
 
+mod departments;
 pub(crate) mod integration;
+mod menu_rules;
+mod profile_email;
+pub(crate) mod replacement;
+mod user_directory;
 
 /// A shared, cloneable handle to the in-memory store.
 #[derive(Debug, Clone)]
@@ -37,6 +43,7 @@ pub struct MemoryStore {
 #[derive(Debug)]
 struct State {
     applications: HashMap<String, ApplicationRecord>,
+    departments: HashMap<String, crate::proto::admin::v1::DepartmentItem>,
     users: HashMap<String, UserRecord>,
     roles: HashMap<String, RoleRecord>,
     totp: HashMap<String, TotpBinding>,
@@ -44,10 +51,13 @@ struct State {
     login_states: HashMap<String, LoginStateRecord>,
     proofs: HashMap<String, ProofRecord>,
     sessions: HashMap<String, SessionRecord>,
+    profile_emails: HashMap<String, crate::domain::profile_email::ProfileEmail>,
     confirmations: ConfirmationService,
     audit: MemoryAudit,
     integrations: integration::IntegrationData,
     endpoint_rules: HashMap<Endpoint, QuotaRule>,
+    menu_rules: HashMap<String, crate::proto::admin::v1::MenuRuleItem>,
+    default_quota_rule: QuotaRule,
     personal_rules: HashMap<String, QuotaRule>,
     step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
 }
@@ -61,6 +71,8 @@ pub struct ApplicationRecord {
     pub subject: String,
     /// Applicant display name.
     pub display_name: String,
+    /// Optional department selected in the application.
+    pub department_id: Option<String>,
     /// Current lifecycle status.
     pub status: ApplicationStatus,
     /// Role granted on approval, if any.
@@ -71,6 +83,16 @@ pub struct ApplicationRecord {
     pub revision: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ApplicationListQuery<'a> {
+    pub(crate) status: Option<ApplicationStatus>,
+    pub(crate) search: &'a str,
+    pub(crate) limit: usize,
+    pub(crate) offset: usize,
+}
+
+pub(crate) type ListedApplication = (ApplicationRecord, Option<OffsetDateTime>);
+
 /// A backend user record.
 #[derive(Debug, Clone)]
 pub struct UserRecord {
@@ -80,7 +102,11 @@ pub struct UserRecord {
     pub subject: String,
     /// Display name.
     pub display_name: String,
-    /// Always `ACTIVE` for an approved, provisioned user.
+    /// Optional primary department.
+    pub department_id: Option<String>,
+    /// Most recent successful login recorded by the server.
+    pub last_login_at: Option<OffsetDateTime>,
+    /// Account lifecycle (active or disabled).
     pub status: String,
     /// Role ids currently assigned, in insertion order.
     pub role_ids: Vec<String>,
@@ -99,6 +125,10 @@ pub struct RoleRecord {
     pub permissions: Vec<Permission>,
     /// Monotonic revision for permission replacement.
     pub revision: i64,
+    /// Explicit delegation allowlist. Absent for legacy permission-subset behavior.
+    pub grantable_role_ids: Option<Vec<String>>,
+    /// Explicit allowlist of registered protected RPCs.
+    pub allowed_rpcs: Option<Vec<String>>,
 }
 
 /// A TOTP binding for one user.
@@ -143,6 +173,8 @@ pub enum ChallengePurpose {
     Apply,
     /// `StartLogin` for the login flow.
     Login,
+    /// Enterprise identity re-verification for authenticator replacement.
+    ReplaceTotp,
 }
 
 /// A short-lived `StartLogin` state record.
@@ -388,6 +420,23 @@ fn grantable_inner(state: &State, operator_user_id: &str, role_id: &str) -> bool
     role.permissions
         .iter()
         .all(|permission| operator_permissions.contains(permission))
+        && actor_grant_scope(state, operator_user_id).can_grant(role)
+}
+
+fn actor_grant_scope(state: &State, operator: &str) -> ActorScope {
+    let role_ids = state
+        .users
+        .get(operator)
+        .map_or(&[][..], |user| user.role_ids.as_slice());
+    ActorScope::from_roles(
+        role_ids,
+        role_ids
+            .iter()
+            .filter_map(|id| state.roles.get(id)?.grantable_role_ids.as_deref()),
+        role_ids
+            .iter()
+            .filter_map(|id| state.roles.get(id)?.allowed_rpcs.as_deref()),
+    )
 }
 
 fn quota_rule(state: &State, target: RuleTarget<'_>) -> Result<QuotaRule, ApiError> {
@@ -441,10 +490,17 @@ fn check_role_permissions(
     if role.revision != change.revision {
         return Err(ApiError::new(BusinessCode::RevisionConflict));
     }
-    change.check_restricted_permissions(
-        &role.permissions,
+    actor_grant_scope(state, auth.operator_user_id).check_permission_edit(
+        role,
+        change,
         &permissions_inner(state, auth.operator_user_id),
-    )
+    )?;
+    if let GrantScopeChange::Limit(ids) = change.grant_scope
+        && ids.iter().any(|id| !state.roles.contains_key(id))
+    {
+        return Err(role_grants::invalid("unknown_role"));
+    }
+    Ok(())
 }
 
 fn read_step_up_policy(state: &State, operation: StepUpAction) -> Result<StepUpPolicy, ApiError> {
@@ -575,13 +631,41 @@ impl Default for MemoryStore {
     }
 }
 
-/// Maps a permission slice to its stable code list in display order.
-fn permission_codes(permissions: &[Permission]) -> Vec<String> {
-    Permission::all()
-        .into_iter()
-        .filter(|permission| permissions.contains(permission))
-        .map(|permission| permission.code().to_owned())
-        .collect()
+fn provision_user(
+    state: &mut State,
+    subject: &str,
+    display_name: String,
+    department_id: Option<String>,
+    granted: Option<String>,
+) {
+    let scoped_role = granted
+        .as_ref()
+        .and_then(|id| state.roles.get(id))
+        .is_some_and(|role| role.allowed_rpcs.is_some());
+    let user = state
+        .users
+        .entry(subject.to_owned())
+        .or_insert_with(|| UserRecord {
+            id: subject.to_owned(),
+            subject: subject.to_owned(),
+            display_name,
+            department_id,
+            last_login_at: None,
+            status: "ACTIVE".to_owned(),
+            role_ids: Vec::new(),
+            revision: 1,
+        });
+    if let Some(role) = granted
+        && !user.role_ids.contains(&role)
+    {
+        user.role_ids.push(role);
+        user.revision = user.revision.saturating_add(1);
+        if scoped_role && !user.role_ids.iter().any(|id| id == role_grants::ADMIN_ROLE) {
+            state
+                .sessions
+                .retain(|_, session| session.user_id != subject);
+        }
+    }
 }
 
 impl MemoryStore {
@@ -596,6 +680,8 @@ impl MemoryStore {
                 name: "Viewer".to_owned(),
                 permissions: vec![Permission::UserRead],
                 revision: 1,
+                grantable_role_ids: None,
+                allowed_rpcs: None,
             },
         );
         roles.insert(
@@ -610,6 +696,8 @@ impl MemoryStore {
                     Permission::UserRoleAssign,
                 ],
                 revision: 1,
+                grantable_role_ids: None,
+                allowed_rpcs: None,
             },
         );
         roles.insert(
@@ -619,6 +707,8 @@ impl MemoryStore {
                 name: "Admin".to_owned(),
                 permissions: Permission::all().to_vec(),
                 revision: 1,
+                grantable_role_ids: None,
+                allowed_rpcs: None,
             },
         );
 
@@ -629,6 +719,8 @@ impl MemoryStore {
                 id: "admin".to_owned(),
                 subject: "admin".to_owned(),
                 display_name: "管理员".to_owned(),
+                department_id: None,
+                last_login_at: None,
                 status: "ACTIVE".to_owned(),
                 role_ids: vec!["admin".to_owned()],
                 revision: 1,
@@ -640,6 +732,8 @@ impl MemoryStore {
                 id: "admin_reviewer".to_owned(),
                 subject: "admin_reviewer".to_owned(),
                 display_name: "审批人".to_owned(),
+                department_id: None,
+                last_login_at: None,
                 status: "ACTIVE".to_owned(),
                 role_ids: vec!["reviewer".to_owned()],
                 revision: 1,
@@ -649,6 +743,7 @@ impl MemoryStore {
         Self {
             inner: Arc::new(Mutex::new(State {
                 applications: HashMap::new(),
+                departments: HashMap::new(),
                 users,
                 roles,
                 totp: HashMap::new(),
@@ -656,10 +751,13 @@ impl MemoryStore {
                 login_states: HashMap::new(),
                 proofs: HashMap::new(),
                 sessions: HashMap::new(),
+                profile_emails: HashMap::new(),
                 confirmations: ConfirmationService::new(),
                 audit: MemoryAudit::default(),
                 integrations: integration::IntegrationData::default(),
                 endpoint_rules: HashMap::new(),
+                menu_rules: HashMap::new(),
+                default_quota_rule: QuotaRule::default(),
                 personal_rules: HashMap::new(),
                 step_up_policies: STEP_UP_OPERATIONS
                     .into_iter()
@@ -678,10 +776,11 @@ impl MemoryStore {
     /// # Errors
     ///
     /// Returns an internal error if the RNG fails.
-    pub async fn apply(
+    pub(crate) async fn apply(
         &self,
         subject: &str,
         display_name: &str,
+        department_id: Option<&str>,
     ) -> Result<ApplyOutcome, crate::domain::ApiError> {
         let mut state = self.lock().await;
         if let Some(existing) = state
@@ -694,11 +793,18 @@ impl MemoryStore {
                 status: existing.status,
             });
         }
+        if department_id.is_some_and(|id| !state.departments.contains_key(id)) {
+            return Err(crate::service::departments::invalid(
+                "departmentId",
+                "unknown",
+            ));
+        }
         let id = crate::domain::totp::random_hex(16)?;
         let application = ApplicationRecord {
             id: id.clone(),
             subject: subject.to_owned(),
             display_name: display_name.to_owned(),
+            department_id: department_id.map(str::to_owned),
             status: ApplicationStatus::Pending,
             role_id: None,
             note: None,
@@ -811,7 +917,7 @@ impl MemoryStore {
             false
         };
 
-        let (subject, display_name, granted, revision) = {
+        let (subject, display_name, department_id, granted, revision) = {
             let application = state
                 .applications
                 .get_mut(application_id)
@@ -825,31 +931,20 @@ impl MemoryStore {
             (
                 application.subject.clone(),
                 application.display_name.clone(),
+                application.department_id.clone(),
                 application.role_id.clone(),
                 application.revision,
             )
         };
 
-        // Provision the approved user, and attach the granted role.
         if decision == ReviewDecision::Approve {
-            let user = state
-                .users
-                .entry(subject.clone())
-                .or_insert_with(|| UserRecord {
-                    id: subject.clone(),
-                    subject: subject.clone(),
-                    display_name,
-                    status: "ACTIVE".to_owned(),
-                    role_ids: Vec::new(),
-                    revision: 1,
-                });
-            if role_assigned
-                && let Some(role) = granted
-                && !user.role_ids.contains(&role)
-            {
-                user.role_ids.push(role);
-                user.revision = user.revision.saturating_add(1);
-            }
+            provision_user(
+                &mut state,
+                &subject,
+                display_name,
+                department_id,
+                granted.filter(|_| role_assigned),
+            );
         }
 
         Ok(ReviewOutcome {
@@ -892,58 +987,30 @@ impl MemoryStore {
     ///
     /// Returns `unauthenticated`, `permission_denied`, `not_found`,
     /// `revision_conflict`, or `service_unavailable`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the preview binds the session, method, target, change, and revision"
-    )]
-    pub async fn preview_set_role_permissions(
+    pub(crate) async fn preview_set_role_permissions(
         &self,
-        role_id: &str,
-        permissions: &[Permission],
-        expected_revision: i64,
+        change: RolePermissionsChange<'_>,
         auth: &WriteAuth<'_>,
-        method: &str,
-        change: &str,
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<PreviewOutcome, ApiError> {
         let mut state = self.lock().await;
         authorize_inner(&state, auth, now)?;
-        let Some(role) = state.roles.get(role_id).cloned() else {
-            return Err(ApiError::new(BusinessCode::NotFound));
-        };
-        if role.revision != expected_revision {
-            return Err(ApiError::new(BusinessCode::RevisionConflict));
-        }
-        RolePermissionsChange {
-            role_id,
-            permissions,
-            revision: expected_revision,
-        }
-        .check_restricted_permissions(
-            &role.permissions,
-            &permissions_inner(&state, auth.operator_user_id),
-        )?;
+        check_role_permissions(&state, change, auth)?;
+        let role = state
+            .roles
+            .get(change.role_id)
+            .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+        let diff = role_grants::permission_diff(role, change);
         let confirmation = state.confirmations.issue(
             auth.session_token,
-            method,
-            role_id,
-            change,
-            expected_revision,
+            "iam.set_role_permissions",
+            change.role_id,
+            &change.change(),
+            change.revision,
             expires_at,
         )?;
-        Ok(PreviewOutcome {
-            confirmation,
-            diff: crate::domain::ConfirmationDiff {
-                target: role_id.to_owned(),
-                before: serde_json::json!({
-                    "permissions": permission_codes(&role.permissions),
-                }),
-                after: serde_json::json!({
-                    "permissions": permission_codes(permissions),
-                }),
-            },
-        })
+        Ok(PreviewOutcome { confirmation, diff })
     }
 
     /// Re-reads the live session, operator permissions, grantable role scope,
@@ -1110,8 +1177,34 @@ impl MemoryStore {
             .get_mut(change.role_id)
             .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
         role.permissions = change.permissions.to_vec();
+        if !matches!(change.grant_scope, GrantScopeChange::Preserve) {
+            role.grantable_role_ids = change.grant_scope.resolve(None).map(<[String]>::to_vec);
+        }
+        let rpc_changed = change.rpc_scope.changes(role.allowed_rpcs.as_deref());
+        if rpc_changed {
+            role.allowed_rpcs = change.rpc_scope.resolve(None).map(<[String]>::to_vec);
+        }
         role.revision = role.revision.saturating_add(1);
         let result = role.clone();
+        if rpc_changed {
+            let users = &state.users;
+            let invalid = state
+                .sessions
+                .iter()
+                .filter_map(|(token, session)| {
+                    users
+                        .get(&session.user_id)
+                        .filter(|user| {
+                            user.role_ids.iter().any(|id| id == change.role_id)
+                                && !user.role_ids.iter().any(|id| id == role_grants::ADMIN_ROLE)
+                        })
+                        .map(|_| token.clone())
+                })
+                .collect::<Vec<_>>();
+            for token in invalid {
+                state.sessions.remove(&token);
+            }
+        }
         if let Some(event) = audit {
             state.audit.append(event);
         }
@@ -1153,15 +1246,31 @@ impl MemoryStore {
             write,
             now,
         )?;
+        let role_has_rpc_scope = state
+            .roles
+            .get(assignment.role_id)
+            .is_some_and(|role| role.allowed_rpcs.is_some());
         let user = state
             .users
             .get_mut(assignment.user_id)
             .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
-        if !user.role_ids.iter().any(|role| role == assignment.role_id) {
+        let new_assignment = !user.role_ids.iter().any(|role| role == assignment.role_id);
+        if new_assignment {
             user.role_ids.push(assignment.role_id.to_owned());
             user.revision = user.revision.saturating_add(1);
         }
         let result = user.clone();
+        if new_assignment
+            && role_has_rpc_scope
+            && !result
+                .role_ids
+                .iter()
+                .any(|id| id == role_grants::ADMIN_ROLE)
+        {
+            state
+                .sessions
+                .retain(|_, session| session.user_id != assignment.user_id);
+        }
         if let Some(event) = audit {
             state.audit.append(event);
         }
@@ -1334,6 +1443,9 @@ impl MemoryStore {
             state.challenges.remove(challenge);
             return Err(ApiError::new(BusinessCode::ChallengeExpired));
         }
+        if challenge_record.purpose != ChallengePurpose::Login {
+            return Err(ApiError::new(BusinessCode::ChallengeExpired));
+        }
         let user_id = admitted_user_id_inner(&state, &challenge_record.subject)
             .ok_or_else(|| ApiError::new(BusinessCode::ApplicationNotApproved))?;
 
@@ -1383,6 +1495,9 @@ impl MemoryStore {
         let public_id = crate::domain::totp::random_hex(16)?;
         let csrf_token = crate::domain::totp::random_hex(16)?;
         let permissions = permissions_inner(&state, &user_id);
+        if let Some(user) = state.users.get_mut(&user_id) {
+            user.last_login_at = Some(now);
+        }
         state.sessions.insert(
             session_token.clone(),
             SessionRecord {
@@ -1622,10 +1737,15 @@ impl Store {
     }
 
     /// Records a pending application, or returns the existing pending record.
-    pub async fn apply(&self, subject: &str, display_name: &str) -> Result<ApplyOutcome, ApiError> {
+    pub(crate) async fn apply(
+        &self,
+        subject: &str,
+        display_name: &str,
+        department_id: Option<&str>,
+    ) -> Result<ApplyOutcome, ApiError> {
         match self {
-            Self::Memory(store) => store.apply(subject, display_name).await,
-            Self::Sql(store) => store.apply(subject, display_name).await,
+            Self::Memory(store) => store.apply(subject, display_name, department_id).await,
+            Self::Sql(store) => store.apply(subject, display_name, department_id).await,
         }
     }
 
@@ -1634,6 +1754,34 @@ impl Store {
         match self {
             Self::Memory(store) => Ok(store.application_by_id(id).await),
             Self::Sql(store) => store.application_by_id(id).await,
+        }
+    }
+
+    pub(crate) async fn list_applications(
+        &self,
+        query: ApplicationListQuery<'_>,
+    ) -> Result<Vec<ListedApplication>, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let state = store.lock().await;
+                let mut applications = state
+                    .applications
+                    .values()
+                    .filter(|app| {
+                        query.status.is_none_or(|status| status == app.status)
+                            && (app.display_name.to_lowercase().contains(query.search)
+                                || app.id.to_ascii_lowercase().contains(query.search))
+                    })
+                    .collect::<Vec<_>>();
+                applications.sort_unstable_by(|left, right| right.id.cmp(&left.id));
+                Ok(applications
+                    .into_iter()
+                    .skip(query.offset)
+                    .take(query.limit)
+                    .map(|application| (application.clone(), None))
+                    .collect())
+            }
+            Self::Sql(store) => store.list_applications(query).await,
         }
     }
 
@@ -1722,48 +1870,22 @@ impl Store {
 
     /// Re-reads the live authorization and target revision, then issues a
     /// confirmation token in the same backend transaction.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the preview binds the session, method, target, change, and revision"
-    )]
-    pub async fn preview_set_role_permissions(
+    pub(crate) async fn preview_set_role_permissions(
         &self,
-        role_id: &str,
-        permissions: &[Permission],
-        expected_revision: i64,
+        change: RolePermissionsChange<'_>,
         auth: &WriteAuth<'_>,
-        method: &str,
-        change: &str,
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<PreviewOutcome, ApiError> {
         match self {
             Self::Memory(store) => {
                 store
-                    .preview_set_role_permissions(
-                        role_id,
-                        permissions,
-                        expected_revision,
-                        auth,
-                        method,
-                        change,
-                        expires_at,
-                        now,
-                    )
+                    .preview_set_role_permissions(change, auth, expires_at, now)
                     .await
             }
             Self::Sql(store) => {
                 store
-                    .preview_set_role_permissions(
-                        role_id,
-                        permissions,
-                        expected_revision,
-                        auth,
-                        method,
-                        change,
-                        expires_at,
-                        now,
-                    )
+                    .preview_set_role_permissions(change, auth, expires_at, now)
                     .await
             }
         }
@@ -1944,20 +2066,27 @@ impl Store {
         match self {
             Self::Memory(store) => {
                 let state = store.lock().await;
-                let endpoint = state
-                    .endpoint_rules
-                    .get(&endpoint)
-                    .copied()
-                    .unwrap_or_default();
-                let personal = token.and_then(|token| {
-                    let session = state.sessions.get(token)?;
-                    if session.expires_at <= now {
-                        return None;
-                    }
+                let session = token
+                    .and_then(|token| state.sessions.get(token))
+                    .filter(|session| session.expires_at > now);
+                let rpc_allowed = !endpoint.role_scoped()
+                    || session.is_none_or(|session| {
+                        actor_grant_scope(&state, &session.user_id).allows_rpc(endpoint.name())
+                    });
+                let personal = session.and_then(|session| {
                     let rule = state.personal_rules.get(&session.user_id)?;
                     rule.quota.map(|_| (session.user_id.clone(), *rule))
                 });
-                Ok(RequestRules { endpoint, personal })
+                Ok(RequestRules {
+                    rpc_allowed,
+                    endpoint: state
+                        .endpoint_rules
+                        .get(&endpoint)
+                        .copied()
+                        .unwrap_or_default(),
+                    default: state.default_quota_rule,
+                    personal,
+                })
             }
             Self::Sql(store) => store.request_rules(endpoint, token, now).await,
         }
@@ -1968,12 +2097,15 @@ impl Store {
         target: RuleTarget<'_>,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
-    ) -> Result<QuotaRule, ApiError> {
+    ) -> Result<RuleWithDefault, ApiError> {
         match self {
             Self::Memory(store) => {
                 let state = store.lock().await;
                 authorize_inner(&state, auth, clock.now_utc())?;
-                quota_rule(&state, target)
+                Ok(RuleWithDefault {
+                    rule: quota_rule(&state, target)?,
+                    default: state.default_quota_rule,
+                })
             }
             Self::Sql(store) => store.get_quota_rule(target, auth, clock).await,
         }
@@ -1983,12 +2115,12 @@ impl Store {
         &self,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
-    ) -> Result<HashMap<Endpoint, QuotaRule>, ApiError> {
+    ) -> Result<(HashMap<Endpoint, QuotaRule>, QuotaRule), ApiError> {
         match self {
             Self::Memory(store) => {
                 let state = store.lock().await;
                 authorize_inner(&state, auth, clock.now_utc())?;
-                Ok(state.endpoint_rules.clone())
+                Ok((state.endpoint_rules.clone(), state.default_quota_rule))
             }
             Self::Sql(store) => store.list_endpoint_rules(auth, clock).await,
         }
@@ -2001,7 +2133,7 @@ impl Store {
         expected_revision: i64,
         auth: &WriteAuth<'_>,
         clock: &dyn crate::service::Clock,
-    ) -> Result<QuotaRule, ApiError> {
+    ) -> Result<RuleWithDefault, ApiError> {
         match self {
             Self::Memory(store) => {
                 let mut state = store.lock().await;
@@ -2016,11 +2148,41 @@ impl Store {
                         state.personal_rules.insert(id.to_owned(), rule);
                     }
                 }
-                Ok(rule)
+                Ok(RuleWithDefault {
+                    rule,
+                    default: state.default_quota_rule,
+                })
             }
             Self::Sql(store) => {
                 store
                     .set_quota_rule(target, quota, expected_revision, auth, clock)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn set_default_quota_rule(
+        &self,
+        quota: Quota,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        clock: &dyn crate::service::Clock,
+    ) -> Result<QuotaRule, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let mut state = store.lock().await;
+                authorize_inner(&state, auth, clock.now_utc())?;
+                let revision = state.default_quota_rule.next_revision(expected_revision)?;
+                let rule = QuotaRule {
+                    revision,
+                    quota: Some(quota),
+                };
+                state.default_quota_rule = rule;
+                Ok(rule)
+            }
+            Self::Sql(store) => {
+                store
+                    .set_default_quota_rule(quota, expected_revision, auth, clock)
                     .await
             }
         }

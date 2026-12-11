@@ -7,6 +7,8 @@ use std::{collections::HashSet, fmt};
 
 use anyhow::{Result, anyhow, ensure};
 use secrecy::ExposeSecret;
+#[cfg(test)]
+use secrecy::SecretString;
 use time::OffsetDateTime;
 
 use super::{
@@ -216,6 +218,19 @@ impl IntegrationRuntime {
             return Err(SmsError::Rejected);
         }
         if self.fixtures.is_some() {
+            #[cfg(test)]
+            if let Some(challenge) = request.record_id.strip_prefix("scene-")
+                && let Some((_, code)) = request.variables.iter().find(|(name, _)| name == "code")
+                && let Some(fixtures) = &self.fixtures
+            {
+                let mut fixtures = fixtures.lock().map_err(|_| SmsError::Unavailable)?;
+                if fixtures.sms_test_codes.len() >= super::MAX_FIXTURE_EVENTS {
+                    fixtures.sms_test_codes.clear();
+                }
+                fixtures
+                    .sms_test_codes
+                    .insert(challenge.to_owned(), SecretString::from(code.clone()));
+            }
             return Ok(format!(
                 "{}{}",
                 fixture_prefix(profile.provider),

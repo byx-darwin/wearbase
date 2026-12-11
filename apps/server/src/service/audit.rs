@@ -26,6 +26,24 @@ pub(crate) trait AuditedInput {
     fn submitted_confirmation(&self) -> bool;
 }
 
+impl AuditedInput for v1::UpdateUserRequest {
+    fn submitted_confirmation(&self) -> bool {
+        false
+    }
+}
+
+impl AuditedInput for v1::SaveDepartmentRequest {
+    fn submitted_confirmation(&self) -> bool {
+        false
+    }
+}
+
+impl AuditedInput for v1::SaveMenuRuleRequest {
+    fn submitted_confirmation(&self) -> bool {
+        false
+    }
+}
+
 impl AuditedInput for v1::AssignRoleRequest {
     fn submitted_confirmation(&self) -> bool {
         self.confirmation_token
@@ -49,6 +67,18 @@ impl AuditedInput for v1::SetStepUpPolicyRequest {
 }
 
 impl AuditedInput for v1::SetIntegrationConfigRequest {
+    fn submitted_confirmation(&self) -> bool {
+        false
+    }
+}
+
+impl AuditedInput for v1::ConfirmTotpReplacementRequest {
+    fn submitted_confirmation(&self) -> bool {
+        false
+    }
+}
+
+impl AuditedInput for v1::ConfirmProfileEmailRequest {
     fn submitted_confirmation(&self) -> bool {
         false
     }

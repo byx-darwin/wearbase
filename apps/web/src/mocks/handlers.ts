@@ -358,7 +358,13 @@ export const handlers = [
       return errorJson(401, 40103, "challenge_expired");
     }
     const binding = state.states[body.state];
-    const identity = state.identities[body.code ?? ""];
+    const aliases = new Map([
+      ["fixture-code", "fixture-code-a"],
+      ["admin-code", "fixture-code-admin"],
+      ["reviewer-code", "fixture-code-reviewer"],
+    ]);
+    const code = body.code ?? "";
+    const identity = state.identities[aliases.get(code) ?? code];
     if (!identity) {
       return errorJson(401, 40101, "unauthenticated");
     }
@@ -384,6 +390,8 @@ export const handlers = [
     return okJson({ challenge, totpBindingRequired: !user.totpBound });
   }),
 
+  http.post("/api/admin/v1/AccessService/ListDepartments", () =>
+    HttpResponse.json({ code: 200, msg: "ok", data: { items: [] } })),
   http.post("/api/admin/v1/AccessService/Apply", async ({ request }) => {
     const guard = scenarioGuard();
     if (guard) {

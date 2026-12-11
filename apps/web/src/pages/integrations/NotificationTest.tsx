@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { Eye, Pencil, Plus, RefreshCw } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../api/errors";
 import { integrationApi, validProviderTemplateId, type NotificationProvider } from "../../api/integrations";
@@ -6,10 +7,12 @@ import { useSessionQueryKey } from "../../auth/queryKeys";
 import { useRateLimit } from "../../auth/ratelimit";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
+import { EmptyState } from "../../components/EmptyState";
 import { Field } from "../../components/Field";
-import { ListState } from "../../components/ListState";
+import { ConfigurationList } from "./ConfigurationList";
 import type { IntegrationResult, IntegrationTemplate, NotificationPreview } from "../../generated";
-import { IntegrationError, ResultSummary } from "./ResultLookup";
+import { OperationDrawer } from "./OperationDrawer";
+import { IntegrationError, providerNames, ResultSummary } from "./ResultLookup";
 
 const previewElements = new Set([
   "a", "b", "blockquote", "br", "caption", "code", "dd", "div", "dl", "dt", "em", "h1", "h2",
@@ -36,12 +39,15 @@ function previewDocument(html: string): string {
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">${template.innerHTML}`;
 }
 
-function TemplateEditor({ provider, template, onSaved }: {
+function TemplateEditor({ provider, template, onSaved, onClose, onRefresh }: {
   provider: NotificationProvider;
   template?: IntegrationTemplate;
   onSaved: (template: IntegrationTemplate) => Promise<void>;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
 }) {
   const { blocked } = useRateLimit();
+  const formId = useId();
   const [templateId, setTemplateId] = useState(template?.templateId ?? "");
   const [providerTemplateId, setProviderTemplateId] = useState(template?.providerTemplateId ?? "");
   const [subject, setSubject] = useState(template?.subject ?? "");
@@ -84,50 +90,70 @@ function TemplateEditor({ provider, template, onSaved }: {
     }
   }
 
+  async function refresh() {
+    setBusy(true);
+    try {
+      await onRefresh();
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <form aria-label="编辑通知模板" onSubmit={(event) => void save(event)}>
-      <h3>{template ? "修改模板" : "新增模板"}</h3>
-      <IntegrationError error={error} />
-      {needsRefresh ? <Alert kind="warning">请重新读取模板并核对当前内容后再保存。</Alert> : null}
-      <Field label="模板 ID" htmlFor="notification-template-id" required>
-        <input id="notification-template-id" className="input" disabled={busy || Boolean(template)}
-          required maxLength={64} value={templateId} onChange={(event) => setTemplateId(event.target.value)} />
-      </Field>
-      {!email ? (
-        <Field label="云端模板 ID" htmlFor="notification-cloud-template-id" required
-          hint={provider === "ALIYUN_SMS" ? "填写审核通过的阿里云模板 ID，例如 SMS_123456。" : "填写审核通过的腾讯云纯数字模板 ID。"}>
-          <input id="notification-cloud-template-id" className="input" disabled={busy} required
-            aria-describedby="notification-cloud-template-id-hint" autoCapitalize="none"
-            maxLength={provider === "ALIYUN_SMS" ? 28 : 24} inputMode={provider === "TENCENT_SMS" ? "numeric" : undefined}
-            value={providerTemplateId} onChange={(event) => setProviderTemplateId(event.target.value)} />
+    <OperationDrawer className="wearbase-config-drawer" title={template ? "编辑模板" : "新增模板"}
+      subtitle={template?.templateId ?? providerNames[provider]} onClose={onClose} busy={busy} footer={<>
+        <Button variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
+        <Button type="submit" form={formId} loading={busy} disabled={blocked || !ready || needsRefresh}>保存模板</Button>
+      </>}>
+      <form id={formId} aria-label="编辑通知模板" onSubmit={(event) => void save(event)}>
+        <IntegrationError error={error} />
+        {needsRefresh ? (
+          <Alert kind="warning">
+            请重新读取模板并核对当前内容后再保存。
+            <div><Button variant="secondary" loading={busy} disabled={blocked} onClick={() => void refresh()}>重新读取模板</Button></div>
+          </Alert>
+        ) : null}
+        <Field label="模板 ID" htmlFor="notification-template-id" required>
+          <input id="notification-template-id" className="input" disabled={busy || Boolean(template)}
+            required maxLength={64} value={templateId} onChange={(event) => setTemplateId(event.target.value)} />
         </Field>
-      ) : null}
-      {email ? (
-        <Field label="邮件主题" htmlFor="notification-template-subject" required>
-          <input id="notification-template-subject" className="input" disabled={busy}
-            required maxLength={255} value={subject} onChange={(event) => setSubject(event.target.value)} />
+        {!email ? (
+          <Field label="云端模板 ID" htmlFor="notification-cloud-template-id" required
+            hint={provider === "ALIYUN_SMS" ? "填写审核通过的阿里云模板 ID，例如 SMS_123456。" : "填写审核通过的腾讯云纯数字模板 ID。"}>
+            <input id="notification-cloud-template-id" className="input" disabled={busy} required
+              aria-describedby="notification-cloud-template-id-hint" autoCapitalize="none"
+              maxLength={provider === "ALIYUN_SMS" ? 28 : 24} inputMode={provider === "TENCENT_SMS" ? "numeric" : undefined}
+              value={providerTemplateId} onChange={(event) => setProviderTemplateId(event.target.value)} />
+          </Field>
+        ) : null}
+        {email ? (
+          <Field label="邮件主题" htmlFor="notification-template-subject" required>
+            <input id="notification-template-subject" className="input" disabled={busy}
+              required maxLength={255} value={subject} onChange={(event) => setSubject(event.target.value)} />
+          </Field>
+        ) : null}
+        <Field label={email ? "纯文本正文" : "短信预览正文"} htmlFor="notification-template-text" required={!email}
+          hint={email ? undefined : "填写云端审核模板的正文供预览，变量写成 {{name}}。发送时由云端模板生成实际短信。"}>
+          <textarea id="notification-template-text" className="textarea" disabled={busy}
+            aria-describedby={email ? undefined : "notification-template-text-hint"}
+            required={!email} rows={4} maxLength={16384} value={text} onChange={(event) => setText(event.target.value)} />
         </Field>
-      ) : null}
-      <Field label={email ? "纯文本正文" : "短信预览正文"} htmlFor="notification-template-text" required={!email}
-        hint={email ? undefined : "填写云端审核模板的正文供预览，变量写成 {{name}}。发送时由云端模板生成实际短信。"}>
-        <textarea id="notification-template-text" className="textarea" disabled={busy}
-          aria-describedby={email ? undefined : "notification-template-text-hint"}
-          required={!email} rows={4} maxLength={16384} value={text} onChange={(event) => setText(event.target.value)} />
-      </Field>
-      {email ? (
-        <Field label="HTML 正文" htmlFor="notification-template-html">
-          <textarea id="notification-template-html" className="textarea" disabled={busy}
-            rows={5} maxLength={32768} value={html} onChange={(event) => setHtml(event.target.value)} />
+        {email ? (
+          <Field label="HTML 正文" htmlFor="notification-template-html">
+            <textarea id="notification-template-html" className="textarea" disabled={busy}
+              rows={5} maxLength={32768} value={html} onChange={(event) => setHtml(event.target.value)} />
+          </Field>
+        ) : null}
+        <Field label="变量名称" htmlFor="notification-template-variables"
+          hint={provider === "TENCENT_SMS" ? "按腾讯云模板的占位顺序填写，用逗号分隔。" : "用逗号分隔，例如 name, orderId。"}>
+          <input id="notification-template-variables" className="input" disabled={busy}
+            aria-describedby="notification-template-variables-hint"
+            maxLength={1024} value={declarations} onChange={(event) => setDeclarations(event.target.value)} />
         </Field>
-      ) : null}
-      <Field label="变量名称" htmlFor="notification-template-variables"
-        hint={provider === "TENCENT_SMS" ? "按腾讯云模板的占位顺序填写，用逗号分隔。" : "用逗号分隔，例如 name, orderId。"}>
-        <input id="notification-template-variables" className="input" disabled={busy}
-          aria-describedby="notification-template-variables-hint"
-          maxLength={1024} value={declarations} onChange={(event) => setDeclarations(event.target.value)} />
-      </Field>
-      <Button type="submit" loading={busy} disabled={blocked || !ready || needsRefresh}>保存模板</Button>
-    </form>
+      </form>
+    </OperationDrawer>
   );
 }
 
@@ -220,33 +246,36 @@ function TemplateTest({ template, canSend, onRecord }: {
   );
 }
 
-export function NotificationTest({ provider, canManage, canSend, onRecord }: {
+export function NotificationTest({ provider, canManage, canSend, tabs, providerControl, resultLookup, onRecord }: {
   provider: NotificationProvider;
   canManage: boolean;
   canSend: boolean;
+  tabs: ReactNode;
+  providerControl: ReactNode;
+  resultLookup: ReactNode;
   onRecord?: (id: string) => void;
 }) {
   const queryClient = useQueryClient();
   const { blocked } = useRateLimit();
   const queryKey = useSessionQueryKey(["notification-templates", provider]);
+  const scenesKey = useSessionQueryKey(["sms-scenes"]);
   const query = useQuery({ queryKey, queryFn: () => integrationApi.listTemplates(provider), retry: false });
   const [selected, setSelected] = useState<string>();
+  const [editor, setEditor] = useState<{ id?: string }>();
   const [notice, setNotice] = useState("");
   const [readError, setReadError] = useState<unknown>(null);
   const [editorVersion, setEditorVersion] = useState(0);
   const templates = query.data?.items ?? [];
-  const current = templates.find((template) => template.templateId === (selected ?? templates[0]?.templateId));
+  const current = templates.find((template) => template.templateId === selected);
+  const editingTemplate = templates.find((template) => template.templateId === editor?.id);
+  const isSms = provider !== "SMTP";
 
   async function refresh() {
     setReadError(null);
-    try {
-      await queryClient.fetchQuery({
-        queryKey, queryFn: () => integrationApi.listTemplates(provider, true), staleTime: 0,
-      });
-      setEditorVersion((version) => version + 1);
-    } catch (failure) {
-      setReadError(failure);
-    }
+    await queryClient.fetchQuery({
+      queryKey, queryFn: () => integrationApi.listTemplates(provider, true), staleTime: 0,
+    });
+    setEditorVersion((version) => version + 1);
   }
 
   async function saved(value: IntegrationTemplate) {
@@ -254,37 +283,70 @@ export function NotificationTest({ provider, canManage, canSend, onRecord }: {
     queryClient.setQueryData(queryKey, {
       items: [...templates.filter((template) => template.templateId !== value.templateId), value],
     });
-    setSelected(value.templateId);
+    setEditor(undefined);
     setNotice("模板已保存。");
+    void queryClient.invalidateQueries({ queryKey: scenesKey });
   }
 
+  const onRetry = () => { void refresh().catch(setReadError); };
   return (
-    <ListState loading={query.isLoading} error={query.error} onRetry={() => void refresh()}>
-      <section className="card" aria-label="通知模板">
-        <div className="card__body">
-          <h2>通知模板</h2>
-          {notice ? <Alert kind="success">{notice}</Alert> : null}
+    <>
+      <ConfigurationList label="通知模板" tabs={tabs} items={templates}
+        columns={["模板名称", "所属通知渠道", isSms ? "云端模板 ID" : "邮件主题", "操作"]}
+        loading={query.isLoading} pending={query.isFetching} error={query.error} onRetry={onRetry}
+        feedback={notice || readError ? <>
+          {notice ? <p role="status">{notice}</p> : null}
           <IntegrationError error={readError} />
-          {templates.length > 0 || canManage ? (
-            <Field label="选择模板" htmlFor="notification-template-select">
-              <select id="notification-template-select" className="select" value={current?.templateId ?? ""}
-                onChange={(event) => { setSelected(event.target.value); setNotice(""); }}>
-                <option value="" disabled={!canManage}>{canManage ? "新增模板" : "请选择模板"}</option>
-                {templates.map(({ templateId }) => <option key={templateId} value={templateId}>{templateId}</option>)}
-              </select>
-            </Field>
-          ) : <p>当前渠道暂无可用模板。</p>}
-          {canManage ? (
-            <>
-              <Button variant="secondary" disabled={blocked} loading={query.isFetching} onClick={() => void refresh()}>重新读取模板</Button>
-              <TemplateEditor key={`${current?.templateId ?? ""}:${current?.revision ?? ""}:${editorVersion}`}
-                provider={provider} template={current} onSaved={saved} />
-            </>
+        </> : undefined}
+        actions={<>
+          {providerControl}
+          <Button variant="secondary" className="wearbase-config-icon" aria-label="重新读取模板"
+            title="重新读取" disabled={blocked} loading={query.isFetching} onClick={onRetry}>
+            <RefreshCw size={16} aria-hidden="true" />
+          </Button>
+          {canManage && query.data ? (
+            <Button className="wearbase-config-icon" aria-label="新增模板" title={isSms ? "新增短信模板" : "新增邮件模板"}
+              onClick={() => { setNotice(""); setEditor({}); }} disabled={blocked}>
+              <Plus size={16} aria-hidden="true" />
+            </Button>
           ) : null}
-          {current ? <TemplateTest key={`${current.templateId}:${current.revision ?? ""}`} template={current}
-            canSend={canSend} onRecord={onRecord} /> : null}
-        </div>
-      </section>
-    </ListState>
+        </>}
+        empty={<h2>{isSms ? "暂无短信模板" : "暂无邮件模板"}</h2>}
+        renderRow={(entry) => (
+          <tr key={entry.templateId} role="row">
+            <td role="cell"><strong>{entry.templateId}</strong></td>
+            <td role="cell" data-label="通知渠道">{providerNames[entry.provider]}</td>
+            <td role="cell" data-label={isSms ? "云端模板 ID" : "邮件主题"}>{isSms ? entry.providerTemplateId : entry.subject}</td>
+            <td role="cell" className="wearbase-config-row-actions">
+              {canManage ? (
+                <Button variant="ghost" className="wearbase-config-icon" aria-label={`编辑 ${entry.templateId}`}
+                  title="编辑模板" disabled={blocked} onClick={() => { setNotice(""); setEditor({ id: entry.templateId }); }}>
+                  <Pencil size={16} aria-hidden="true" />
+                </Button>
+              ) : null}
+              <Button variant="ghost" className="wearbase-config-icon" aria-label={`预览 ${entry.templateId}`}
+                title="预览模板" onClick={() => setSelected(entry.templateId)}><Eye size={16} aria-hidden="true" /></Button>
+            </td>
+          </tr>
+        )} />
+      {current ? (
+        <OperationDrawer className="wearbase-config-drawer" title="预览通知模板" subtitle={current.templateId}
+          onClose={() => setSelected(undefined)}
+          footer={<Button variant="secondary" onClick={() => setSelected(undefined)}>关闭</Button>}>
+          {current.text ? <pre className="wearbase-config-preview-text" aria-label={isSms ? "短信正文" : "邮件正文"}>{current.text}</pre> : null}
+          <TemplateTest key={`${current.templateId}:${current.revision ?? ""}`} template={current} canSend={canSend} onRecord={onRecord} />
+          {resultLookup ? <div className="wearbase-config-result-form">{resultLookup}</div> : null}
+        </OperationDrawer>
+      ) : null}
+      {editor && (editor.id === undefined || editingTemplate) ? (
+        <TemplateEditor key={`${editor.id ?? ""}:${editingTemplate?.revision ?? ""}:${editorVersion}`}
+          provider={provider} template={editingTemplate} onSaved={saved} onRefresh={refresh} onClose={() => setEditor(undefined)} />
+      ) : null}
+      {editor?.id !== undefined && !editingTemplate ? (
+        <OperationDrawer className="wearbase-config-drawer" title="编辑模板" onClose={() => setEditor(undefined)}>
+          <EmptyState title="当前模板已不可用" />
+        </OperationDrawer>
+      ) : null}
+    </>
   );
 }

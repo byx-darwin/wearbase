@@ -125,6 +125,29 @@ describe("RPC HTTP method / path / request fields (all 14 interfaces)", () => {
     expect(bodyOf(init)).toEqual({ challenge: "c1", code: "012345" });
   });
 
+  it("uses the dedicated replacement RPCs without changing the current session", async () => {
+    const fetchSpy = mockUnauthorizedFetch();
+    document.cookie = "XSRF-TOKEN=replacement-test-csrf";
+    try {
+      await api.startTotpReplacement().catch(() => {});
+      await api.verifyTotpReplacementIdentity("state", "enterprise-proof").catch(() => {});
+      await api.beginTotpReplacement("challenge", "012345").catch(() => {});
+      await api.confirmTotpReplacement("ticket", "678901").catch(() => {});
+
+      expect(fetchSpy.mock.calls.map(([url, init]) => [
+        url, init?.method, init?.credentials, bodyOf(init),
+        new Headers(init?.headers).get("X-CSRF-TOKEN"),
+      ])).toEqual([
+        ["/api/admin/v1/AuthService/StartTotpReplacement", "POST", "same-origin", {}, "replacement-test-csrf"],
+        ["/api/admin/v1/AuthService/VerifyTotpReplacementIdentity", "POST", "same-origin", { state: "state", code: "enterprise-proof" }, "replacement-test-csrf"],
+        ["/api/admin/v1/AuthService/BeginTotpReplacement", "POST", "same-origin", { challenge: "challenge", code: "012345" }, "replacement-test-csrf"],
+        ["/api/admin/v1/AuthService/ConfirmTotpReplacement", "POST", "same-origin", { ticket: "ticket", code: "678901" }, "replacement-test-csrf"],
+      ]);
+    } finally {
+      document.cookie = "XSRF-TOKEN=; Max-Age=0";
+    }
+  });
+
   it("should dispatch Logout to POST /AuthService/Logout with an empty object", async () => {
     const fetchSpy = mockUnauthorizedFetch();
     await api.logout().catch(() => {});

@@ -4,4 +4,4 @@ ratatui = "ratatui"
 
 [files]
 # Check authored code and documentation. MSW generates its service worker.
-extend-exclude = ["CHANGELOG.md", "vendors/", "apps/web/public/mockServiceWorker.js"]
+extend-exclude = ["CHANGELOG.md", "vendors/", "apps/web/astryx/public/mockServiceWorker.js"]

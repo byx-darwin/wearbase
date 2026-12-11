@@ -106,7 +106,56 @@ message RateLimitDetail {
 service AccessService {
   rpc Apply(ApplyRequest) returns (ApplyResponse);
   rpc GetApplication(GetApplicationRequest) returns (GetApplicationResponse);
+  rpc ListApplications(ListAccessApplicationsRequest) returns (ListAccessApplicationsResponse);
+  rpc ListDepartments(ListDepartmentsRequest) returns (ListDepartmentsResponse);
+  rpc SaveDepartment(SaveDepartmentRequest) returns (DepartmentItem);
   rpc Review(ReviewRequest) returns (ReviewResponse);
+}
+
+message ListAccessApplicationsRequest {
+  ApplicationStatus status = 1;
+  string search = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+}
+
+message AccessApplicationSummary {
+  string application_id = 1;
+  ApplicationStatus status = 2;
+  string display_name = 3;
+  optional string role_id = 4;
+  int64 revision = 5;
+  optional string submitted_at = 6;
+  optional string department_id = 7;
+}
+
+message ListAccessApplicationsResponse {
+  repeated AccessApplicationSummary items = 1;
+  string next_page_token = 2;
+}
+
+message ListDepartmentsRequest {
+  optional string application_proof = 1;
+}
+
+message ListDepartmentsResponse {
+  repeated DepartmentItem items = 1;
+}
+
+message DepartmentItem {
+  string id = 1;
+  string name = 2;
+  optional string parent_id = 3;
+  int64 revision = 4;
+  optional int32 member_count = 5;
+}
+
+message SaveDepartmentRequest {
+  optional string id = 1;
+  string name = 2;
+  optional string parent_id = 3;
+  int64 expected_revision = 4;
+  bool delete = 5;
 }
 
 message ApplyRequest {
@@ -116,6 +165,7 @@ message ApplyRequest {
   string application_proof = 1;
   // Display name the applicant provides for themselves.
   string display_name = 2;
+  optional string department_id = 3;
 }
 
 message ApplyResponse {
@@ -140,6 +190,7 @@ message GetApplicationResponse {
   optional string role_id = 4;
   // Monotonic revision for optimistic concurrency.
   int64 revision = 5;
+  optional string department_id = 6;
 }
 
 message ReviewRequest {
@@ -170,8 +221,40 @@ service AuthService {
       returns (CompleteEnterpriseLoginResponse);
   rpc BeginTotpBinding(BeginTotpBindingRequest) returns (BeginTotpBindingResponse);
   rpc VerifyTotp(VerifyTotpRequest) returns (VerifyTotpResponse);
+  rpc StartTotpReplacement(StartTotpReplacementRequest) returns (StartLoginResponse);
+  rpc VerifyTotpReplacementIdentity(CompleteEnterpriseLoginRequest)
+      returns (VerifyTotpReplacementIdentityResponse);
+  rpc BeginTotpReplacement(BeginTotpReplacementRequest) returns (BeginTotpReplacementResponse);
+  rpc ConfirmTotpReplacement(ConfirmTotpReplacementRequest) returns (ConfirmTotpReplacementResponse);
   rpc Logout(LogoutRequest) returns (LogoutResponse);
   rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
+}
+
+// Session-owner profile operations. Email never participates in login.
+service ProfileService {
+  rpc GetEmail(GetProfileEmailRequest) returns (GetProfileEmailResponse);
+  rpc SendEmailCode(SendProfileEmailCodeRequest) returns (SendProfileEmailCodeResponse);
+  rpc ConfirmEmail(ConfirmProfileEmailRequest) returns (GetProfileEmailResponse);
+}
+
+message GetProfileEmailRequest {}
+
+message GetProfileEmailResponse {
+  optional string email = 1;
+}
+
+message SendProfileEmailCodeRequest {
+  string email = 1;
+}
+
+message SendProfileEmailCodeResponse {
+  string challenge = 1;
+  string expires_at = 2;
+}
+
+message ConfirmProfileEmailRequest {
+  string challenge = 1;
+  string code = 2;
 }
 
 message StartLoginRequest {
@@ -236,6 +319,35 @@ message VerifyTotpResponse {
   repeated string permissions = 3;
   string expires_at = 4;
 }
+
+// All replacement calls require the active session and write binding.
+message StartTotpReplacementRequest {}
+
+message VerifyTotpReplacementIdentityResponse {
+  // Single-use and scoped to the session that completed the enterprise callback.
+  string challenge = 1;
+}
+
+message BeginTotpReplacementRequest {
+  string challenge = 1;
+  // Six-digit code from the currently enrolled authenticator.
+  string code = 2;
+}
+
+message BeginTotpReplacementResponse {
+  string secret = 1;
+  string otpauth_uri = 2;
+  // Short-lived encrypted enrollment ticket, scoped to this session and binding.
+  string ticket = 3;
+}
+
+message ConfirmTotpReplacementRequest {
+  string ticket = 1;
+  // Six-digit code from the newly provisioned authenticator.
+  string code = 2;
+}
+
+message ConfirmTotpReplacementResponse {}
 
 message LogoutRequest {}
 

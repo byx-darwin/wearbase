@@ -1,5 +1,9 @@
 //! Shared in-memory and PostgreSQL entry points for integration data.
 
+mod sms_scene;
+mod sms_test;
+mod topology;
+
 use std::collections::HashMap;
 
 use super::{SensitiveWrite, Store, WriteAuth, authorize_inner, consume_sensitive_write};
@@ -11,7 +15,7 @@ use crate::{
         },
         step_up::StepUpTarget,
     },
-    proto::admin::v1::{IntegrationProvider, IntegrationTemplate},
+    proto::admin::v1::{IntegrationProvider, IntegrationTemplate, StorageTopology},
     service::Clock,
 };
 
@@ -22,6 +26,10 @@ pub(super) struct IntegrationData {
     pub(super) configs: HashMap<IntegrationProvider, ChannelConfig>,
     templates: HashMap<(i32, String), IntegrationTemplate>,
     results: HashMap<String, TestResult>,
+    topology: StorageTopology,
+    sms_scenes: Vec<crate::proto::admin::v1::SmsScene>,
+    sms_challenges:
+        HashMap<(String, String), crate::domain::integration::sms_test::SmsTestChallenge>,
 }
 
 pub(crate) fn template_revision(
@@ -147,6 +155,15 @@ impl Store {
             Self::Memory(store) => {
                 let mut state = store.lock().await;
                 authorize_inner(&state, auth, clock.now_utc())?;
+                let linked = state.integrations.sms_scenes.iter().any(|scene| {
+                    scene.provider == template.provider && scene.template_id == template.template_id
+                });
+                if linked && !crate::domain::integration::sms_scene::eligible_template(&template) {
+                    return Err(crate::domain::integration::invalid(
+                        "template",
+                        "used_by_sms_scene",
+                    ));
+                }
                 let templates = &mut state.integrations.templates;
                 let key = (template.provider, template.template_id.clone());
                 let current = templates.get(&key).and_then(|item| item.revision);

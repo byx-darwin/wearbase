@@ -6,7 +6,7 @@ use crate::{
     domain::{ApiError, BusinessCode, FieldError, Permission},
     proto::admin::v1,
     service::{AppState, Principal},
-    store::{ConfirmationConsume, WriteAuth},
+    store::{ApplicationListQuery, ConfirmationConsume, WriteAuth},
 };
 
 /// Submits an access application using the proof from a completed APPLY login.
@@ -21,14 +21,38 @@ pub async fn apply(
     display_name: &str,
     now: OffsetDateTime,
 ) -> Result<v1::ApplyResponse, ApiError> {
+    apply_in_department(state, proof, display_name, None, now).await
+}
+
+pub(crate) async fn apply_in_department(
+    state: &AppState,
+    proof: &str,
+    display_name: &str,
+    department_id: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<v1::ApplyResponse, ApiError> {
     let display_name = validate_display_name(display_name)?;
+    if let Some(id) = department_id {
+        if !super::departments::valid_id(id) {
+            return Err(super::departments::invalid("departmentId", "invalid"));
+        }
+        if state.store.lookup_proof(proof, now).await?.is_none() {
+            return Err(ApiError::new(BusinessCode::Unauthenticated));
+        }
+        if !state.store.department_exists(id).await? {
+            return Err(super::departments::invalid("departmentId", "unknown"));
+        }
+    }
     let subject = state
         .store
         .consume_proof(proof, now)
         .await?
         .ok_or_else(|| ApiError::new(BusinessCode::Unauthenticated))?;
 
-    let outcome = state.store.apply(&subject, &display_name).await?;
+    let outcome = state
+        .store
+        .apply(&subject, &display_name, department_id)
+        .await?;
 
     Ok(v1::ApplyResponse {
         application_id: outcome.application_id,
@@ -91,6 +115,73 @@ pub async fn get_application(
 
     // No proof and no reviewer privilege: nothing may be disclosed.
     Err(ApiError::new(BusinessCode::NotFound))
+}
+
+pub(crate) async fn list_applications(
+    state: &AppState,
+    principal: &Principal,
+    request: &v1::ListAccessApplicationsRequest,
+) -> Result<v1::ListAccessApplicationsResponse, ApiError> {
+    if !principal.can(Permission::AccessReview) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let invalid = |field| {
+        ApiError::invalid_field(vec![FieldError {
+            field,
+            reason: "invalid",
+        }])
+    };
+    let status = v1::ApplicationStatus::try_from(request.status).map_err(|_| invalid("status"))?;
+    if request.search.len() > 128 || request.search.chars().any(char::is_control) {
+        return Err(invalid("search"));
+    }
+    let limit = match request.page_size {
+        0 => 20,
+        1..=100 => usize::try_from(request.page_size).map_err(|_| invalid("pageSize"))?,
+        _ => return Err(invalid("pageSize")),
+    };
+    let offset = if request.page_token.is_empty() {
+        0
+    } else {
+        if request.page_token.len() > 6
+            || !request.page_token.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(invalid("pageToken"));
+        }
+        request
+            .page_token
+            .parse::<usize>()
+            .map_err(|_| invalid("pageToken"))?
+    };
+    let query = ApplicationListQuery {
+        status: (status != v1::ApplicationStatus::Unspecified).then_some(status),
+        search: &request.search.trim().to_lowercase(),
+        limit: limit + 1,
+        offset,
+    };
+    let applications = state.store.list_applications(query).await?;
+    let next_page_token = if applications.len() > limit {
+        (offset + limit).to_string()
+    } else {
+        String::new()
+    };
+    let items = applications
+        .into_iter()
+        .take(limit)
+        .map(|(application, submitted_at)| v1::AccessApplicationSummary {
+            application_id: application.id,
+            status: application.status as i32,
+            display_name: application.display_name,
+            role_id: application.role_id,
+            revision: application.revision,
+            submitted_at: submitted_at.map(super::rfc3339),
+            department_id: application.department_id,
+        })
+        .collect();
+    Ok(v1::ListAccessApplicationsResponse {
+        items,
+        next_page_token,
+    })
 }
 
 /// Reviews an access application.
@@ -335,6 +426,7 @@ fn canonical_review_change(
 fn application_view(application: &crate::store::ApplicationRecord) -> v1::GetApplicationResponse {
     v1::GetApplicationResponse {
         application_id: application.id.clone(),
+        department_id: application.department_id.clone(),
         status: application.status as i32,
         display_name: Some(application.display_name.clone()),
         role_id: application.role_id.clone(),

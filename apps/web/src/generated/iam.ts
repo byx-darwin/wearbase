@@ -11,6 +11,8 @@ export interface UserItem {
   status: string;
   roleIds: string[];
   revision: string;
+  departmentId: string | undefined;
+  lastLoginAt: string | undefined;
 }
 
 export interface RoleItem {
@@ -18,11 +20,32 @@ export interface RoleItem {
   name: string;
   permissions: string[];
   revision: string;
+  grantScope: RoleGrantScope | undefined;
+  canEditGrantScope: boolean | undefined;
+  rpcScope: RoleRpcScope | undefined;
+}
+
+export interface RoleGrantScope {
+  roleIds: string[];
+  inherited: boolean;
+}
+
+export interface RoleRpcScope {
+  rpcNames: string[];
+  inherited: boolean;
 }
 
 export interface PermissionItem {
   code: string;
   name: string;
+}
+
+export interface ApiResourceItem {
+  rpc: string;
+  jsonMethod: string;
+  jsonPath: string;
+  protobufPath: string;
+  roleScoped: boolean | undefined;
 }
 
 export interface RoleAssignmentOperation {
@@ -35,6 +58,8 @@ export interface RolePermissionsOperation {
   roleId: string;
   permissions: string[];
   expectedRevision: string;
+  grantScope: RoleGrantScope | undefined;
+  rpcScope: RoleRpcScope | undefined;
 }
 
 export interface AuditEventItem {
@@ -86,17 +111,60 @@ export interface ListPermissionsResponse {
   nextPageToken: string;
 }
 
+export interface ListApiResourcesRequest {
+}
+
+export interface ListApiResourcesResponse {
+  items: ApiResourceItem[];
+}
+
+export interface ListMenuRulesRequest {
+}
+
+export interface ListMenuRulesResponse {
+  items: MenuRuleItem[];
+}
+
+export interface SaveMenuRuleRequest {
+  path: string;
+  title: string | undefined;
+  sortOrder: number | undefined;
+  hidden: boolean | undefined;
+  expectedRevision: string | undefined;
+}
+
+export interface MenuRuleItem {
+  path: string;
+  title: string | undefined;
+  sortOrder: number | undefined;
+  hidden: boolean | undefined;
+  revision: string;
+}
+
 export interface SetRolePermissionsRequest {
   roleId: string;
   permissions: string[];
   expectedRevision: string;
   confirmationToken: string | undefined;
   stepUpToken: string | undefined;
+  grantScope: RoleGrantScope | undefined;
+  rpcScope: RoleRpcScope | undefined;
 }
 
 export interface SetRolePermissionsResponse {
   revision: string;
   permissions: string[];
+  grantScope: RoleGrantScope | undefined;
+  rpcScope: RoleRpcScope | undefined;
+}
+
+export interface UpdateUserRequest {
+  userId: string;
+  displayName: string;
+  departmentId: string | undefined;
+  clearDepartment: boolean;
+  status: string | undefined;
+  expectedRevision: string;
 }
 
 export interface AssignRoleRequest {
@@ -166,6 +234,7 @@ export interface ListRateLimitRulesRequest {
 
 export interface ListRateLimitRulesResponse {
   items: RateLimitRuleItem[];
+  defaultRule: RateLimitDefaultItem;
 }
 
 export interface GetRateLimitRuleRequest {
@@ -182,31 +251,63 @@ export interface SetRateLimitRuleRequest {
   userId: string | undefined;
 }
 
+export interface SetDefaultRateLimitRuleRequest {
+  maxRequests: number;
+  windowSeconds: number;
+  expectedRevision: string | undefined;
+}
+
+export interface RateLimitDefaultItem {
+  maxRequests: number;
+  windowSeconds: number;
+  revision: string;
+}
+
 export const ADMIN_ENDPOINTS = [
   "AccessService/Apply",
   "AccessService/GetApplication",
+  "AccessService/ListApplications",
+  "AccessService/ListDepartments",
   "AccessService/Review",
+  "AccessService/SaveDepartment",
   "AuditService/ListEvents",
   "AuthService/BeginTotpBinding",
+  "AuthService/BeginTotpReplacement",
   "AuthService/CompleteEnterpriseLogin",
+  "AuthService/ConfirmTotpReplacement",
   "AuthService/GetSession",
   "AuthService/Logout",
   "AuthService/StartLogin",
+  "AuthService/StartTotpReplacement",
   "AuthService/VerifyTotp",
+  "AuthService/VerifyTotpReplacementIdentity",
   "IamService/AssignRole",
+  "IamService/ListApiResources",
+  "IamService/ListMenuRules",
   "IamService/ListPermissions",
   "IamService/ListRoles",
   "IamService/ListUsers",
+  "IamService/SaveMenuRule",
   "IamService/SetRolePermissions",
+  "IamService/UpdateUser",
   "NotificationService/GetChannelConfig",
   "NotificationService/GetResult",
+  "NotificationService/ListProviders",
+  "NotificationService/ListSmsScenes",
   "NotificationService/ListTemplates",
   "NotificationService/PreviewTemplate",
+  "NotificationService/SaveSmsScene",
   "NotificationService/SaveTemplate",
   "NotificationService/SendTest",
   "NotificationService/SetChannelConfig",
+  "NotificationService/StartSmsSceneTest",
+  "NotificationService/VerifySmsSceneTest",
+  "ProfileService/ConfirmEmail",
+  "ProfileService/GetEmail",
+  "ProfileService/SendEmailCode",
   "RateLimitService/GetRule",
   "RateLimitService/ListRules",
+  "RateLimitService/SetDefaultRule",
   "RateLimitService/SetRule",
   "SecurityService/ListStepUpPolicies",
   "SecurityService/SetStepUpPolicy",
@@ -214,6 +315,24 @@ export const ADMIN_ENDPOINTS = [
   "StorageService/GetProviderConfig",
   "StorageService/GetResult",
   "StorageService/GetTestObject",
+  "StorageService/GetTopology",
+  "StorageService/ListProviders",
   "StorageService/PutTestObject",
+  "StorageService/SaveTopology",
   "StorageService/SetProviderConfig",
+] as const;
+
+export const ADMIN_MENU_PATHS = [
+  "/admin",
+  "/admin/users",
+  "/admin/departments",
+  "/admin/storage",
+  "/admin/notifications",
+  "/admin/roles",
+  "/admin/permissions",
+  "/admin/rules",
+  "/admin/apis",
+  "/admin/access/review",
+  "/admin/audit",
+  "/admin/rate-limits",
 ] as const;

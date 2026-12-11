@@ -13,6 +13,7 @@
 - [Pre-commit Usage](./pre-commit-usage.md) — how to install and run repository pre-commit hooks.
 - [Release](./release.md) — release checklist, changelog, and distribution packaging.
 - [Deployment](./deployment.md) — PostgreSQL bootstrap, HTTPS routing, and enterprise sign-in acceptance.
+- [Astryx 管理后台对接](./frontend-astryx-integration.md) — 演示与真实环境入口、接口对照和验收范围。
 - [WearBase v0.2 安全与运营规格](./specs/wf-2026-12-10-001-spec.md) — 企业登录渠道、操作二次验证、审计与两层限流。
 - [WearBase v0.3 存储与通知规格](./specs/wf-2026-12-10-002-spec.md) — OSS/COS 测试对象读写、短信与邮件沙箱及结果查询。
 

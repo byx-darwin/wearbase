@@ -36,9 +36,11 @@ import type {
   ReviewRequest,
   ReviewResponse,
   RoleItem,
+  RoleGrantScope,
+  RoleRpcScope,
   SessionView,
-  SetRolePermissionsRequest,
-  SetRolePermissionsResponse,
+  SetRolePermissionsRequest as WireSetRolePermissionsRequest,
+  SetRolePermissionsResponse as WireSetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
   UserItem,
@@ -77,9 +79,9 @@ export type {
   ReviewRequest,
   ReviewResponse,
   RoleItem,
+  RoleGrantScope,
+  RoleRpcScope,
   SessionView,
-  SetRolePermissionsRequest,
-  SetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
   UserItem,
@@ -94,7 +96,19 @@ export type Permission = string;
 // ── 派生类型的语义别名（便于页面消费）───────────────────────────────────
 export type Session = SessionView;
 export type User = UserItem;
-export type Role = RoleItem;
+export type Role = Omit<RoleItem, "grantScope" | "rpcScope" | "canEditGrantScope"> & {
+  grantScope?: RoleGrantScope;
+  rpcScope?: RoleRpcScope;
+  canEditGrantScope?: boolean;
+};
+export type SetRolePermissionsRequest = Omit<WireSetRolePermissionsRequest, "grantScope" | "rpcScope"> & {
+  grantScope?: RoleGrantScope;
+  rpcScope?: RoleRpcScope;
+};
+export type SetRolePermissionsResponse = Omit<WireSetRolePermissionsResponse, "grantScope" | "rpcScope"> & {
+  grantScope?: RoleGrantScope;
+  rpcScope?: RoleRpcScope;
+};
 export type PermissionInfo = PermissionItem;
 export type TotpBinding = BeginTotpBindingResponse;
 
@@ -139,4 +153,8 @@ export type GetApplicationParams = Partial<GetApplicationRequest>;
 export type { ListStepUpPoliciesResponse, SetStepUpPolicyRequest, StepUpOperation, StepUpPolicyItem } from "../generated";
 
 export type { AuditEventItem, AuditMethod, AuditOutcome, ListEventsRequest, ListEventsResponse } from "../generated";
-export type { GetRateLimitRuleRequest, ListRateLimitRulesResponse, RateLimitRuleItem, SetRateLimitRuleRequest } from "../generated";
+export type { GetRateLimitRuleRequest, RateLimitDefaultItem, RateLimitRuleItem, SetDefaultRateLimitRuleRequest, SetRateLimitRuleRequest } from "../generated";
+
+type GeneratedLimitList = import("../generated").ListRateLimitRulesResponse;
+/** Older servers did not include the default quota in the list envelope. */
+export type ListRateLimitRulesResponse = Omit<GeneratedLimitList, "defaultRule"> & Partial<Pick<GeneratedLimitList, "defaultRule">>;

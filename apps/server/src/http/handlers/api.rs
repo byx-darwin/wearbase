@@ -28,6 +28,7 @@ pub(crate) const SESSION_COOKIE: &str = "wb_session";
 pub(crate) const CSRF_COOKIE: &str = "XSRF-TOKEN";
 /// The browser-bound login nonce cookie name.
 pub(crate) const LOGIN_NONCE_COOKIE: &str = "wb_login_nonce";
+pub(crate) const TOTP_REPLACEMENT_NONCE_COOKIE: &str = "wb_totp_replacement_nonce";
 
 // ── Response shaping ───────────────────────────────────────────────────────
 
@@ -165,7 +166,11 @@ pub(crate) fn csrf_removal_cookie() -> Cookie {
 
 /// The browser-bound login nonce cookie.
 pub(crate) fn login_nonce_cookie(value: &str, secure: bool) -> Cookie {
-    Cookie::new(LOGIN_NONCE_COOKIE, value)
+    auth_nonce_cookie(LOGIN_NONCE_COOKIE, value, secure)
+}
+
+pub(crate) fn auth_nonce_cookie(name: &str, value: &str, secure: bool) -> Cookie {
+    Cookie::new(name, value)
         .path("/")
         .secure(secure)
         .http_only(true)
@@ -263,6 +268,125 @@ pub(crate) async fn verify_totp(app: Inject<AppState>, request: Request) -> Resp
     }
 }
 
+pub(crate) async fn dispatch_totp_replacement(
+    app: Inject<AppState>,
+    request: Request,
+    method: &str,
+) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    match totp_replacement(&app, &request, method).await {
+        Ok(response) => response.with_header("cache-control", "no-store"),
+        Err(err) => error(err).with_header("cache-control", "no-store"),
+    }
+}
+
+async fn totp_replacement(
+    app: &AppState,
+    request: &Request,
+    method: &str,
+) -> Result<Response, ApiError> {
+    use service::auth::replacement;
+
+    let session = resolve_session(app, request).await?;
+    check_write_binding(app, request, &session)?;
+    let now = app.now();
+    match method {
+        "AuthService/StartTotpReplacement" => {
+            let _: v1::StartTotpReplacementRequest = parse_body(request)?;
+            let start = replacement::start(app, &session, now).await?;
+            Ok(
+                success(serde_json::to_value(start.view).unwrap_or(Value::Null)).with_cookie(
+                    auth_nonce_cookie(
+                        TOTP_REPLACEMENT_NONCE_COOKIE,
+                        &start.browser_nonce,
+                        app.config.secure_cookies,
+                    ),
+                ),
+            )
+        }
+        "AuthService/VerifyTotpReplacementIdentity" => {
+            let input = parse_body(request)?;
+            let nonce = request
+                .cookie(TOTP_REPLACEMENT_NONCE_COOKIE)
+                .unwrap_or_default();
+            let view = replacement::verify_identity(app, &session, &nonce, &input, now).await?;
+            Ok(
+                success(serde_json::to_value(view).unwrap_or(Value::Null)).without_cookie(
+                    auth_nonce_cookie(TOTP_REPLACEMENT_NONCE_COOKIE, "", app.config.secure_cookies),
+                ),
+            )
+        }
+        "AuthService/BeginTotpReplacement" => {
+            let input = parse_body(request)?;
+            let view = replacement::begin(app, &session, &input, now).await?;
+            Ok(success(serde_json::to_value(view).unwrap_or(Value::Null)))
+        }
+        _ => Err(ApiError::new(BusinessCode::NotFound)),
+    }
+}
+
+pub(crate) async fn dispatch_profile_email(
+    app: Inject<AppState>,
+    request: Request,
+    method: &str,
+) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    match profile_email(&app, &request, method).await {
+        Ok(response) => response.with_header("cache-control", "no-store"),
+        Err(err) => error(err).with_header("cache-control", "no-store"),
+    }
+}
+
+async fn profile_email(
+    app: &AppState,
+    request: &Request,
+    method: &str,
+) -> Result<Response, ApiError> {
+    let session = resolve_session(app, request).await?;
+    match method {
+        "ProfileService/GetEmail" => {
+            let _: v1::GetProfileEmailRequest = parse_body(request)?;
+            let view = service::profile_email::get(app, &session).await?;
+            Ok(success(serde_json::to_value(view).unwrap_or(Value::Null)))
+        }
+        "ProfileService/SendEmailCode" => {
+            check_write_binding(app, request, &session)?;
+            let body = parse_body(request)?;
+            let view = service::profile_email::send(app, &session, &body, app.now()).await?;
+            Ok(success(serde_json::to_value(view).unwrap_or(Value::Null)))
+        }
+        _ => Err(ApiError::new(BusinessCode::NotFound)),
+    }
+}
+
+pub(crate) async fn confirm_profile_email(app: Inject<AppState>, request: Request) -> Response {
+    audited_write(
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::ConfirmProfileEmail,
+        service::profile_email::confirm,
+        |view| serde_json::to_value(view).unwrap_or(Value::Null),
+    )
+    .await
+    .with_header("cache-control", "no-store")
+}
+
+pub(crate) async fn confirm_totp_replacement(app: Inject<AppState>, request: Request) -> Response {
+    audited_write(
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::ConfirmTotpReplacement,
+        service::auth::replacement::confirm,
+        |_| json!({}),
+    )
+    .await
+    .with_header("cache-control", "no-store")
+}
+
 pub(crate) async fn logout(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
@@ -315,7 +439,15 @@ pub(crate) async fn apply(app: Inject<AppState>, request: Request) -> Response {
         Ok(body) => body,
         Err(err) => return error(err),
     };
-    match service::access::apply(&app, &body.application_proof, &body.display_name, now).await {
+    match service::access::apply_in_department(
+        &app,
+        &body.application_proof,
+        &body.display_name,
+        body.department_id.as_deref(),
+        now,
+    )
+    .await
+    {
         Ok(response) => success(serde_json::to_value(&response).unwrap_or(Value::Null)),
         Err(err) => error(err),
     }
@@ -357,6 +489,68 @@ pub(crate) async fn get_application(app: Inject<AppState>, request: Request) -> 
         .await
     {
         Ok(response) => success(serde_json::to_value(&response).unwrap_or(Value::Null)),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn list_departments(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let body: v1::ListDepartmentsRequest = match parse_body(&request) {
+        Ok(body) => body,
+        Err(err) => return error(err),
+    };
+    let principal = if body.application_proof.is_some() {
+        None
+    } else {
+        let session = match resolve_session(&app, &request).await {
+            Ok(session) => session,
+            Err(err) => return error(err),
+        };
+        match service::resolve_principal(&app, &session).await {
+            Ok(principal) => Some(principal),
+            Err(err) => return error(err),
+        }
+    };
+    match service::departments::list(&app, principal.as_ref(), &body, app.now()).await {
+        Ok(response) => success(json!({"items": response.items})),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn save_department(app: Inject<AppState>, request: Request) -> Response {
+    audited_write(
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::SaveDepartment,
+        service::departments::save,
+        |response| serde_json::to_value(response).unwrap_or(Value::Null),
+    )
+    .await
+}
+
+pub(crate) async fn list_access_applications(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    let body = match parse_body(&request) {
+        Ok(body) => body,
+        Err(err) => return error(err),
+    };
+    match service::access::list_applications(&app, &principal, &body).await {
+        Ok(response) => success(json!({
+            "items": response.items,
+            "nextPageToken": response.next_page_token
+        })),
         Err(err) => error(err),
     }
 }
@@ -413,6 +607,34 @@ pub(crate) async fn review(app: Inject<AppState>, request: Request) -> Response 
 
 // ── IamService ─────────────────────────────────────────────────────────────
 
+fn user_json(item: &v1::UserItem) -> Value {
+    let mut view = json!(item);
+    // JSON clients expect an array even when an approved user has no roles.
+    if let Some(view) = view.as_object_mut() {
+        view.insert("roleIds".to_owned(), json!(item.role_ids));
+    }
+    view
+}
+
+fn role_json(item: &v1::RoleItem) -> Value {
+    let mut view = json!(item);
+    if let Some(view) = view.as_object_mut() {
+        view.insert("permissions".to_owned(), json!(item.permissions));
+    }
+    view
+}
+
+pub(crate) async fn update_user(app: Inject<AppState>, request: Request) -> Response {
+    audited_write(
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::UpdateUser,
+        service::user_directory::update,
+        |response| user_json(&response),
+    )
+    .await
+}
+
 pub(crate) async fn list_users(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app, &request).await {
         return response;
@@ -431,7 +653,7 @@ pub(crate) async fn list_users(app: Inject<AppState>, request: Request) -> Respo
     };
     match service::iam::list_users(&app, &principal, body.page_size, &body.page_token).await {
         Ok(response) => success(json!({
-            "items": serde_json::to_value(&response.items).unwrap_or(Value::Null),
+            "items": response.items.iter().map(user_json).collect::<Vec<_>>(),
             "nextPageToken": response.next_page_token,
         })),
         Err(err) => error(err),
@@ -456,7 +678,7 @@ pub(crate) async fn list_roles(app: Inject<AppState>, request: Request) -> Respo
     };
     match service::iam::list_roles(&app, &principal, body.page_size, &body.page_token).await {
         Ok(response) => success(json!({
-            "items": serde_json::to_value(&response.items).unwrap_or(Value::Null),
+            "items": response.items.iter().map(role_json).collect::<Vec<_>>(),
             "nextPageToken": response.next_page_token,
         })),
         Err(err) => error(err),
@@ -486,6 +708,55 @@ pub(crate) async fn list_permissions(app: Inject<AppState>, request: Request) ->
         })),
         Err(err) => error(err),
     }
+}
+
+pub(crate) async fn list_api_resources(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let session = match resolve_session(&app, &request).await {
+        Ok(session) => session,
+        Err(err) => return error(err),
+    };
+    if let Err(err) = parse_body::<v1::ListApiResourcesRequest>(&request) {
+        return error(err);
+    }
+    let principal = match service::resolve_principal(&app, &session).await {
+        Ok(principal) => principal,
+        Err(err) => return error(err),
+    };
+    match service::iam::list_api_resources(&principal) {
+        Ok(response) => success(json!({ "items": response.items })),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn list_menu_rules(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let result = async {
+        let _: v1::ListMenuRulesRequest = parse_body(&request)?;
+        let session = resolve_session(&app, &request).await?;
+        service::resolve_principal(&app, &session).await?;
+        service::menu_rules::list(&app).await
+    }
+    .await;
+    match result {
+        Ok(response) => success(json!({ "items": response.items })),
+        Err(err) => error(err),
+    }
+}
+
+pub(crate) async fn save_menu_rule(app: Inject<AppState>, request: Request) -> Response {
+    audited_write(
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::SaveMenuRule,
+        service::menu_rules::save,
+        |response| json!(response),
+    )
+    .await
 }
 
 pub(crate) fn audit_request_id(request: &Request) -> String {
@@ -549,10 +820,25 @@ async fn audited_write<Req: DeserializeOwned + service::audit::AuditedInput, Out
 
 pub(crate) async fn set_role_permissions(app: Inject<AppState>, request: Request) -> Response {
     audited_write(
-        &app, &request, crate::domain::audit::SensitiveOperation::SetRolePermissions,
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::SetRolePermissions,
         service::iam::set_role_permissions_with_audit,
-        |response| json!({"revision": response.revision.to_string(), "permissions": response.permissions}),
-    ).await
+        |response| {
+            let mut view = serde_json::Map::from_iter([
+                ("revision".to_owned(), json!(response.revision.to_string())),
+                ("permissions".to_owned(), json!(response.permissions)),
+            ]);
+            if let Some(scope) = response.grant_scope {
+                view.insert("grantScope".to_owned(), json!({"roleIds": scope.role_ids}));
+            }
+            if let Some(scope) = response.rpc_scope {
+                view.insert("rpcScope".to_owned(), json!({"rpcNames": scope.rpc_names}));
+            }
+            Value::Object(view)
+        },
+    )
+    .await
 }
 
 pub(crate) async fn assign_role(app: Inject<AppState>, request: Request) -> Response {
@@ -644,6 +930,26 @@ pub(crate) async fn dispatch_integration(
             )
             .await;
         }
+        Some(SensitiveOperation::SaveStorageTopology) => {
+            return audited_write(
+                &app,
+                &request,
+                SensitiveOperation::SaveStorageTopology,
+                service::integration::topology::save,
+                |response| json!(response),
+            )
+            .await;
+        }
+        Some(SensitiveOperation::SaveSmsScene) => {
+            return audited_write(
+                &app,
+                &request,
+                SensitiveOperation::SaveSmsScene,
+                service::integration::sms_scene::save,
+                |response| json!(response),
+            )
+            .await;
+        }
         Some(SensitiveOperation::SetNotificationConfig) => {
             return audited_write(
                 &app,
@@ -724,9 +1030,10 @@ pub(crate) async fn list_rate_limit_rules(app: Inject<AppState>, request: Reques
         return error(err);
     }
     match service::quota::list_rules(&app, &principal, &session.token).await {
-        Ok(response) => success(
-            json!({"items": response.items.iter().map(rate_limit_rule_json).collect::<Vec<_>>()}),
-        ),
+        Ok(response) => success(json!({
+            "items": response.items.iter().map(rate_limit_rule_json).collect::<Vec<_>>(),
+            "defaultRule": response.default_rule.as_ref().map(rate_limit_default_json),
+        })),
         Err(err) => error(err),
     }
 }
@@ -776,6 +1083,35 @@ pub(crate) async fn set_rate_limit_rule(app: Inject<AppState>, request: Request)
         Ok(response) => success(rate_limit_rule_json(&response)),
         Err(err) => error(err),
     }
+}
+
+pub(crate) async fn set_default_rate_limit_rule(
+    app: Inject<AppState>,
+    request: Request,
+) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let result = async {
+        let session = resolve_session(&app, &request).await?;
+        check_write_binding(&app, &request, &session)?;
+        let principal = service::resolve_principal(&app, &session).await?;
+        let body = parse_body(&request)?;
+        service::quota::set_default_rule(&app, &principal, &session.token, &body).await
+    }
+    .await;
+    match result {
+        Ok(response) => success(rate_limit_default_json(&response)),
+        Err(err) => error(err),
+    }
+}
+
+fn rate_limit_default_json(item: &v1::RateLimitDefaultItem) -> Value {
+    json!({
+        "maxRequests": item.max_requests,
+        "windowSeconds": item.window_seconds,
+        "revision": item.revision.to_string(),
+    })
 }
 
 fn rate_limit_rule_json(item: &v1::RateLimitRuleItem) -> Value {

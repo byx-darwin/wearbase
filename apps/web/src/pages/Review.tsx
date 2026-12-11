@@ -1,5 +1,6 @@
-import { useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useId, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
 import type { Application, Role } from "../api/types";
@@ -7,6 +8,7 @@ import { useSessionQueryKey } from "../auth/queryKeys";
 import { useRateLimit } from "../auth/ratelimit";
 import { hasPermission, useSession } from "../auth/session";
 import { isConfirmationExpired } from "../lib/confirmation";
+import { departmentPath } from "../lib/departments";
 import { useAllPages } from "../lib/useAllPages";
 import { Alert } from "../components/Alert";
 import { Button } from "../components/Button";
@@ -15,10 +17,22 @@ import { DiffView } from "../components/DiffView";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorState } from "../components/ErrorState";
 import { Field } from "../components/Field";
+import { ListState } from "../components/ListState";
 import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { StatusBadge } from "../components/StatusBadge";
 import { ForbiddenPage } from "./errors/ForbiddenPage";
+import "./integrations/operations.css";
+
+const reviewFilters = [
+  { value: "PENDING", label: "待审批" },
+  { value: undefined, label: "全部" },
+  { value: "APPROVED", label: "已批准" },
+  { value: "REJECTED", label: "已拒绝" },
+] as const;
+type ReviewFilter = (typeof reviewFilters)[number]["value"];
+
+const submittedDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 
 type Decision = "APPROVE" | "REJECT";
 
@@ -62,6 +76,29 @@ export function Review() {
     { enabled: canReadRoles },
   );
 
+  const canReview = hasPermission(session, "access:review");
+  const [filter, setFilter] = useState<ReviewFilter>("PENDING");
+  const [searchDraft, setSearchDraft] = useState("");
+  const [search, setSearch] = useState("");
+  const [pageSize, setPageSize] = useState(10);
+  const [pageHistory, setPageHistory] = useState<Array<string | undefined>>([undefined]);
+  const listKey = useSessionQueryKey(["access-applications"]);
+  const listParams = { status: filter, search: search || undefined, pageSize, pageToken: pageHistory[pageHistory.length - 1] };
+  const listQueryKey = [...listKey, listParams.status ?? "all", search, pageSize, listParams.pageToken ?? ""];
+  const applications = useQuery({
+    queryKey: listQueryKey,
+    queryFn: () => api.listAccessApplications(listParams),
+    enabled: canReview,
+    retry: false,
+  });
+  const departmentsKey = useSessionQueryKey(["departments"]);
+  const departments = useQuery({
+    queryKey: departmentsKey,
+    queryFn: () => api.listDepartments(),
+    enabled: canReview,
+    retry: false,
+  });
+  const detailId = useId();
   const [applicationId, setApplicationId] = useState("");
   const [application, setApplication] = useState<Application | null>(null);
   const [status, setStatus] = useState<"idle" | "loading" | "success" | "error" | "notfound">(
@@ -84,7 +121,7 @@ export function Review() {
   const submitInFlightRef = useRef(false);
   const reconcileInFlightRef = useRef(false);
 
-  if (forbidden) {
+  if (forbidden || (applications.error instanceof ApiError && applications.error.isPermissionDenied())) {
     return <ForbiddenPage />;
   }
 
@@ -121,6 +158,7 @@ export function Review() {
     setDraft(null);
     setStatus("idle");
     queryClient.removeQueries({ queryKey: rolesKey });
+    queryClient.removeQueries({ queryKey: listKey });
     void refresh();
   }
 
@@ -130,8 +168,8 @@ export function Review() {
     return api.getApplication({ applicationId: id }, { manual });
   }
 
-  async function query() {
-    const target = applicationId.trim();
+  async function query(id = applicationId) {
+    const target = id.trim();
     if (
       !target ||
       queryInFlightRef.current ||
@@ -283,6 +321,7 @@ export function Review() {
             : "申请已拒绝。",
       );
       await reconcileAfterSave(base.applicationId);
+      void queryClient.invalidateQueries({ queryKey: listKey });
     } catch (err) {
       await handleWriteError(err, base);
     } finally {
@@ -336,198 +375,232 @@ export function Review() {
     await submitReview(confirmation.confirmationToken, intent);
   }
 
-  return (
-    <>
-      <PageHeader title="申请审批" subtitle="按申请编号查询并审批开通申请" />
+  function refreshList() {
+    void queryClient.fetchQuery({
+      queryKey: listQueryKey,
+      queryFn: () => api.listAccessApplications(listParams, { manual: true }),
+      staleTime: 0,
+    }).catch(() => {});
+  }
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card__body">
-          <RateLimitAlert />
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void query();
-            }}
-            noValidate
-          >
-            <Field label="申请编号" htmlFor="review-application-id">
-              <input
-                id="review-application-id"
-                className="input mono"
-                value={applicationId}
-                onChange={(event) => setApplicationId(event.target.value)}
-                placeholder="a1 / a-pending"
-              />
-            </Field>
-            <Button
-              type="submit"
-              loading={status === "loading"}
-              disabled={blocked || submitting || reconciling}
-            >
-              查询
-            </Button>
-          </form>
-        </div>
+  function collapse() {
+    clearConfirmation();
+    setApplication(null);
+    setDraft(null);
+    setStatus("idle");
+    setResultMessage(null);
+    setReconcileNeeded(false);
+  }
+
+  const rows = applications.data?.items ?? [];
+  const expanded = status === "success" ? application : null;
+  const busy = status === "loading" || submitting || reconciling;
+  const displayRows = expanded && !rows.some((item) => item.applicationId === expanded.applicationId)
+    ? [expanded, ...rows]
+    : rows;
+
+  const detail = expanded ? (
+    <section id={detailId} className="wearbase-review-detail" aria-labelledby={`${detailId}-heading`}>
+      <div className="wearbase-review-detail__heading">
+        <h3 id={`${detailId}-heading`}>申请详情</h3>
+        <Button variant="ghost" disabled={busy} onClick={collapse}>收起详情</Button>
       </div>
 
-      {status === "loading" ? (
-        <div className="card">
-          <div className="card__body">
-            <div className="skeleton skeleton-row" aria-hidden="true" />
-            <div className="skeleton skeleton-row" aria-hidden="true" />
-          </div>
-        </div>
-      ) : null}
-
-      {status === "error" ? (
-        <div className="card">
-          <div className="card__body">
-            <ErrorState message={errorMessage ?? "查询失败"} />
-          </div>
-        </div>
-      ) : null}
-
-      {status === "notfound" ? (
-        <div className="card">
-          <div className="card__body">
-            <EmptyState title="查无结果" description="请核对申请编号。" />
-          </div>
-        </div>
-      ) : null}
-
-      {status === "success" && application ? (
-        <div className="card">
-          <div className="card__body">
-            {resultMessage ? (
-              <Alert kind={resultKind}>
-                {resultMessage}
-                {reconcileNeeded ? (
-                  <div style={{ marginTop: 8 }}>
-                    <Button
-                      variant="secondary"
-                      onClick={() => void reconcile(undefined, true)}
-                      loading={reconciling}
-                    >
-                      重新核对
-                    </Button>
-                  </div>
-                ) : null}
-              </Alert>
-            ) : null}
-
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 16,
-              }}
-            >
-              <StatusBadge status={application.status} />
-              <span className="mono" style={{ color: "var(--muted)" }}>
-                版本 {application.revision ?? "-"}
-              </span>
-            </div>
-
-            <dl style={{ margin: 0 }}>
-              <div className="card-row__label">申请编号</div>
-              <div className="card-row__value mono" style={{ marginBottom: 12 }}>
-                {application.applicationId}
-              </div>
-              <div className="card-row__label">申请人</div>
-              <div className="card-row__value" style={{ marginBottom: 12 }}>
-                {application.displayName ?? "-"}
-              </div>
-              {application.note !== undefined ? (
-                <>
-                  <div className="card-row__label">审批备注</div>
-                  <div className="card-row__value" style={{ marginBottom: 12 }}>
-                    {application.note}
-                  </div>
-                </>
-              ) : null}
-              <div className="card-row__label">已分配角色</div>
-              <div className="card-row__value" style={{ marginBottom: 12 }}>
-                {application.roleId ? (
-                  <span className="code-chip">{application.roleId}</span>
-                ) : (
-                  "未分配"
-                )}
-              </div>
-            </dl>
-
-            {draft && application.status === "PENDING" ? (
-              <div
-                style={{
-                  borderTop: "1px solid var(--border)",
-                  paddingTop: 16,
-                  marginTop: 16,
-                }}
+      {resultMessage ? (
+        <Alert kind={resultKind}>
+          {resultMessage}
+          {reconcileNeeded ? (
+            <div style={{ marginTop: 8 }}>
+              <Button
+                variant="secondary"
+                onClick={() => void reconcile(undefined, true)}
+                loading={reconciling}
               >
-                <Field label="审批决定" htmlFor="review-decision">
-                  <select
-                    id="review-decision"
-                    className="select"
-                    value={draft.decision}
-                    onChange={(event) => updateDraft({ decision: event.target.value as Decision })}
-                  >
-                    <option value="APPROVE">批准</option>
-                    <option value="REJECT">拒绝</option>
-                  </select>
-                </Field>
-
-                {draft.decision === "APPROVE" && canAssign ? (
-                  canReadRoles ? (
-                    <Field
-                      label="初始角色（可选）"
-                      htmlFor="review-role"
-                      hint="批准时不选角色则仅批准，需后续在用户管理中分配。"
-                    >
-                      <select
-                        id="review-role"
-                        className="select"
-                        value={draft.roleId}
-                        disabled={rolesQuery.isLoading || Boolean(rolesQuery.error)}
-                        onChange={(event) => updateDraft({ roleId: event.target.value })}
-                      >
-                        <option value="">不分配角色</option>
-                        {roles.map((role) => (
-                          <option key={role.roleId} value={role.roleId}>
-                            {role.name}
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
-                  ) : (
-                    <Alert kind="info">无角色读取权限，本次将仅批准（不分配角色）。</Alert>
-                  )
-                ) : null}
-
-                <Field label="审批备注" htmlFor="review-note">
-                  <textarea
-                    id="review-note"
-                    className="textarea"
-                    rows={3}
-                    value={draft.note}
-                    onChange={(event) => updateDraft({ note: event.target.value })}
-                  />
-                </Field>
-
-                <Button
-                  variant={draft.decision === "REJECT" ? "danger" : "primary"}
-                  onClick={() => void submitReview()}
-                  loading={submitting}
-                  disabled={blocked || reconcileNeeded || reconciling}
-                >
-                  {draft.decision === "APPROVE" ? "批准" : "拒绝"}
-                </Button>
-              </div>
-            ) : (
-              <Alert kind="info">该申请已处理，如需变更请到用户管理调整角色。</Alert>
-            )}
-          </div>
-        </div>
+                重新核对
+              </Button>
+            </div>
+          ) : null}
+        </Alert>
       ) : null}
+
+      <div className="wearbase-review-detail__heading">
+        <StatusBadge status={expanded.status} />
+        <span className="mono wearbase-review-revision">版本 {expanded.revision}</span>
+      </div>
+      <dl className="wearbase-review-record">
+        <div><dt>申请编号</dt><dd><code>{expanded.applicationId}</code></dd></div>
+        <div><dt>申请人</dt><dd>{expanded.displayName ?? "未提供"}</dd></div>
+        {expanded.departmentId ? <div><dt>部门</dt><dd>{
+          departmentPath(departments.data?.items ?? [], expanded.departmentId) || expanded.departmentId
+        }</dd></div> : null}
+        <div><dt>已分配角色</dt><dd>{expanded.roleId ? <code>{expanded.roleId}</code> : "未分配"}</dd></div>
+        {expanded.note !== undefined ? <div><dt>审批备注</dt><dd>{expanded.note}</dd></div> : null}
+      </dl>
+
+      {draft && expanded.status === "PENDING" ? (
+        <div className="wearbase-review-decision">
+          <Field label="审批决定" htmlFor="review-decision">
+            <select
+              id="review-decision"
+              className="select"
+              value={draft.decision}
+              onChange={(event) => updateDraft({ decision: event.target.value as Decision })}
+            >
+              <option value="APPROVE">批准</option>
+              <option value="REJECT">拒绝</option>
+            </select>
+          </Field>
+
+          {draft.decision === "APPROVE" && canAssign ? (
+            canReadRoles ? (
+              <Field
+                label="初始角色（可选）"
+                htmlFor="review-role"
+                hint="批准时不选角色则仅批准，需后续在用户管理中分配。"
+              >
+                <select
+                  id="review-role"
+                  className="select"
+                  value={draft.roleId}
+                  disabled={rolesQuery.isLoading || Boolean(rolesQuery.error)}
+                  onChange={(event) => updateDraft({ roleId: event.target.value })}
+                >
+                  <option value="">不分配角色</option>
+                  {roles.map((role) => (
+                    <option key={role.roleId} value={role.roleId}>
+                      {role.name}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            ) : (
+              <Alert kind="info">无角色读取权限，本次将仅批准（不分配角色）。</Alert>
+            )
+          ) : null}
+
+          <Field label="审批备注" htmlFor="review-note">
+            <textarea
+              id="review-note"
+              className="textarea"
+              rows={3}
+              value={draft.note}
+              onChange={(event) => updateDraft({ note: event.target.value })}
+            />
+          </Field>
+
+          <Button
+            variant={draft.decision === "REJECT" ? "danger" : "primary"}
+            onClick={() => void submitReview()}
+            loading={submitting}
+            disabled={blocked || reconcileNeeded || reconciling}
+          >
+            {draft.decision === "APPROVE" ? "批准" : "拒绝"}
+          </Button>
+        </div>
+      ) : (
+        <Alert kind="info">该申请已处理，如需变更请到用户管理调整角色。</Alert>
+      )}
+    </section>
+  ) : null;
+
+  return (
+    <>
+      <PageHeader title="申请审批" />
+      <RateLimitAlert />
+      <section className="card" aria-label="开通申请列表">
+        <div className="card__body wearbase-review-toolbar">
+          <form role="search" aria-label="筛选申请" className="wearbase-review-toolbar__form" onSubmit={(event) => {
+            event.preventDefault();
+            const term = searchDraft.trim();
+            if (term === search && pageHistory.length === 1) refreshList();
+            else {
+              setSearch(term);
+              setPageHistory([undefined]);
+            }
+          }}>
+            <Field label="搜索申请" htmlFor="review-search">
+              <input id="review-search" className="input" type="search" value={searchDraft} maxLength={128}
+                placeholder="姓名或申请编号" onChange={(event) => setSearchDraft(event.target.value)} />
+            </Field>
+            <Button type="submit" variant="secondary" disabled={blocked} loading={applications.isFetching}>搜索</Button>
+          </form>
+          <form aria-label="按编号精确查询" className="wearbase-review-toolbar__form" onSubmit={(event) => {
+            event.preventDefault();
+            void query();
+          }}>
+            <Field label="申请编号" htmlFor="review-application-id">
+              <input id="review-application-id" className="input mono" maxLength={128} value={applicationId}
+                onChange={(event) => setApplicationId(event.target.value)} />
+            </Field>
+            <Button type="submit" disabled={blocked || busy}>查询</Button>
+          </form>
+          <Button variant="ghost" className="wearbase-operation-icon" aria-label="刷新申请列表" title="刷新申请列表"
+            disabled={blocked} loading={applications.isFetching} onClick={refreshList}>
+            <RefreshCw size={16} aria-hidden="true" />
+          </Button>
+        </div>
+        <div className="wearbase-operations-tabs wearbase-review-tabs" role="group" aria-label="审批状态">
+          {reviewFilters.map(({ value, label }) => (
+            <Button key={label} variant="ghost" aria-pressed={filter === value} disabled={blocked}
+              onClick={() => { setFilter(value); setPageHistory([undefined]); }}>{label}</Button>
+          ))}
+        </div>
+        {status === "loading" ? <p role="status" className="wearbase-review-notice">正在读取申请详情…</p> : null}
+        {status === "error" ? <ErrorState message={errorMessage ?? "查询失败"} /> : null}
+        {status === "notfound" ? <EmptyState title="查无结果" description="请核对申请编号。" /> : null}
+        {displayRows.length > 0 ? (
+          <ul className="wearbase-review-rows">
+            {displayRows.map((item) => {
+              const isExpanded = expanded?.applicationId === item.applicationId;
+              const row = isExpanded ? expanded : item;
+              const name = row.displayName || "申请人";
+              const submittedAt = "submittedAt" in item && typeof item.submittedAt === "string" &&
+                Number.isFinite(Date.parse(item.submittedAt)) ? item.submittedAt : undefined;
+              return (
+                <li key={item.applicationId}>
+                  <button type="button" className="wearbase-review-row" aria-label={`查看 ${name} 的申请`}
+                    aria-expanded={isExpanded} aria-controls={isExpanded ? detailId : undefined}
+                    disabled={blocked || busy} onClick={() => isExpanded ? collapse() : void query(item.applicationId)}>
+                    <strong>{name}</strong>
+                    {isExpanded ? null : <code>{item.applicationId}</code>}
+                    <div className="wearbase-review-row__status">
+                      {isExpanded ? null : <StatusBadge status={row.status} />}
+                      {submittedAt ? <time dateTime={submittedAt}>{submittedDate.format(new Date(submittedAt))}</time> : null}
+                    </div>
+                    <ChevronDown size={16} className={isExpanded ? "wearbase-review-row__expanded" : undefined} aria-hidden="true" />
+                  </button>
+                  {isExpanded ? detail : null}
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+        <ListState loading={applications.isLoading} error={applications.error} onRetry={refreshList}>
+          {rows.length === 0 ? (
+            <EmptyState title={search || filter !== "PENDING" ? "没有符合条件的申请" : "暂无待审批申请"} />
+          ) : null}
+          {rows.length || pageHistory.length > 1 ? (
+            <nav className="wearbase-operations-pager" aria-label="申请列表分页">
+              <span aria-live="polite">第 {pageHistory.length} 页</span>
+              <div>
+                <select className="select" aria-label="每页条数" value={pageSize} disabled={blocked || applications.isFetching}
+                  onChange={(event) => { setPageSize(Number(event.target.value)); setPageHistory([undefined]); }}>
+                  {[10, 20, 50].map((size) => <option key={size} value={size}>每页 {size} 条</option>)}
+                </select>
+                <Button variant="ghost" className="wearbase-operation-icon" aria-label="上一页" title="上一页"
+                  disabled={blocked || applications.isFetching || pageHistory.length === 1}
+                  onClick={() => setPageHistory(pageHistory.slice(0, -1))}><ChevronLeft size={18} aria-hidden="true" /></Button>
+                <Button variant="ghost" className="wearbase-operation-icon" aria-label="下一页" title="下一页"
+                  disabled={blocked || applications.isFetching || !applications.data?.nextPageToken}
+                  onClick={() => {
+                    const next = applications.data?.nextPageToken;
+                    if (next) setPageHistory([...pageHistory, next]);
+                  }}><ChevronRight size={18} aria-hidden="true" /></Button>
+              </div>
+            </nav>
+          ) : null}
+        </ListState>
+      </section>
 
       <ConfirmDialog
         open={confirmation !== null}

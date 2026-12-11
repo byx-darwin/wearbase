@@ -3,6 +3,9 @@ syntax = "proto3";
 package wearbase.admin.v1;
 
 service StorageService {
+  rpc ListProviders(ListIntegrationProvidersRequest) returns (ListIntegrationProvidersResponse);
+  rpc GetTopology(GetStorageTopologyRequest) returns (StorageTopology);
+  rpc SaveTopology(SaveStorageTopologyRequest) returns (StorageTopology);
   rpc GetProviderConfig(GetIntegrationConfigRequest) returns (IntegrationConfig);
   rpc SetProviderConfig(SetIntegrationConfigRequest) returns (IntegrationConfig);
   rpc PutTestObject(PutTestObjectRequest) returns (TestObjectResponse);
@@ -11,8 +14,13 @@ service StorageService {
 }
 
 service NotificationService {
+  rpc ListProviders(ListIntegrationProvidersRequest) returns (ListIntegrationProvidersResponse);
   rpc GetChannelConfig(GetIntegrationConfigRequest) returns (IntegrationConfig);
   rpc SetChannelConfig(SetIntegrationConfigRequest) returns (IntegrationConfig);
+  rpc ListSmsScenes(ListSmsScenesRequest) returns (ListSmsScenesResponse);
+  rpc SaveSmsScene(SaveSmsSceneRequest) returns (SmsScene);
+  rpc StartSmsSceneTest(StartSmsSceneTestRequest) returns (StartSmsSceneTestResponse);
+  rpc VerifySmsSceneTest(VerifySmsSceneTestRequest) returns (VerifySmsSceneTestResponse);
   rpc ListTemplates(ListNotificationTemplatesRequest) returns (ListNotificationTemplatesResponse);
   rpc SaveTemplate(SaveNotificationTemplateRequest) returns (IntegrationTemplate);
   rpc PreviewTemplate(PreviewNotificationRequest) returns (NotificationPreview);
@@ -29,6 +37,47 @@ enum IntegrationProvider {
   ALIYUN_SMS = 5;
   TENCENT_SMS = 6;
   SMTP = 7;
+}
+
+message ListIntegrationProvidersRequest {}
+
+message ListIntegrationProvidersResponse {
+  repeated IntegrationProvider providers = 1;
+}
+
+// Bucket and location metadata. Existing provider connections hold credentials separately.
+message GetStorageTopologyRequest {}
+
+message StorageBucket {
+  // Assigned by the server on create.
+  optional string id = 1;
+  IntegrationProvider provider = 2;
+  string name = 3;
+  string region = 4;
+}
+
+message StorageLocation {
+  // Use the stable id in business configuration.
+  optional string id = 1;
+  string name = 2;
+  string bucket_id = 3;
+  optional string prefix = 4;
+}
+
+message StorageTopology {
+  // Always present, including zero before the first configuration change.
+  optional int64 revision = 1;
+  repeated StorageBucket buckets = 2;
+  repeated StorageLocation locations = 3;
+}
+
+message SaveStorageTopologyRequest {
+  // Exactly one of bucket, location, delete_bucket_id and delete_location_id must be set.
+  optional int64 expected_revision = 1;
+  optional StorageBucket bucket = 2;
+  optional StorageLocation location = 3;
+  optional string delete_bucket_id = 4;
+  optional string delete_location_id = 5;
 }
 
 message GetIntegrationConfigRequest {
@@ -132,6 +181,51 @@ message IntegrationResult {
   optional string target = 5;
   optional string failure_reason = 6;
   string occurred_at = 7;
+}
+
+message ListSmsScenesRequest {}
+
+message ListSmsScenesResponse {
+  repeated SmsScene items = 1;
+  repeated IntegrationTemplate templates = 2;
+  bool fixture_tests_available = 3;
+}
+
+message SmsScene {
+  optional string id = 1;
+  string name = 2;
+  IntegrationProvider provider = 3;
+  string template_id = 4;
+  uint32 ttl_seconds = 5;
+  uint32 resend_seconds = 6;
+  uint32 max_attempts = 7;
+  optional int64 revision = 8;
+}
+
+message SaveSmsSceneRequest {
+  optional int64 expected_revision = 1;
+  SmsScene scene = 2;
+}
+
+message StartSmsSceneTestRequest {
+  string scene_id = 1;
+  string target = 2;
+}
+
+message StartSmsSceneTestResponse {
+  string challenge_id = 1;
+  string expires_at = 2;
+  string resend_at = 3;
+}
+
+message VerifySmsSceneTestRequest {
+  string scene_id = 1;
+  string challenge_id = 2;
+  string code = 3;
+}
+
+message VerifySmsSceneTestResponse {
+  bool verified = 1;
 }
 
 message IntegrationTemplate {

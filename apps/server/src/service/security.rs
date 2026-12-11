@@ -149,6 +149,8 @@ pub async fn verify_step_up(
                 &input.role_id,
                 &permissions,
                 input.expected_revision,
+                input.grant_scope.as_ref(),
+                input.rpc_scope.as_ref(),
             )?)
         }
         (None, None, Some(input)) => {

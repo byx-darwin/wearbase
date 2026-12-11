@@ -1,0 +1,12 @@
+/admin
+/admin/users
+/admin/departments
+/admin/storage
+/admin/notifications
+/admin/roles
+/admin/permissions
+/admin/rules
+/admin/apis
+/admin/access/review
+/admin/audit
+/admin/rate-limits

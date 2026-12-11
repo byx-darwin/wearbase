@@ -5,13 +5,24 @@ import type {
   IntegrationResult,
   IntegrationTemplate,
   ListNotificationTemplatesResponse,
+  ListSmsScenesResponse,
   ManagedSmtpConfig,
   NotificationPreview,
   PreviewNotificationRequest,
   PutTestObjectRequest,
   SaveNotificationTemplateRequest,
+  SaveSmsSceneRequest,
+  SaveStorageTopologyRequest,
   SendTestNotificationRequest,
   SetIntegrationConfigRequest,
+  SmsScene,
+  StorageBucket,
+  StorageLocation,
+  StorageTopology,
+  StartSmsSceneTestRequest,
+  StartSmsSceneTestResponse,
+  VerifySmsSceneTestRequest,
+  VerifySmsSceneTestResponse,
   TestObjectResponse,
 } from "../generated";
 import { request } from "./client";
@@ -153,7 +164,56 @@ function isTemplate(value: unknown, provider: NotificationProvider): value is In
     validProviderTemplateId(provider, value.providerTemplateId);
 }
 
+function isStorageBucket(value: unknown): value is StorageBucket {
+  return record(value) && typeof value.id === "string" && /^[a-f0-9]{32}$/.test(value.id) &&
+    isStorageProvider(value.provider) && typeof value.name === "string" && typeof value.region === "string";
+}
+
+function isStorageLocation(value: unknown): value is StorageLocation {
+  return record(value) && typeof value.id === "string" && /^[a-f0-9]{32}$/.test(value.id) &&
+    typeof value.name === "string" && typeof value.bucketId === "string" && optionalText(value.prefix);
+}
+
+async function storageTopology(change?: Partial<SaveStorageTopologyRequest>, manual = false): Promise<StorageTopology> {
+  const response = await request<StorageTopology>(`/StorageService/${change ? "SaveTopology" : "GetTopology"}`, {
+    body: change ?? {},
+    manual,
+    validate: (data) => {
+      if (!record(data) || !isRevision(data.revision) ||
+          (data.buckets !== undefined && (!Array.isArray(data.buckets) || !data.buckets.every(isStorageBucket))) ||
+          (data.locations !== undefined && (!Array.isArray(data.locations) || !data.locations.every(isStorageLocation)))) {
+        invalidResponse();
+      }
+    },
+  });
+  return { ...response, buckets: response.buckets ?? [], locations: response.locations ?? [] };
+}
+
+function isSmsScene(value: unknown): value is SmsScene {
+  return record(value) && typeof value.id === "string" && /^[a-f0-9]{32}$/.test(value.id) &&
+    isRevision(value.revision) && (value.provider === "ALIYUN_SMS" || value.provider === "TENCENT_SMS") &&
+    typeof value.name === "string" && typeof value.templateId === "string" &&
+    typeof value.ttlSeconds === "number" && Number.isInteger(value.ttlSeconds) && value.ttlSeconds >= 30 && value.ttlSeconds <= 1800 &&
+    typeof value.resendSeconds === "number" && Number.isInteger(value.resendSeconds) && value.resendSeconds >= 1 &&
+    value.resendSeconds <= value.ttlSeconds &&
+    typeof value.maxAttempts === "number" && Number.isInteger(value.maxAttempts) && value.maxAttempts >= 1 && value.maxAttempts <= 10;
+}
+
 export const integrationApi = {
+  listProviders(section: IntegrationSection): Promise<{ providers: ActiveProvider[] }> {
+    return request(`/${service(section)}/ListProviders`, {
+      body: {},
+      validate: (data) => {
+        const supported = section === "storage" ? isStorageProvider : isNotificationProvider;
+        if (!record(data) || !Array.isArray(data.providers) || !data.providers.every(supported) ||
+            new Set(data.providers).size !== data.providers.length) {
+          invalidResponse();
+        }
+      },
+    });
+  },
+  getStorageTopology: (manual = false) => storageTopology(undefined, manual),
+  saveStorageTopology: (change: Partial<SaveStorageTopologyRequest>) => storageTopology(change, true),
   getConfig: (provider: ActiveProvider, manual = false) => config(provider, undefined, manual),
   setConfig: (provider: ActiveProvider, change: SetIntegrationConfigRequest) => config(provider, change, true),
   putObject: (body: PutTestObjectRequest) => testObject("/StorageService/PutTestObject", body),
@@ -168,6 +228,43 @@ export const integrationApi = {
         }
       },
     }),
+  async listSmsScenes(manual = false): Promise<ListSmsScenesResponse> {
+    const reply = await request<ListSmsScenesResponse>("/NotificationService/ListSmsScenes", {
+      body: {},
+      manual,
+      validate: (data) => {
+        if (!record(data) ||
+            (data.fixtureTestsAvailable !== undefined && typeof data.fixtureTestsAvailable !== "boolean") ||
+            (data.items !== undefined && (!Array.isArray(data.items) || !data.items.every(isSmsScene))) ||
+            (data.templates !== undefined && (!Array.isArray(data.templates) || !data.templates.every((template) =>
+              isTemplate(template, "ALIYUN_SMS") || isTemplate(template, "TENCENT_SMS"))))) invalidResponse();
+      },
+    });
+    return { items: reply.items ?? [], templates: reply.templates ?? [], fixtureTestsAvailable: reply.fixtureTestsAvailable === true };
+  },
+  saveSmsScene: (body: SaveSmsSceneRequest) => request<SmsScene>("/NotificationService/SaveSmsScene", {
+    body,
+    manual: true,
+    validate: (data) => {
+      if (!isSmsScene(data) || (body.scene?.id && data.id !== body.scene.id)) invalidResponse();
+    },
+  }),
+  startSmsSceneTest: (body: StartSmsSceneTestRequest) => request<StartSmsSceneTestResponse>("/NotificationService/StartSmsSceneTest", {
+    body,
+    manual: true,
+    validate: (data) => {
+      if (!record(data) || typeof data.challengeId !== "string" || !/^[a-f0-9]{32}$/.test(data.challengeId) ||
+          typeof data.expiresAt !== "string" || !Number.isFinite(Date.parse(data.expiresAt)) ||
+          typeof data.resendAt !== "string" || !Number.isFinite(Date.parse(data.resendAt))) invalidResponse();
+    },
+  }),
+  verifySmsSceneTest: (body: VerifySmsSceneTestRequest) => request<VerifySmsSceneTestResponse>("/NotificationService/VerifySmsSceneTest", {
+    body,
+    manual: true,
+    validate: (data) => {
+      if (!record(data) || data.verified !== true) invalidResponse();
+    },
+  }),
   listTemplates: (provider: NotificationProvider, manual = false) =>
     request<ListNotificationTemplatesResponse>("/NotificationService/ListTemplates", {
       body: { provider },

@@ -40,6 +40,7 @@ struct Browser {
     address: String,
     provider: EnterpriseProvider,
     clock: Arc<FixedClock>,
+    app: laravel::Application,
 }
 
 impl Browser {
@@ -126,11 +127,22 @@ impl Browser {
         request: M,
         cookie: &str,
     ) -> anyhow::Result<Response> {
+        self.pb_with_csrf(rpc, request, cookie, "").await
+    }
+
+    async fn pb_with_csrf<M: Message>(
+        &self,
+        rpc: &str,
+        request: M,
+        cookie: &str,
+        csrf: &str,
+    ) -> anyhow::Result<Response> {
         Ok(self
             .client
             .post(format!("{}/pb/admin/v1/{rpc}", self.address))
             .header("origin", ORIGIN)
             .header("cookie", cookie)
+            .header("x-csrf-token", csrf)
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())
             .send()
@@ -328,6 +340,7 @@ async fn wearbase_server(
         ("SESSION_DRIVER", "memory"),
         ("QUEUE_CONNECTION", "sync"),
         ("ENTERPRISE_PROVIDER", provider.name()),
+        ("WEARBASE_INTEGRATION_FIXTURES", "true"),
     ]);
     let clock = Arc::new(FixedClock::new(OffsetDateTime::now_utc()));
     let test_clock: Arc<dyn Clock> = clock.clone();
@@ -355,6 +368,7 @@ async fn wearbase_server(
         address: format!("http://{}", listener.local_addr()?),
         provider,
         clock,
+        app: app.clone(),
     };
     let server = tokio::spawn(async move {
         let result = volo_http::server::Server::new(LaravelService(app::router(app)))
@@ -452,32 +466,80 @@ pub(super) async fn run_admission(
     }), &admin_session, &admin_csrf).await?).await?;
     assert_eq!(reviewed["status"], "APPROVED");
     let employee = browser.bind_employee().await?;
-    let session = employee.cookie;
-    let csrf = employee.csrf;
+    let rotated =
+        test_rotate_employee_authenticator(&browser, &employee, &admin_session, &admin_csrf)
+            .await?;
+    test_verify_employee_email(&browser, &employee, &admin_session, &admin_csrf).await?;
+    let renewed = replace_fixture_session(&browser, &employee, &rotated).await?;
+    test_role_grant_scope(
+        &browser,
+        &admin_session,
+        &admin_csrf,
+        &renewed,
+        rotated.expose_secret(),
+    )
+    .await?;
+    server.abort();
+    Ok(())
+}
+
+async fn replace_fixture_session(
+    browser: &Browser,
+    employee: &BoundEmployee,
+    rotated: &SecretString,
+) -> anyhow::Result<BoundEmployee> {
+    let session = &employee.cookie;
+    let csrf = &employee.csrf;
     let logout = browser
-        .json("AuthService/Logout", json!({}), &session, &csrf)
+        .json("AuthService/Logout", json!({}), session, csrf)
         .await?;
     assert_eq!(logout.status(), StatusCode::OK);
     rejected(
-        browser.session(&session).await?,
+        browser.session(session).await?,
         StatusCode::UNAUTHORIZED,
         40101,
     )
     .await?;
+    let renewed = login_again(
+        browser,
+        rotated.expose_secret(),
+        Some(employee.secret.expose_secret()),
+        "employee_returning",
+    )
+    .await?;
+    assert_ne!(&renewed.cookie, session);
+    Ok(renewed)
+}
+
+async fn login_again(
+    browser: &Browser,
+    secret: &str,
+    invalid_secret: Option<&str>,
+    provider_code: &str,
+) -> anyhow::Result<BoundEmployee> {
     browser
         .clock
         .advance(time::Duration::seconds(PERIOD_SECONDS));
     let (state, nonce) = browser.start("LOGIN").await?;
-    let returning = data(
-        browser
-            .callback(&state, &nonce, "employee_returning")
-            .await?,
-    )
-    .await?;
+    let returning = data(browser.callback(&state, &nonce, provider_code).await?).await?;
     assert_eq!(returning["totpBindingRequired"], false);
     let challenge = string_field(&returning, "challenge")?;
-    let code = TotpVerifier::current_code(employee.secret.expose_secret(), browser.clock.now_utc())
-        .ok_or_else(|| anyhow::anyhow!("could not compute returning TOTP"))?;
+    if let Some(invalid_secret) = invalid_secret {
+        rejected(
+            browser
+                .json(
+                    "AuthService/VerifyTotp",
+                    json!({"challenge":challenge,"code":current_totp(invalid_secret, browser)?}),
+                    "",
+                    "",
+                )
+                .await?,
+            StatusCode::UNAUTHORIZED,
+            40104,
+        )
+        .await?;
+    }
+    let code = current_totp(secret, browser)?;
     let response = browser
         .json(
             "AuthService/VerifyTotp",
@@ -486,12 +548,509 @@ pub(super) async fn run_admission(
             "",
         )
         .await?;
-    let new_session = cookie(&response, "wb_session")?;
-    assert_ne!(new_session, session);
+    let session = cookie(&response, "wb_session")?;
+    let csrf = cookie(&response, "XSRF-TOKEN")?;
     let signed_in = data(response).await?;
-    assert_eq!(signed_in["permissions"], json!(["user:read"]));
-    let current = data(browser.session(&new_session).await?).await?;
+    let current = data(browser.session(&session).await?).await?;
     assert_eq!(current["userId"], signed_in["userId"]);
+    Ok(BoundEmployee {
+        cookie: session,
+        csrf: csrf.trim_start_matches("XSRF-TOKEN=").to_owned(),
+        secret: SecretString::from(secret.to_owned()),
+    })
+}
+
+fn current_totp(secret: &str, browser: &Browser) -> anyhow::Result<String> {
+    TotpVerifier::current_code(secret, browser.clock.now_utc())
+        .ok_or_else(|| anyhow::anyhow!("could not compute TOTP"))
+}
+
+async fn test_rotate_employee_authenticator(
+    browser: &Browser,
+    employee: &BoundEmployee,
+    admin_session: &str,
+    admin_csrf: &str,
+) -> anyhow::Result<SecretString> {
+    const START: &str = "AuthService/StartTotpReplacement";
+    const BEGIN: &str = "AuthService/BeginTotpReplacement";
+    const CONFIRM: &str = "AuthService/ConfirmTotpReplacement";
+    browser
+        .clock
+        .advance(time::Duration::seconds(PERIOD_SECONDS));
+    let start = browser
+        .json(START, json!({}), &employee.cookie, &employee.csrf)
+        .await?;
+    let nonce = cookie(&start, "wb_totp_replacement_nonce")?;
+    let callback_cookie = format!("{}; {nonce}", employee.cookie);
+    let start = data(start).await?;
+    let reauth: v1::VerifyTotpReplacementIdentityResponse = decode_pb(
+        browser
+            .pb_with_csrf(
+                "AuthService/VerifyTotpReplacementIdentity",
+                v1::CompleteEnterpriseLoginRequest {
+                    state: string_field(&start, "state")?,
+                    code: "employee_rotate".to_owned(),
+                },
+                &callback_cookie,
+                &employee.csrf,
+            )
+            .await?,
+    )
+    .await?;
+    let request = json!({
+        "challenge":reauth.challenge,"code":current_totp(employee.secret.expose_secret(), browser)?
+    });
+    rejected(
+        browser
+            .json(BEGIN, request.clone(), admin_session, admin_csrf)
+            .await?,
+        StatusCode::UNAUTHORIZED,
+        40103,
+    )
+    .await?;
+    let pending = data(
+        browser
+            .json(BEGIN, request, &employee.cookie, &employee.csrf)
+            .await?,
+    )
+    .await?;
+
+    let new_secret = SecretString::from(string_field(&pending, "secret")?);
+    let request = v1::ConfirmTotpReplacementRequest {
+        ticket: string_field(&pending, "ticket")?,
+        code: current_totp(new_secret.expose_secret(), browser)?,
+    };
+    let (first, second) = tokio::join!(
+        browser.pb_with_csrf(CONFIRM, request.clone(), &employee.cookie, &employee.csrf),
+        browser.pb_with_csrf(CONFIRM, request, &employee.cookie, &employee.csrf),
+    );
+    let first = first?;
+    let second = second?;
+    let (ok, refused) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(ok.headers().get("x-request-id").is_some());
+    assert_eq!(
+        ok.headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let _: v1::ConfirmTotpReplacementResponse = decode_pb(ok).await?;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let status = rpc::Status::decode(refused.bytes().await?)?;
+    let detail = status
+        .details
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("missing replacement refusal detail"))?;
+    assert_eq!(
+        v1::BusinessError::decode(detail.value.as_slice())?.code,
+        40103
+    );
+    Ok(new_secret)
+}
+
+async fn test_verify_employee_email(
+    browser: &Browser,
+    account: &BoundEmployee,
+    admin_session: &str,
+    admin_csrf: &str,
+) -> anyhow::Result<()> {
+    const GET: &str = "ProfileService/GetEmail";
+    const SEND: &str = "ProfileService/SendEmailCode";
+    const VERIFY: &str = "ProfileService/ConfirmEmail";
+    const EMAIL: &str = "success@smtp.example.test";
+    browser
+        .app
+        .scope(async || {
+            let provider = i32::from(v1::IntegrationProvider::Smtp);
+            laravel::db::query!(
+                "INSERT INTO admin_integration_configs (provider, credential_ref, revision)
+             VALUES ({provider}, 'fixture', 1)"
+            )
+            .insert()
+            .await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("could not configure fixture SMTP"))?;
+    let previous = data(browser.json(GET, json!({}), &account.cookie, "").await?).await?;
+    assert_eq!(previous["email"], Value::Null);
+    let request = json!({ "email": EMAIL });
+    let response = data(
+        browser
+            .json(SEND, request.clone(), &account.cookie, &account.csrf)
+            .await?,
+    )
+    .await?;
+    assert!(response.get("code").is_none());
+    let challenge = string_field(&response, "challenge")?;
+    let cooldown = browser
+        .json(SEND, request, &account.cookie, &account.csrf)
+        .await?;
+    assert_eq!(
+        cooldown
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("60")
+    );
+    rejected(cooldown, StatusCode::TOO_MANY_REQUESTS, 42901).await?;
+    let code = read_fixture_email_code(browser, EMAIL).await?;
+    let request = v1::ConfirmProfileEmailRequest {
+        challenge: challenge.clone(),
+        code,
+    };
+    rejected(
+        browser
+            .json(
+                VERIFY,
+                json!({"challenge":challenge,"code":request.code}),
+                admin_session,
+                admin_csrf,
+            )
+            .await?,
+        StatusCode::UNAUTHORIZED,
+        40103,
+    )
+    .await?;
+    let confirmed: v1::GetProfileEmailResponse = decode_pb(
+        browser
+            .pb_with_csrf(VERIFY, request, &account.cookie, &account.csrf)
+            .await?,
+    )
+    .await?;
+    assert_eq!(confirmed.email.as_deref(), Some(EMAIL));
+    let confirmed = data(browser.json(GET, json!({}), &account.cookie, "").await?).await?;
+    assert_eq!(confirmed["email"], EMAIL);
+    let private = data(browser.json(GET, json!({}), admin_session, "").await?).await?;
+    assert_eq!(private["email"], Value::Null);
+    Ok(())
+}
+
+async fn read_fixture_email_code(browser: &Browser, target: &str) -> anyhow::Result<String> {
+    browser
+        .app
+        .scope(async || {
+            let ciphertext: String =
+                laravel::db::query!("SELECT encrypted_state FROM admin_profile_emails")
+                    .use_write_connection()
+                    .scalar()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("could not read the email fixture"))?
+                    .ok_or_else(|| anyhow::anyhow!("missing pending email"))?;
+            assert!(!ciphertext.contains(target));
+            let cleartext = laravel::crypt::decrypt_string(&ciphertext)
+                .map_err(|_| anyhow::anyhow!("could not decrypt the email fixture"))?;
+            let payload: Value = serde_json::from_str(&cleartext)?;
+            string_field(&payload["pending"], "code")
+        })
+        .await
+}
+
+async fn test_role_grant_scope(
+    browser: &Browser,
+    admin_session: &str,
+    admin_csrf: &str,
+    viewer: &BoundEmployee,
+    viewer_secret: &str,
+) -> anyhow::Result<()> {
+    let policy = browser.json("SecurityService/SetStepUpPolicy",
+        json!({"operation":"SET_ROLE_PERMISSIONS","required":false,"ttlSeconds":120,"expectedRevision":"1"}),
+        admin_session, admin_csrf).await?;
+    let _ = data(policy).await?;
+    let mut request = v1::SetRolePermissionsRequest {
+        role_id: "viewer".to_owned(),
+        permissions: vec![
+            "user:read".to_owned(),
+            "user:role:assign".to_owned(),
+            "role:read".to_owned(),
+        ],
+        expected_revision: 1,
+        grant_scope: Some(v1::RoleGrantScope {
+            role_ids: vec![],
+            inherited: false,
+        }),
+        ..v1::SetRolePermissionsRequest::default()
+    };
+    let saved = commit_role_scope(browser, admin_session, admin_csrf, request.clone()).await?;
+    assert!(
+        saved
+            .grant_scope
+            .is_some_and(|scope| scope.role_ids.is_empty())
+    );
+    let user = data(browser.session(&viewer.cookie).await?).await?;
+    let viewer_id = string_field(&user, "userId")?;
+    rejected(
+        browser
+            .json(
+                "IamService/AssignRole",
+                json!({"userId":viewer_id,"roleId":"viewer","expectedRevision":"1"}),
+                &viewer.cookie,
+                &viewer.csrf,
+            )
+            .await?,
+        StatusCode::FORBIDDEN,
+        40302,
+    )
+    .await?;
+
+    request.expected_revision = saved.revision;
+    request.grant_scope = None;
+    request.rpc_scope = Some(v1::RoleRpcScope {
+        rpc_names: vec!["IamService/ListRoles".to_owned()],
+        inherited: false,
+    });
+    let saved = commit_role_scope(browser, admin_session, admin_csrf, request).await?;
+    assert!(
+        saved
+            .rpc_scope
+            .is_some_and(|scope| scope.rpc_names == ["IamService/ListRoles"])
+    );
+    rejected(
+        browser.session(&viewer.cookie).await?,
+        StatusCode::UNAUTHORIZED,
+        40101,
+    )
+    .await?;
+    let viewer = login_again(browser, viewer_secret, None, "employee_rpc").await?;
+    let allowed = browser
+        .pb(
+            "IamService/ListRoles",
+            v1::ListRolesRequest::default(),
+            &viewer.cookie,
+        )
+        .await?;
+    let _: v1::ListRolesResponse = decode_pb(allowed).await?;
+    let refused = browser
+        .pb(
+            "IamService/ListUsers",
+            v1::ListUsersRequest::default(),
+            &viewer.cookie,
+        )
+        .await?;
+    assert_pb_scope_denial(refused).await
+}
+
+async fn commit_role_scope(
+    browser: &Browser,
+    admin_session: &str,
+    admin_csrf: &str,
+    mut request: v1::SetRolePermissionsRequest,
+) -> anyhow::Result<v1::SetRolePermissionsResponse> {
+    const METHOD: &str = "IamService/SetRolePermissions";
+    let preview = browser
+        .json(
+            METHOD,
+            serde_json::to_value(&request)?,
+            admin_session,
+            admin_csrf,
+        )
+        .await?;
+    assert_eq!(preview.status(), StatusCode::CONFLICT);
+    let preview: Value = preview.json().await?;
+    assert_eq!(preview["code"], 40901);
+    request.confirmation_token = Some(string_field(&preview["data"], "confirmationToken")?);
+    let write = browser
+        .pb_with_csrf(METHOD, request, admin_session, admin_csrf)
+        .await?;
+    decode_pb(write).await
+}
+
+async fn assert_pb_scope_denial(refused: Response) -> anyhow::Result<()> {
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let status = rpc::Status::decode(refused.bytes().await?)?;
+    let details = status
+        .details
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("missing RPC scope refusal detail"))?;
+    assert_eq!(
+        v1::BusinessError::decode(details.value.as_slice())?.code,
+        40302
+    );
+    Ok(())
+}
+
+async fn sms_fixture_browser() -> anyhow::Result<(Browser, JoinHandle<()>)> {
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let env = Env::from_iter([
+        ("APP_ENV", "testing"),
+        ("APP_KEY", key.as_str()),
+        ("PUBLIC_ORIGIN", ORIGIN),
+        ("SESSION_DRIVER", "memory"),
+        ("QUEUE_CONNECTION", "sync"),
+        ("ENTERPRISE_PROVIDER", "mock"),
+        ("WEARBASE_INTEGRATION_FIXTURES", "true"),
+    ]);
+    let clock = Arc::new(FixedClock::new(OffsetDateTime::now_utc()));
+    let test_clock: Arc<dyn Clock> = clock.clone();
+    let app = app::configure_with_runtime(
+        env,
+        |_, _| Arc::new(crate::domain::MockEnterpriseProvider),
+        test_clock,
+    )?
+    .try_create()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let browser = Browser {
+        client: Client::builder().timeout(Duration::from_secs(5)).build()?,
+        address: format!("http://{}", listener.local_addr()?),
+        provider: EnterpriseProvider::Feishu,
+        clock,
+        app: app.clone(),
+    };
+    let server = tokio::spawn(async move {
+        let result = volo_http::server::Server::new(LaravelService(app::router(app)))
+            .run(DefaultIncoming::from(listener))
+            .await;
+        assert!(result.is_ok());
+    });
+    Ok((browser, server))
+}
+
+async fn configure_sms_fixture(
+    browser: &Browser,
+    cookie: &str,
+    csrf: &str,
+) -> anyhow::Result<String> {
+    for (rpc, request) in [
+        (
+            "SecurityService/SetStepUpPolicy",
+            json!({"operation":"SET_ALIYUN_SMS_CONFIG","required":false,
+            "ttlSeconds":120,"expectedRevision":"1"}),
+        ),
+        (
+            "NotificationService/SetChannelConfig",
+            json!({"provider":"ALIYUN_SMS","credentialRef":"fixture","expectedRevision":"0"}),
+        ),
+        (
+            "NotificationService/SaveTemplate",
+            json!({"expectedRevision":"0","template":{
+                "provider":"ALIYUN_SMS","templateId":"fixture-otp","providerTemplateId":"SMS_123456",
+                "text":"验证码 {{code}}","variables":["code"],
+            }}),
+        ),
+    ] {
+        data(browser.json(rpc, request, cookie, csrf).await?).await?;
+    }
+    let scene = data(
+        browser
+            .json(
+                "NotificationService/SaveSmsScene",
+                json!({"expectedRevision":"0","scene":{
+                    "name":"本地验证码测试","provider":"ALIYUN_SMS","templateId":"fixture-otp",
+                    "ttlSeconds":30,"resendSeconds":1,"maxAttempts":2,
+                }}),
+                cookie,
+                csrf,
+            )
+            .await?,
+    )
+    .await?;
+    string_field(&scene, "id")
+}
+
+#[tokio::test]
+async fn test_should_deliver_and_consume_a_session_bound_sms_fixture_code() -> anyhow::Result<()> {
+    let (browser, server) = sms_fixture_browser().await?;
+    let state = browser.app.resolve::<crate::service::AppState>().await;
+    let account = async || {
+        let permissions = vec![crate::domain::Permission::NotificationTest];
+        let (token, _, csrf) = state
+            .store
+            .create_session(
+                "admin",
+                permissions,
+                browser.clock.now_utc() + time::Duration::hours(1),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("could not create fixture session"))?;
+        Ok::<_, anyhow::Error>((format!("wb_session={token}"), csrf))
+    };
+    let (cookie, csrf) = account().await?;
+    let (second_cookie, second_csrf) = account().await?;
+    let scene = configure_sms_fixture(&browser, &cookie, &csrf).await?;
+    let start = "NotificationService/StartSmsSceneTest";
+    let verify = "NotificationService/VerifySmsSceneTest";
+    let issue = json!({"sceneId":scene,"target":"13800000000"});
+    let response = data(browser.json(start, issue.clone(), &cookie, &csrf).await?).await?;
+    let challenge = string_field(&response, "challengeId")?;
+    assert_eq!(response.as_object().map(serde_json::Map::len), Some(3));
+    let received = state
+        .integrations
+        .read_delivered_sms_test_code(&challenge)
+        .ok_or_else(|| anyhow::anyhow!("local carrier did not capture the delivered code"))?;
+    let proof = v1::VerifySmsSceneTestRequest {
+        scene_id: scene.clone(),
+        challenge_id: challenge,
+        code: received.expose_secret().to_owned(),
+    };
+    let wrong = if proof.code == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    rejected(
+        browser
+            .json(
+                verify,
+                json!({"sceneId":scene,"challengeId":proof.challenge_id,"code":wrong}),
+                &cookie,
+                &csrf,
+            )
+            .await?,
+        StatusCode::BAD_REQUEST,
+        40001,
+    )
+    .await?;
+    rejected(
+        browser
+            .json(verify, json!(proof), &second_cookie, &second_csrf)
+            .await?,
+        StatusCode::UNAUTHORIZED,
+        40103,
+    )
+    .await?;
+    let approved: v1::VerifySmsSceneTestResponse = decode_pb(
+        browser
+            .pb_with_csrf(verify, proof.clone(), &cookie, &csrf)
+            .await?,
+    )
+    .await?;
+    assert!(approved.verified);
+    rejected(
+        browser.json(verify, json!(proof), &cookie, &csrf).await?,
+        StatusCode::UNAUTHORIZED,
+        40103,
+    )
+    .await?;
+
+    browser.clock.advance(time::Duration::seconds(2));
+    let replacement = data(browser.json(start, issue, &cookie, &csrf).await?).await?;
+    let replacement = string_field(&replacement, "challengeId")?;
+    assert_ne!(replacement, proof.challenge_id);
+    let received = state
+        .integrations
+        .read_delivered_sms_test_code(&replacement)
+        .ok_or_else(|| anyhow::anyhow!("missing replacement carrier delivery"))?;
+    browser.clock.advance(time::Duration::seconds(30));
+    rejected(
+        browser
+            .json(
+                verify,
+                json!({"sceneId":scene,"challengeId":replacement,"code":received.expose_secret()}),
+                &cookie,
+                &csrf,
+            )
+            .await?,
+        StatusCode::UNAUTHORIZED,
+        40103,
+    )
+    .await?;
     server.abort();
+    anyhow::ensure!(
+        server.await.is_err_and(|error| error.is_cancelled()),
+        "fixture listener exited unexpectedly"
+    );
     Ok(())
 }

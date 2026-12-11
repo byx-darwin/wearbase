@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { expect, it, vi } from "vitest";
+import { api } from "../api";
 import { setApplicationProof, getLastApplicationId } from "../auth/proof";
 import { RateLimitProvider } from "../auth/ratelimit";
 import { ApplicationStatus } from "./ApplicationStatus";
@@ -12,6 +13,7 @@ function response(status: number, code: number, msg: string, data?: unknown) {
 
 function setup() {
   setApplicationProof("proof-a", "subject-a");
+  vi.spyOn(api, "listDepartments").mockResolvedValue({ items: [] });
   let settle!: (value: Response) => void;
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(
     () => new Promise<Response>((resolve) => { settle = resolve; }),
@@ -52,6 +54,7 @@ it("keeps exactly one Apply across remount while the first fetch is pending", as
   fetchSpy.mockImplementation(() => new Promise<Response>(() => {}));
   const first = renderFlow();
   fill();
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   submit();
   first.unmount();
   renderFlow();
@@ -69,6 +72,7 @@ it("after an unknown outcome only queries the verified applicant and keeps Apply
   fetchSpy.mockImplementation(() => new Promise<Response>(() => {}));
   const first = renderFlow();
   fill();
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   submit();
   await finish(response(503, 50301, "dependency_unavailable"));
   first.unmount();
@@ -91,10 +95,12 @@ it("after an authoritative no-record result allows one new Apply for a total of 
   fetchSpy.mockImplementation(() => new Promise<Response>(() => {}));
   renderFlow();
   fill();
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   submit();
   await finish(response(503, 50301, "dependency_unavailable"));
   fireEvent.click(screen.getByRole("button", { name: "查询申请进度" }));
   fireEvent.click(await screen.findByRole("link", { name: "返回申请" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   submit();
   submit();
   const count = writes().length;
@@ -108,11 +114,13 @@ it("does not let a late Apply success from another identity replace a newer subm
   fetchSpy.mockResolvedValueOnce(response(503, 50301, "dependency_unavailable"));
   const first = renderFlow();
   fill();
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   submit();
   first.unmount();
   setApplicationProof("proof-b", "subject-b");
   renderFlow();
   fill();
+  await waitFor(() => expect(screen.getByRole("button", { name: "提交申请" })).toBeEnabled());
   submit();
   await waitFor(() => expect(screen.getByText(/提交结果未确认/)).toBeInTheDocument());
   await finish(response(200, 200, "ok", { applicationId: "old", status: "PENDING" }));
