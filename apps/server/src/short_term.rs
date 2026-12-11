@@ -395,7 +395,8 @@ impl ShortTermStore {
                     .await?;
                 Ok(Some(ChallengeRecord {
                     subject: record.subject,
-                    purpose: purpose_from_code(&record.purpose).unwrap_or(ChallengePurpose::Login),
+                    purpose: purpose_from_code(&record.purpose)
+                        .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?,
                     binding_required: record.binding_required,
                     temp_secret,
                     expires_at: OffsetDateTime::from_unix_timestamp(record.expires_at)
@@ -633,6 +634,7 @@ fn purpose_code(purpose: ChallengePurpose) -> &'static str {
     match purpose {
         ChallengePurpose::Apply => "APPLY",
         ChallengePurpose::Login => "LOGIN",
+        ChallengePurpose::ReplaceTotp => "REPLACE_TOTP",
     }
 }
 
@@ -640,6 +642,7 @@ fn purpose_from_code(code: &str) -> Option<ChallengePurpose> {
     match code {
         "APPLY" => Some(ChallengePurpose::Apply),
         "LOGIN" => Some(ChallengePurpose::Login),
+        "REPLACE_TOTP" => Some(ChallengePurpose::ReplaceTotp),
         _ => None,
     }
 }

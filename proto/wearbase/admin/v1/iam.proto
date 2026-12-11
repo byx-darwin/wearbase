@@ -15,8 +15,12 @@ service IamService {
   rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
   rpc ListRoles(ListRolesRequest) returns (ListRolesResponse);
   rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
+  rpc ListApiResources(ListApiResourcesRequest) returns (ListApiResourcesResponse);
+  rpc ListMenuRules(ListMenuRulesRequest) returns (ListMenuRulesResponse);
+  rpc SaveMenuRule(SaveMenuRuleRequest) returns (MenuRuleItem);
   rpc SetRolePermissions(SetRolePermissionsRequest)
       returns (SetRolePermissionsResponse);
+  rpc UpdateUser(UpdateUserRequest) returns (UserItem);
   rpc AssignRole(AssignRoleRequest) returns (AssignRoleResponse);
 }
 
@@ -70,6 +74,8 @@ message RolePermissionsOperation {
   string role_id = 1;
   repeated string permissions = 2;
   int64 expected_revision = 3;
+  optional RoleGrantScope grant_scope = 4;
+  optional RoleRpcScope rpc_scope = 5;
 }
 
 message VerifyStepUpRequest {
@@ -92,6 +98,17 @@ message UserItem {
   repeated string role_ids = 4;
   // Monotonic revision for optimistic concurrency on role assignment.
   int64 revision = 5;
+  optional string department_id = 6;
+  optional string last_login_at = 7;
+}
+
+message UpdateUserRequest {
+  string user_id = 1;
+  string display_name = 2;
+  optional string department_id = 3;
+  bool clear_department = 4;
+  optional string status = 5;
+  int64 expected_revision = 6;
 }
 
 message ListUsersRequest {
@@ -108,11 +125,26 @@ message ListUsersResponse {
   string next_page_token = 2;
 }
 
+// An explicit empty list delegates no roles. Inherited uses legacy scope.
+message RoleGrantScope {
+  repeated string role_ids = 1;
+  bool inherited = 2;
+}
+
+// A present empty scope denies all eligible RPCs.
+message RoleRpcScope {
+  repeated string rpc_names = 1;
+  bool inherited = 2;
+}
+
 message RoleItem {
   string role_id = 1;
   string name = 2;
   repeated string permissions = 3;
   int64 revision = 4;
+  optional RoleGrantScope grant_scope = 5;
+  optional bool can_edit_grant_scope = 6;
+  optional RoleRpcScope rpc_scope = 7;
 }
 
 message ListRolesRequest {
@@ -140,6 +172,47 @@ message ListPermissionsResponse {
   string next_page_token = 2;
 }
 
+// Read-only view of the registered admin RPCs. Requires permission:read.
+message ListApiResourcesRequest {}
+
+message ApiResourceItem {
+  string rpc = 1;
+  string json_method = 2;
+  string json_path = 3;
+  // Protobuf uses POST.
+  string protobuf_path = 4;
+  optional bool role_scoped = 5;
+}
+
+message ListApiResourcesResponse {
+  repeated ApiResourceItem items = 1;
+}
+
+message ListMenuRulesRequest {}
+
+message ListMenuRulesResponse {
+  // Only customized or previously customized registered entries are returned.
+  repeated MenuRuleItem items = 1;
+}
+
+message MenuRuleItem {
+  string path = 1;
+  optional string title = 2;
+  optional int32 sort_order = 3;
+  optional bool hidden = 4;
+  int64 revision = 5;
+}
+
+message SaveMenuRuleRequest {
+  // The path identifies an existing registered menu and cannot be changed.
+  string path = 1;
+  optional string title = 2;
+  optional int32 sort_order = 3;
+  optional bool hidden = 4;
+  // Omitted override fields restore the corresponding built-in appearance.
+  optional int64 expected_revision = 5;
+}
+
 message SetRolePermissionsRequest {
   string role_id = 1;
   // Complete replacement set. An empty set must be confirmed explicitly.
@@ -148,11 +221,16 @@ message SetRolePermissionsRequest {
   // Optional confirmation token when the change requires confirmation.
   optional string confirmation_token = 4;
   optional string step_up_token = 5;
+  // Omit to preserve the existing delegation policy.
+  optional RoleGrantScope grant_scope = 6;
+  optional RoleRpcScope rpc_scope = 7;
 }
 
 message SetRolePermissionsResponse {
   int64 revision = 1;
   repeated string permissions = 2;
+  optional RoleGrantScope grant_scope = 3;
+  optional RoleRpcScope rpc_scope = 4;
 }
 
 message AssignRoleRequest {
@@ -182,6 +260,12 @@ enum AuditMethod {
   AUDIT_METHOD_SET_STEP_UP_POLICY = 3;
   AUDIT_METHOD_SET_STORAGE_CONFIG = 4;
   AUDIT_METHOD_SET_NOTIFICATION_CONFIG = 5;
+  AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT = 6;
+  AUDIT_METHOD_SAVE_DEPARTMENT = 7;
+  AUDIT_METHOD_UPDATE_USER = 9;
+  AUDIT_METHOD_CONFIRM_PROFILE_EMAIL = 8;
+  AUDIT_METHOD_SAVE_SMS_SCENE = 10;
+  AUDIT_METHOD_SAVE_MENU_RULE = 11;
 }
 
 enum AuditOutcome {
@@ -223,12 +307,27 @@ service RateLimitService {
   rpc ListRules(ListRateLimitRulesRequest) returns (ListRateLimitRulesResponse);
   rpc GetRule(GetRateLimitRuleRequest) returns (RateLimitRuleItem);
   rpc SetRule(SetRateLimitRuleRequest) returns (RateLimitRuleItem);
+  rpc SetDefaultRule(SetDefaultRateLimitRuleRequest) returns (RateLimitDefaultItem);
 }
 
 message ListRateLimitRulesRequest {}
 
 message ListRateLimitRulesResponse {
   repeated RateLimitRuleItem items = 1;
+  RateLimitDefaultItem default_rule = 2;
+}
+
+message RateLimitDefaultItem {
+  uint32 max_requests = 1;
+  uint32 window_seconds = 2;
+  // Revision zero means the deployment configuration supplies the default.
+  int64 revision = 3;
+}
+
+message SetDefaultRateLimitRuleRequest {
+  uint32 max_requests = 1;
+  uint32 window_seconds = 2;
+  optional int64 expected_revision = 3;
 }
 
 message GetRateLimitRuleRequest {

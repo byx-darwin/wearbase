@@ -102,6 +102,49 @@ async fn seed_session(state: &AppState, user_id: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn test_should_require_dictionary_grant_and_describe_both_rpc_transports() {
+    let (state, _clock) = state_with_rate_limit(1000);
+    let rpc = "IamService/ListApiResources";
+    let body = encode(&v1::ListApiResourcesRequest {});
+    let (reviewer, _) = seed_session(&state, "admin_reviewer").await;
+    let (admin, _) = seed_session(&state, "admin").await;
+    let denied = dispatch(
+        &state,
+        rpc,
+        &body,
+        &PbMetadata {
+            session_token: Some(reviewer),
+            ..meta()
+        },
+        now(),
+        "req-api-denied",
+    )
+    .await;
+    assert_eq!(error_code(&denied), 7);
+    let allowed = dispatch(
+        &state,
+        rpc,
+        &body,
+        &PbMetadata {
+            session_token: Some(admin),
+            ..meta()
+        },
+        now(),
+        "req-api-allowed",
+    )
+    .await;
+    let items = decode_ok::<v1::ListApiResourcesResponse>(&allowed).items;
+    let session = items
+        .iter()
+        .find(|item| item.rpc == "AuthService/GetSession")
+        .expect("registered session route");
+    assert_eq!(session.json_method, "GET");
+    assert_eq!(session.json_path, "/api/admin/v1/session");
+    assert_eq!(session.protobuf_path, "/pb/admin/v1/AuthService/GetSession");
+    assert!(items.iter().any(|item| item.rpc == rpc));
+}
+
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "the replay walks the full approval → login → session → error journey in one flow"
@@ -149,6 +192,7 @@ async fn test_should_replay_pb_login_session_logout_and_errors() {
         "AccessService/Apply",
         &encode(&v1::ApplyRequest {
             application_proof: proof,
+            department_id: None,
             display_name: "测试 A".to_owned(),
         }),
         &meta(),

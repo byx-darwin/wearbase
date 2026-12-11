@@ -6,6 +6,7 @@ use crate::{
     domain::{
         ApiError, BusinessCode, FieldError, Permission,
         audit::AuditWrite,
+        quota::ENDPOINTS,
         step_up::{RoleAssignment, RolePermissionsChange},
     },
     proto::admin::v1,
@@ -51,8 +52,18 @@ pub async fn list_roles(
     }
     let (size, offset) = crate::service::page_params(page_size, page_token)?;
     let page = state.store.list_roles(size, offset).await?;
+    let can_manage_scope = principal.can(Permission::RolePermissionWrite)
+        && state
+            .store
+            .user(&principal.user_id)
+            .await?
+            .is_some_and(|user| user.role_ids.iter().any(|id| id == "admin"));
     Ok(v1::ListRolesResponse {
-        items: page.roles.into_iter().map(role_item).collect(),
+        items: page
+            .roles
+            .into_iter()
+            .map(|role| role_item(role, can_manage_scope))
+            .collect(),
         next_page_token: page.next_token,
     })
 }
@@ -93,6 +104,30 @@ pub fn list_permissions(
     })
 }
 
+/// Lists the registered admin RPC transports.
+///
+/// # Errors
+/// Returns `permission_denied` without the permission dictionary grant.
+pub fn list_api_resources(principal: &Principal) -> Result<v1::ListApiResourcesResponse, ApiError> {
+    if !principal.can(Permission::PermissionRead) {
+        return Err(ApiError::new(BusinessCode::PermissionDenied));
+    }
+    let items = ENDPOINTS
+        .iter()
+        .map(|endpoint| {
+            let (method, json_path) = endpoint.json_route();
+            v1::ApiResourceItem {
+                rpc: endpoint.name().to_owned(),
+                json_method: method.to_owned(),
+                json_path,
+                protobuf_path: endpoint.protobuf_path(),
+                role_scoped: Some(endpoint.role_scoped()),
+            }
+        })
+        .collect();
+    Ok(v1::ListApiResourcesResponse { items })
+}
+
 /// Replaces a role's permission set after the configured confirmations.
 ///
 /// # Errors
@@ -119,8 +154,13 @@ pub(crate) async fn set_role_permissions_with_audit(
         return Err(ApiError::new(BusinessCode::PermissionDenied));
     }
     let permissions = parse_role_permissions(&request.role_id, &request.permissions)?;
-    let change =
-        role_permissions_change(&request.role_id, &permissions, request.expected_revision)?;
+    let change = role_permissions_change(
+        &request.role_id,
+        &permissions,
+        request.expected_revision,
+        request.grant_scope.as_ref(),
+        request.rpc_scope.as_ref(),
+    )?;
     let auth =
         super::security::write_auth(principal, session_token, &[Permission::RolePermissionWrite]);
     let canonical = change.change();
@@ -279,7 +319,7 @@ pub(crate) fn role_assignment<'a>(
     })
 }
 
-fn valid_role_id(role_id: &str) -> bool {
+pub(crate) fn valid_role_id(role_id: &str) -> bool {
     !role_id.is_empty()
         && role_id.len() <= 255
         && role_id
@@ -291,6 +331,8 @@ pub(crate) fn role_permissions_change<'a>(
     role_id: &'a str,
     permissions: &'a [Permission],
     revision: i64,
+    grant_scope: Option<&'a v1::RoleGrantScope>,
+    rpc_scope: Option<&'a v1::RoleRpcScope>,
 ) -> Result<RolePermissionsChange<'a>, ApiError> {
     if !valid_role_id(role_id) {
         return Err(ApiError::invalid_field(vec![FieldError {
@@ -308,6 +350,8 @@ pub(crate) fn role_permissions_change<'a>(
         role_id,
         permissions,
         revision,
+        grant_scope: crate::domain::role_grants::GrantScopeChange::parse(grant_scope)?,
+        rpc_scope: crate::domain::role_grants::GrantScopeChange::parse_rpcs(rpc_scope)?,
     })
 }
 
@@ -340,6 +384,8 @@ fn set_role_permissions_response(
     v1::SetRolePermissionsResponse {
         revision: role.revision,
         permissions: permission_codes(&role.permissions),
+        grant_scope: crate::domain::role_grants::scope_view(role.grantable_role_ids.as_deref()),
+        rpc_scope: crate::domain::role_grants::rpc_scope_view(role.allowed_rpcs.as_deref()),
     }
 }
 
@@ -362,16 +408,7 @@ async fn preview_set_role_permissions(
 ) -> ApiError {
     match state
         .store
-        .preview_set_role_permissions(
-            change.role_id,
-            change.permissions,
-            change.revision,
-            auth,
-            "iam.set_role_permissions",
-            &change.change(),
-            now + state.config.confirmation_ttl,
-            now,
-        )
+        .preview_set_role_permissions(change, auth, now + state.config.confirmation_ttl, now)
         .await
     {
         Ok(preview) => ApiError::confirmation(
@@ -446,9 +483,13 @@ pub(crate) fn parse_role_permissions(
     }
     // Older clients can omit newly seeded permissions when replacing the built-in role.
     if role_id == "admin" {
-        for permission in [Permission::RateLimitManage]
-            .into_iter()
-            .chain(Permission::INTEGRATION)
+        for permission in [
+            Permission::RateLimitManage,
+            Permission::DepartmentManage,
+            Permission::UserManage,
+        ]
+        .into_iter()
+        .chain(Permission::INTEGRATION)
         {
             if !permissions.contains(&permission) {
                 permissions.push(permission);
@@ -468,22 +509,28 @@ fn permission_codes(permissions: &[Permission]) -> Vec<String> {
 }
 
 /// Maps a user record to its proto item view.
-fn user_item(user: crate::store::UserRecord) -> v1::UserItem {
+pub(crate) fn user_item(user: crate::store::UserRecord) -> v1::UserItem {
     v1::UserItem {
         user_id: user.id,
         display_name: user.display_name,
         status: user.status,
         role_ids: user.role_ids,
         revision: user.revision,
+        department_id: user.department_id,
+        last_login_at: user.last_login_at.map(super::rfc3339),
     }
 }
 
 /// Maps a role record to its proto item view.
-fn role_item(role: crate::store::RoleRecord) -> v1::RoleItem {
+fn role_item(role: crate::store::RoleRecord, can_manage_scope: bool) -> v1::RoleItem {
+    let can_edit = can_manage_scope && role.id != "admin";
     v1::RoleItem {
         role_id: role.id,
         name: role.name,
         permissions: permission_codes(&role.permissions),
         revision: role.revision,
+        grant_scope: crate::domain::role_grants::scope_view(role.grantable_role_ids.as_deref()),
+        rpc_scope: crate::domain::role_grants::rpc_scope_view(role.allowed_rpcs.as_deref()),
+        can_edit_grant_scope: can_edit.then_some(true),
     }
 }

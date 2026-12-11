@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api";
 import { ApiError } from "../api/errors";
+import type { DepartmentItem } from "../generated";
+import { departmentPath } from "../lib/departments";
 import {
   beginApplicationSubmission,
   getApplicationDraftFor,
@@ -40,6 +42,22 @@ export function Apply() {
   const [error, setError] = useState<string | null>(null);
   const [errorRequestId, setErrorRequestId] = useState<string | undefined>(undefined);
 
+  const [directory, setDirectory] = useState<{ proof: string; items?: DepartmentItem[] }>();
+  const [selected, setSelected] = useState<{ proof: string; id: string }>();
+  const [directoryAttempt, setDirectoryAttempt] = useState(0);
+  useEffect(() => {
+    if (!proof) return;
+    let active = true;
+    void api.listDepartments(proof, { manual: directoryAttempt > 0 }).then(
+      (result) => { if (active) setDirectory({ proof, items: result.items }); },
+      () => { if (active) setDirectory({ proof }); },
+    );
+    return () => { active = false; };
+  }, [proof, directoryAttempt]);
+  const departments = directory?.proof === proof ? directory?.items : undefined;
+  const departmentId = selected?.proof === proof && departments?.some(d => d.id === selected?.id)
+    ? selected?.id : undefined;
+  const directoryFailed = directory?.proof === proof && directory?.items === undefined;
   const blockSubmit = draftStatus !== "none";
 
   async function handleVerify() {
@@ -56,13 +74,17 @@ export function Apply() {
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (!proof || blocked || getApplicationProof() !== proof ||
+    if (!proof || !departments || blocked || getApplicationProof() !== proof ||
         (getApplicationProofSubject() ?? undefined) !== subjectId) {
       return;
     }
     const trimmed = displayName.trim();
     if (trimmed.length === 0) {
       setFieldErrors({ displayName: "请填写姓名或必要基本信息。" });
+      return;
+    }
+    if (departments?.length && !departmentId) {
+      setFieldErrors({ departmentId: "请选择部门。" });
       return;
     }
     const finish = beginApplicationSubmission(proof, subjectId, trimmed);
@@ -74,7 +96,9 @@ export function Apply() {
     setError(null);
     setErrorRequestId(undefined);
     try {
-      const result = await api.apply(proof, trimmed);
+      const result = departmentId
+        ? await api.apply(proof, trimmed, departmentId)
+        : await api.apply(proof, trimmed);
       if (finish({ displayName: trimmed, status: "accepted", ownerSubjectId: subjectId }) &&
           isCurrentProof()) {
         setLastApplicationId(result.applicationId, subjectId);
@@ -165,7 +189,6 @@ export function Apply() {
                 htmlFor="displayName"
                 required
                 error={fieldErrors.displayName}
-                hint="申请字段以产品负责人确认的最终清单为准。"
               >
                 <input
                   id="displayName"
@@ -177,7 +200,28 @@ export function Apply() {
                   aria-invalid={fieldErrors.displayName ? "true" : undefined}
                 />
               </Field>
-              <Button block type="submit" loading={draftStatus === "submitting"} disabled={blocked || blockSubmit}>
+              {departments?.length ? (
+                <Field label="部门" htmlFor="applicationDepartment" required error={fieldErrors.departmentId}>
+                  <select id="applicationDepartment" className="input" value={departmentId ?? ""}
+                    onChange={(event) => setSelected({ proof, id: event.target.value })} disabled={blockSubmit}>
+                    <option value="">请选择</option>
+                    {departments.map(department => (
+                      <option key={department.id} value={department.id}>{departmentPath(departments, department.id)}</option>
+                    ))}
+                  </select>
+                </Field>
+              ) : null}
+              {directoryFailed ? (
+                <Alert kind="warning">
+                  部门目录暂时无法读取。
+                  <Button variant="ghost" onClick={() => {
+                    setDirectory(undefined);
+                    setDirectoryAttempt(attempt => attempt + 1);
+                  }}>重新读取</Button>
+                </Alert>
+              ) : null}
+              {!departments && !directoryFailed && !blockSubmit ? <p role="status">正在读取部门目录。</p> : null}
+              <Button block type="submit" loading={draftStatus === "submitting"} disabled={blocked || blockSubmit || !departments}>
                 提交申请
               </Button>
               {draftStatus === "pending" ? (

@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useLocation } from "react-router-dom";
 import { api } from "../api";
 import { ApiError } from "../api/errors";
 import { useAuthFlow } from "../auth/flow";
-import { firstLandingPath } from "../auth/landing";
+import { adminHomePath, readAdminReturnTo } from "../auth/landing";
 import { useRateLimit } from "../auth/ratelimit";
 import { useSession } from "../auth/session";
 import { Button } from "../components/Button";
@@ -15,15 +15,16 @@ import { isValidTotpCode, normalizeTotpInput } from "../lib/totp";
 export function TotpVerify() {
   const { challenge, clearChallenge } = useAuthFlow();
   const { signIn } = useSession();
-  const navigate = useNavigate();
+  const { state } = useLocation();
   const { blocked } = useRateLimit();
 
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [destination, setDestination] = useState<string>();
 
-  if (!challenge) {
-    return <Navigate to="/login" replace />;
+  if (destination || !challenge) {
+    return <Navigate to={destination ?? "/login"} replace />;
   }
 
   async function handleSubmit(event: React.FormEvent) {
@@ -36,13 +37,12 @@ export function TotpVerify() {
     setSubmitting(true);
     try {
       const session = await api.verifyTotp(challenge ?? "", code);
+      setDestination(readAdminReturnTo(state?.returnTo) ?? adminHomePath);
       clearChallenge();
       signIn(session);
-      navigate(firstLandingPath(session) ?? "/admin", { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.isChallengeExpired()) {
         clearChallenge();
-        navigate("/login", { replace: true });
         return;
       }
       setCodeError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");

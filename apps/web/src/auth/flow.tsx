@@ -12,12 +12,15 @@ interface AuthFlowValue {
   challenge: string | null;
   setChallenge: (challenge: string) => void;
   clearChallenge: () => void;
+  replacementChallenge: string | null;
+  setReplacementChallenge: (challenge: string | null) => void;
 }
 
 const AuthFlowContext = createContext<AuthFlowValue | null>(null);
 
 export function AuthFlowProvider({ children }: { children: ReactNode }) {
   const [challenge, setChallengeState] = useState<string | null>(null);
+  const [replacementChallenge, setReplacementChallenge] = useState<string | null>(null);
 
   const setChallenge = useCallback((value: string) => {
     setChallengeState(value);
@@ -28,8 +31,8 @@ export function AuthFlowProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ challenge, setChallenge, clearChallenge }),
-    [challenge, setChallenge, clearChallenge],
+    () => ({ challenge, setChallenge, clearChallenge, replacementChallenge, setReplacementChallenge }),
+    [challenge, setChallenge, clearChallenge, replacementChallenge],
   );
 
   return <AuthFlowContext.Provider value={value}>{children}</AuthFlowContext.Provider>;

@@ -43,6 +43,7 @@ refused before migration or truncation.
 
 import base64
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -80,9 +81,11 @@ ADMIN_TOKEN = "sess-admin-pg"
 ADMIN_CSRF = "csrf-admin-pg"
 ADMIN_PERMISSIONS = [
     "user:read",
+    "user:manage",
     "role:read",
     "permission:read",
     "access:review",
+    "department:manage",
     "user:role:assign",
     "role:permission:write",
     "security:policy:manage",
@@ -450,18 +453,20 @@ def seed(database, *, protect_role_permissions=False):
     run_psql(
         database.dsn,
         """
-        TRUNCATE access_applications, users, roles, permissions, role_permissions,
+        TRUNCATE admin_profile_emails, admin_departments, access_applications, users, roles, permissions, role_permissions,
                  user_roles, totp_bindings, totp_challenge_consumptions,
                  admin_sessions, admin_confirmations, admin_audit_events,
-                 admin_endpoint_limits, admin_personal_limits, admin_integration_configs,
-                 admin_notification_templates, admin_integration_results;
+                 admin_endpoint_limits, admin_default_limit, admin_personal_limits, admin_menu_rules, admin_integration_configs,
+                 admin_sms_scene_challenges, admin_sms_scenes, admin_notification_templates, admin_integration_results, admin_storage_locations, admin_storage_buckets;
+        UPDATE admin_storage_catalog SET revision = 0;
         UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
             required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
             ('viewer', 'Viewer', 1), ('admin', 'Admin', 1);
         INSERT INTO permissions (code, name) VALUES
-            ('user:read', '查看用户'), ('role:read', '查看角色'),
+            ('user:read', '查看用户'), ('user:manage', '管理用户'), ('role:read', '查看角色'),
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
+            ('department:manage', '管理部门'),
             ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
             ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录'),
             ('rate-limit:manage', '管理限流规则'), ('storage:configure', '配置测试对象存储'),
@@ -938,7 +943,7 @@ class PgBootstrapTest(unittest.TestCase):
             "SET_AWS_SMS_CONFIG:true:120\n"
             "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120\n"
             "SET_SMTP_CONFIG:true:120\nSET_TENCENT_SMS_CONFIG:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "5")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "7")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -1136,6 +1141,174 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def test_should_persist_only_keyed_test_sms_digests_and_consume_failed_attempts(self):
+        key = "base64:" + base64.b64encode(os.urandom(32)).decode("ascii")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name,
+            WEARBASE_INTEGRATION_FIXTURES="true", APP_KEY=key)
+        self.addCleanup(self.stop_quota_process, process)
+
+        def sms(method, fields, status=200):
+            response, raw = http_request("POST", f"/api/admin/v1/NotificationService/{method}", fields, address=address)
+            self.assertEqual(response.status, status, envelope(raw))
+            return envelope(raw).get("data")
+
+        sms("SetChannelConfig", {"provider": "ALIYUN_SMS", "credentialRef": "fixture", "expectedRevision": "0"})
+        sms("SaveTemplate", {"expectedRevision": "0", "template": {
+            "provider": "ALIYUN_SMS", "templateId": "fixture-otp", "providerTemplateId": "SMS_123456",
+            "text": "验证码 {{code}}", "variables": ["code"],
+        }})
+        scene = sms("SaveSmsScene", {"expectedRevision": "0", "scene": {
+            "name": "测试验证码", "provider": "ALIYUN_SMS", "templateId": "fixture-otp",
+            "ttlSeconds": 300, "resendSeconds": 60, "maxAttempts": 2,
+        }})
+        target = "13800000000"
+        payload = {"sceneId": scene["id"], "target": target}
+        issued = sms("StartSmsSceneTest", payload)
+        self.assertEqual(set(issued.keys()), {"challengeId", "expiresAt", "resendAt"})
+        challenge_id = issued["challengeId"]
+        stored = fetch(self.database.dsn,
+            "SELECT target_digest || ':' || code_digest FROM admin_sms_scene_challenges "
+            f"WHERE id = {sql_literal(challenge_id)};")
+        target_digest, code_digest = stored.split(":")
+        self.assertNotIn(target, stored)
+        self.assertRegex(target_digest, r"^[0-9a-f]{64}$")
+        self.assertRegex(code_digest, r"^[0-9a-f]{64}$")
+
+        def digest(code):
+            payload = "\0".join(["sms-scene-code-v1", scene["id"], challenge_id, code, ""]).encode()
+            return hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
+        wrong = "000001" if hmac.compare_digest(code_digest, digest("000000")) else "000000"
+        verify = {"sceneId": scene["id"], "challengeId": challenge_id, "code": wrong}
+        sms("VerifySmsSceneTest", verify, 400)
+        sms("VerifySmsSceneTest", verify, 401)
+        self.assertEqual(fetch(self.database.dsn,
+            f"SELECT attempts FROM admin_sms_scene_challenges WHERE id = {sql_literal(challenge_id)};"), "0")
+        sms("StartSmsSceneTest", {**payload, "target": "13900000000"}, 503)
+        sms("StartSmsSceneTest", {**payload, "target": "13900000000"}, 429)
+
+    def test_should_persist_sms_scene_metadata_and_distinct_audit(self):
+        root = "/api/admin/v1/NotificationService/"
+        response, raw = http_request("POST", root + "SaveTemplate", {"expectedRevision": "0", "template": {
+            "provider": "TENCENT_SMS", "templateId": "login-otp", "providerTemplateId": "123456",
+            "text": "验证码 {{code}}", "variables": ["code"],
+        }})
+        self.assertEqual(response.status, 200, envelope(raw))
+        response, raw = http_request("POST", root + "SaveSmsScene", {"expectedRevision": "0", "scene": {
+            "name": "设备验证", "provider": "TENCENT_SMS", "templateId": "login-otp",
+            "ttlSeconds": 300, "resendSeconds": 60, "maxAttempts": 5,
+        }})
+        self.assertEqual(response.status, 200, envelope(raw))
+        scene = envelope(raw)["data"]
+        request_id = response.getheader("X-Request-Id")
+        self.assertEqual(fetch(self.database.dsn,
+            f"SELECT method FROM admin_audit_events WHERE request_id = {sql_literal(request_id)};"),
+            "AUDIT_METHOD_SAVE_SMS_SCENE")
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name)
+        self.addCleanup(self.stop_quota_process, process)
+        response, raw = http_request("POST", root + "ListSmsScenes", {}, address=address)
+        self.assertEqual(response.status, 200, envelope(raw))
+        data = envelope(raw)["data"]
+        self.assertEqual(data["items"], [scene])
+        self.assertEqual([template["templateId"] for template in data["templates"]], ["login-otp"])
+
+    def test_should_persist_named_storage_locations_and_audit_across_processes(self):
+        def save(change, expected=200):
+            response, raw = http_request("POST", "/api/admin/v1/StorageService/SaveTopology", change)
+            self.assertEqual(response.status, expected, envelope(raw))
+            return response, envelope(raw).get("data")
+
+        response, catalog = save({"expectedRevision": "0", "bucket": {
+            "provider": "COS", "name": "archive-1250000000", "region": "ap-guangzhou",
+        }})
+        bucket = catalog["buckets"][0]["id"]
+        _, catalog = save({"expectedRevision": "1", "location": {
+            "name": "设备日志", "bucketId": bucket, "prefix": "devices",
+        }})
+        location = catalog["locations"][0]["id"]
+        self.assertEqual(fetch(self.database.dsn, f"SELECT prefix FROM admin_storage_locations WHERE id = {sql_literal(location)};"), "devices/")
+        request_id = response.getheader("X-Request-Id")
+        self.assertEqual(fetch(self.database.dsn,
+            f"SELECT method FROM admin_audit_events WHERE request_id = {sql_literal(request_id)};"),
+            "AUDIT_METHOD_SET_STORAGE_CONFIG")
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name)
+        self.addCleanup(self.stop_quota_process, process)
+        response, raw = pb_request("/pb/admin/v1/StorageService/GetTopology", address=address)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(first_str(parse(str_fields(parse(raw), 3)[0]), 1), location)
+        save({"expectedRevision": "2", "deleteBucketId": bucket}, 400)
+        save({"expectedRevision": "2", "deleteLocationId": location})
+        save({"expectedRevision": "3", "deleteBucketId": bucket})
+
+    def test_should_disable_and_reenable_user_without_reusing_sessions(self):
+        run_psql(self.database.dsn, """
+            INSERT INTO admin_sessions (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES ('user-directory-session', 'user-directory-public', 'uA', 'user:read',
+                    'user-directory-csrf', 4102444800);
+        """)
+        response, raw = pb_request("/pb/admin/v1/IamService/UpdateUser",
+            tag_bytes(1, b"uA") + tag_bytes(2, b"Edited User") + tag_bytes(5, b"DISABLED") + tag_varint(6, 1))
+        self.assertEqual(response.status, 200)
+        item = parse(raw)
+        self.assertEqual(first_str(item, 2), "Edited User")
+        self.assertEqual(first_str(item, 3), "DISABLED")
+        self.assertEqual(first_varint(item, 5), 2)
+        request_id = sql_literal(response.getheader("X-Request-Id"))
+        self.assertEqual(fetch(self.database.dsn, f"SELECT method FROM admin_audit_events WHERE request_id = {request_id};"),
+                         "AUDIT_METHOD_UPDATE_USER")
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_sessions WHERE user_id = 'uA';"), "0")
+        response, raw = http_request("POST", "/api/admin/v1/IamService/UpdateUser",
+            {"userId": "uA", "displayName": "Edited User", "status": "ACTIVE", "expectedRevision": "2"})
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(envelope(raw)["data"]["roleIds"], ["viewer"])
+        response, _ = http_request("GET", "/api/admin/v1/session",
+            session_headers={"Cookie": "wb_session=user-directory-session"})
+        self.assertEqual(response.status, 401)
+
+    def test_should_list_and_provision_departments_through_json_and_protobuf(self):
+        base = "/api/admin/v1/"
+        response, raw = http_request("POST", base + "AccessService/SaveDepartment", {"name": "Operations"})
+        self.assertEqual(response.status, 200, raw)
+        department_id = envelope(raw)["data"]["id"]
+        audit_id = response.getheader("X-Request-Id")
+        response, raw = http_request("POST", base + "AuditService/ListEvents", {"requestId": audit_id})
+        self.assertEqual(response.status, 200, raw)
+        result = envelope(raw)["data"]["items"]
+        self.assertEqual([row["method"] for row in result], ["AUDIT_METHOD_SAVE_DEPARTMENT"])
+
+        department = sql_literal(department_id)
+        run_psql(self.database.dsn, f"""
+            INSERT INTO access_applications(id, subject, display_name, status, revision, department_id, created_at)
+            VALUES ('dept-app-1', 'dept-fixture', 'Department Fixture', 'PENDING', 1, {department}, now()),
+                   ('dept-app-2', 'other-fixture', 'Other Fixture', 'PENDING', 1, NULL, now());
+        """)
+        response, raw = http_request("POST", base + "AccessService/ListApplications",
+                                     {"status": "PENDING", "search": "Department", "pageSize": 1})
+        self.assertEqual(response.status, 200, raw)
+        listed = envelope(raw)["data"]["items"]
+        self.assertEqual([(row["applicationId"], row["departmentId"]) for row in listed], [("dept-app-1", department_id)])
+        self.assertTrue(listed[0]["submittedAt"])
+        response, raw = http_request("POST", base + "AccessService/Review",
+                                     {"applicationId": "dept-app-1", "expectedRevision": "1", "decision": "APPROVE"})
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(fetch(self.database.dsn, "SELECT department_id FROM users WHERE id = 'dept-fixture'"), department_id)
+
+        response, raw = pb_request("/pb/admin/v1/AccessService/ListDepartments")
+        self.assertEqual(response.status, 200)
+        listed = parse(first_bytes(parse(raw), 1))
+        self.assertEqual(first_str(listed, 1), department_id)
+        self.assertEqual(first_varint(listed, 5), 1)
+        response, raw = http_request("POST", base + "AccessService/SaveDepartment",
+                                     {"id": department_id, "expectedRevision": "1", "delete": True})
+        self.assertEqual(response.status, 409, raw)
 
     def test_should_persist_smtp_relay_acceptance_separately(self):
         overrides = {
@@ -1583,6 +1756,92 @@ class PgAcceptanceTest(unittest.TestCase):
         restored = envelope(raw)["data"]
         self.assertEqual((restored["inherited"], restored["maxRequests"], restored["revision"]), (True, 1000, "3"))
         self.assertEqual(invoke(0)[1].status, 200)
+
+    def test_should_share_menu_rule_updates_and_audit_across_transports(self):
+        path = "/admin/users"
+        json_rpc = "/api/admin/v1/IamService/SaveMenuRule"
+        pb_rpc = "/pb/admin/v1/IamService/SaveMenuRule"
+        edited = {"path": path, "title": "人员", "sortOrder": 70, "hidden": True, "expectedRevision": "0"}
+        response, raw = http_request("POST", json_rpc, edited)
+        self.assertEqual(response.status, 200, raw)
+        request_id = response.getheader("X-Request-Id")
+        self.assertIsNotNone(request_id)
+        response, raw = pb_request("/pb/admin/v1/IamService/ListMenuRules")
+        self.assertEqual(response.status, 200, raw)
+        item = parse(first_bytes(parse(raw), 1))
+        self.assertEqual((first_str(item, 1), first_str(item, 2), first_varint(item, 3),
+                          first_varint(item, 4), first_varint(item, 5)), (path, "人员", 70, 1, 1))
+        response, raw = http_request("POST", "/api/admin/v1/AuditService/ListEvents", {"requestId": request_id})
+        audited = envelope(raw)["data"]["items"][0]
+        self.assertEqual(audited["method"], "AUDIT_METHOD_SAVE_MENU_RULE")
+        self.assertEqual(audited["requestId"], request_id)
+        response, raw = pb_request(pb_rpc, tag_bytes(1, path.encode()) + tag_varint(5, 1))
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(first_varint(parse(raw), 5), 2)
+        self.assertEqual(fetch(self.database.dsn,
+            "SELECT revision || ':' || (title IS NULL AND sort_order IS NULL AND hidden IS NULL)::text "
+            "FROM admin_menu_rules WHERE path = '/admin/users';"), "2:true")
+        self.assertEqual(http_request("POST", json_rpc, edited)[0].status, 409)
+
+    def test_should_advance_only_inherited_counter_generations_on_default_change(self):
+        redis_url = os.environ.get("REDIS_URL")
+        if not redis_url:
+            self.skipTest("set REDIS_URL for this local two-process acceptance")
+        self.assertIn(urlsplit(redis_url).hostname, ("127.0.0.1", "localhost"))
+        run_psql(self.database.dsn, """
+            INSERT INTO admin_sessions (token, public_id, user_id, permissions, csrf_token, expires_at)
+            VALUES ('sess-default-viewer', 'pub-default-viewer', 'uA', 'user:read', 'viewer-csrf', 4102444800);
+        """)
+        viewer = {"Cookie": "wb_session=sess-default-viewer", "X-CSRF-Token": "viewer-csrf"}
+        addresses = []
+        for _ in range(2):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            process, address = start_server(self.database, directory.name, RATE_LIMIT_STORE="redis",
+                RATE_LIMIT_NAMESPACE=self.database.run_id + "-default")
+            self.addCleanup(self.stop_quota_process, process)
+            addresses.append(address)
+        first, second = addresses
+        management = "/api/admin/v1/RateLimitService/"
+        inherited = "IamService/ListUsers"
+        custom = "AuditService/ListEvents"
+        inherited_json = "/api/admin/v1/" + inherited
+        inherited_pb = "/pb/admin/v1/" + inherited
+        custom_json = "/api/admin/v1/" + custom
+        for target in ({"endpoint": custom}, {"userId": "uA"}):
+            response, raw = http_request("POST", management + "SetRule",
+                {**target, "expectedRevision": "0", "maxRequests": 1, "windowSeconds": 3600}, address=first)
+            self.assertEqual(response.status, 200, raw)
+
+        old_default = {"expectedRevision": "0", "maxRequests": 2, "windowSeconds": 3600}
+        def concurrent_save(address):
+            return http_request("POST", management + "SetDefaultRule", old_default, address=address)[0].status
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertEqual(sorted(workers.map(concurrent_save, addresses)), [200, 409])
+        response, wire = pb_request("/pb/admin/v1/RateLimitService/ListRules", address=second)
+        self.assertEqual(response.status, 200, wire)
+        default = parse(first_bytes(parse(wire), 2))
+        self.assertEqual((first_varint(default, 1), first_varint(default, 2), first_varint(default, 3)), (2, 3600, 1))
+
+        if 3600 - time.time() % 3600 < 2:
+            time.sleep(3600 - time.time() % 3600 + 0.1)
+        self.assertEqual(pb_request(inherited_pb, session_headers=viewer, address=second)[0].status, 200)
+        self.assertEqual(http_request("POST", inherited_json, address=first)[0].status, 200)
+        self.assertEqual(pb_request(inherited_pb, address=second)[0].status, 429)
+        self.assertEqual(http_request("POST", custom_json, address=first)[0].status, 200)
+
+        # Saving the same values still starts a new inherited generation.
+        body = tag_varint(1, 2) + tag_varint(2, 3600) + tag_varint(3, 1)
+        response, wire = pb_request("/pb/admin/v1/RateLimitService/SetDefaultRule", body, address=second)
+        self.assertEqual(response.status, 200, wire)
+        self.assertEqual(first_varint(parse(wire), 3), 2)
+        response, raw = http_request("POST", inherited_json, session_headers=viewer, address=first)
+        self.assertEqual((response.status, envelope(raw)["data"]["scope"]), (429, "PERSONAL"))
+        self.assertEqual(http_request("POST", inherited_json, address=first)[0].status, 200)
+        self.assertEqual(pb_request(inherited_pb, address=second)[0].status, 200)
+        self.assertEqual(pb_request(inherited_pb, address=second)[0].status, 429)
+        self.assertEqual(http_request("POST", custom_json, address=first)[0].status, 429)
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM admin_default_limit WHERE singleton;"), "2")
 
     def test_should_admit_both_quota_layers_atomically_across_processes(self):
         redis_url = os.environ.get("REDIS_URL")

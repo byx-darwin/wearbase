@@ -34,6 +34,10 @@ describe("generated types drift (read-only, temp-dir output)", () => {
         path.join(root, "proto", "gen-web-types.mjs"),
         path.join(tmp, "proto", "gen-web-types.mjs"),
       );
+      cpSync(
+        path.join(root, "proto", "admin-navigation-paths.txt"),
+        path.join(tmp, "proto", "admin-navigation-paths.txt"),
+      );
       for (const file of ["identity.proto", "iam.proto", "integrations.proto"]) {
         cpSync(
           path.join(root, "proto", "wearbase", "admin", "v1", file),

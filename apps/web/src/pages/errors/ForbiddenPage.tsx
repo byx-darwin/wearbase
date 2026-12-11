@@ -1,5 +1,5 @@
 import { useNavigate } from "react-router-dom";
-import { firstLandingPath } from "../../auth/landing";
+import { adminHomePath } from "../../auth/landing";
 import { useSession } from "../../auth/session";
 import { Button } from "../../components/Button";
 
@@ -7,7 +7,6 @@ import { Button } from "../../components/Button";
 export function ForbiddenPage() {
   const { session } = useSession();
   const navigate = useNavigate();
-  const home = session ? firstLandingPath(session) : null;
 
   return (
     <div className="card">
@@ -15,8 +14,8 @@ export function ForbiddenPage() {
         <div className="state">
           <p className="state__title">无权访问此页面</p>
           <p>你当前的角色没有访问此内容的权限。</p>
-          {home ? (
-            <Button onClick={() => navigate(home, { replace: true })}>返回可访问首页</Button>
+          {session ? (
+            <Button onClick={() => navigate(adminHomePath, { replace: true })}>返回工作台</Button>
           ) : (
             <Button onClick={() => navigate("/login", { replace: true })}>返回登录</Button>
           )}

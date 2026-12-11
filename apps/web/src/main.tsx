@@ -2,6 +2,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Theme } from "@astryxdesign/core/theme";
+import { InternationalizationProvider } from "@astryxdesign/core/i18n";
+import { neutralTheme } from "@astryxdesign/theme-neutral/built";
+import "@astryxdesign/core/astryx.css";
+import "@astryxdesign/theme-neutral/theme.css";
 import App from "./App";
 import { AuthFlowProvider } from "./auth/flow";
 import { RateLimitProvider } from "./auth/ratelimit";
@@ -23,33 +28,26 @@ const queryClient = new QueryClient({
   },
 });
 
-async function enableMocking(): Promise<void> {
-  if (!import.meta.env.DEV) {
-    return;
-  }
-  const { worker, exposeBrowserMock } = await import("./mocks/browser");
-  await worker.start({ onUnhandledRequest: "bypass" });
-  exposeBrowserMock();
+const root = document.getElementById("root");
+if (!root) {
+  throw new Error("未找到 #root 挂载节点");
 }
-
-void enableMocking().then(() => {
-  const root = document.getElementById("root");
-  if (!root) {
-    throw new Error("未找到 #root 挂载节点");
-  }
-  createRoot(root).render(
-    <StrictMode>
-      <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
-          <RateLimitProvider>
-            <SessionProvider>
-              <AuthFlowProvider>
-                <App />
-              </AuthFlowProvider>
-            </SessionProvider>
-          </RateLimitProvider>
-        </BrowserRouter>
-      </QueryClientProvider>
-    </StrictMode>,
-  );
-});
+createRoot(root).render(
+  <StrictMode>
+    <Theme theme={neutralTheme} mode="light">
+      <InternationalizationProvider locale="zh-CN" overrides={{ "zh-CN": { "@astryx.field.required": "必填" } }}>
+        <QueryClientProvider client={queryClient}>
+          <BrowserRouter>
+            <RateLimitProvider>
+              <SessionProvider>
+                <AuthFlowProvider>
+                  <App />
+                </AuthFlowProvider>
+              </SessionProvider>
+            </RateLimitProvider>
+          </BrowserRouter>
+        </QueryClientProvider>
+      </InternationalizationProvider>
+    </Theme>
+  </StrictMode>,
+);

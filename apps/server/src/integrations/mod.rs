@@ -6,7 +6,7 @@ mod http_client;
 mod managed_storage;
 pub(crate) mod object_storage;
 pub(crate) mod smtp;
-mod smtp_profiles;
+pub(crate) mod smtp_profiles;
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -56,6 +56,7 @@ pub(crate) struct IntegrationRuntime {
     domestic_sms: Option<Client>,
     staging: bool,
     fixtures: Option<Mutex<FixtureState>>,
+    sms_test_key: Option<SecretString>,
     storage_retention: i64,
     notification_retention: i64,
 }
@@ -69,6 +70,7 @@ impl Default for IntegrationRuntime {
             domestic_sms: None,
             staging: false,
             fixtures: None,
+            sms_test_key: None,
             storage_retention: DEFAULT_RETENTION_DAYS,
             notification_retention: DEFAULT_RETENTION_DAYS,
         }
@@ -351,6 +353,16 @@ fn retention(env: &Env, variable: &str) -> Result<i64> {
 }
 
 impl IntegrationRuntime {
+    pub(crate) fn sms_test_key(&self) -> Option<&str> {
+        self.sms_test_key.as_ref().map(ExposeSecret::expose_secret)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_delivered_sms_test_code(&self, challenge_id: &str) -> Option<SecretString> {
+        let mut fixtures = self.fixtures.as_ref()?.lock().ok()?;
+        fixtures.sms_test_codes.remove(challenge_id)
+    }
+
     pub(crate) fn from_env(env: &Env) -> Result<Self> {
         let mut runtime = Self {
             storage_retention: retention(env, "STORAGE_RESULT_RETENTION_DAYS")?,
@@ -376,6 +388,10 @@ impl IntegrationRuntime {
                 );
                 runtime.profiles = fixture_profiles();
                 runtime.fixtures = Some(Mutex::new(FixtureState::default()));
+                runtime.sms_test_key = env
+                    .get::<String>("APP_KEY")
+                    .filter(|key| !key.is_empty())
+                    .map(SecretString::from);
                 return Ok(runtime);
             }
             None | Some("false") => {}
@@ -664,6 +680,8 @@ impl IntegrationRuntime {
 struct FixtureState {
     objects: HashMap<(IntegrationProvider, String), Vec<u8>>,
     events: Vec<(IntegrationProvider, SandboxEvent)>,
+    #[cfg(test)]
+    sms_test_codes: HashMap<String, SecretString>,
 }
 
 impl std::fmt::Debug for FixtureState {

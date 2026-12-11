@@ -1,0 +1,408 @@
+.wearbase-config-page {
+  display: grid;
+  min-inline-size: 0;
+  gap: 20px;
+}
+
+.wearbase-config-panel {
+  min-inline-size: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 12px);
+  background: var(--surface);
+}
+
+.wearbase-config-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  min-block-size: 56px;
+  padding-inline: 18px;
+  border-block-end: 1px solid var(--border);
+}
+
+.wearbase-config-tabs {
+  display: flex;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: 56px;
+  gap: 24px;
+  overflow-x: auto;
+}
+
+.wearbase-config-tabs a {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding-inline: 3px;
+  border-block-end: 2px solid transparent;
+  color: var(--muted);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.wearbase-config-tabs a:hover,
+.wearbase-config-tabs a[aria-current="page"] {
+  color: var(--primary);
+}
+
+.wearbase-config-tabs a[aria-current="page"] {
+  border-block-end-color: var(--primary);
+}
+
+.wearbase-config-tabs a:focus-visible,
+.wearbase-config-table-scroll:focus-visible {
+  outline-offset: -3px;
+}
+
+.wearbase-config-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-block: 8px;
+  margin-inline-start: auto;
+}
+
+.wearbase-config-actions select {
+  inline-size: auto;
+  block-size: 32px;
+  max-inline-size: 100%;
+  min-block-size: 0;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+
+.wearbase-config-feedback {
+  margin: 0;
+  padding: 12px 18px;
+}
+
+.wearbase-config-feedback:empty {
+  display: none;
+}
+
+.wearbase-config-table-scroll {
+  min-inline-size: 0;
+  overflow-x: auto;
+}
+
+.wearbase-config-table {
+  inline-size: 100%;
+  min-inline-size: 525px;
+  border-collapse: collapse;
+}
+
+.wearbase-config-table :is(th, td) {
+  padding-inline: 13px;
+  font-size: 13px;
+  text-align: start;
+}
+
+.wearbase-config-table :is(th, td):first-child {
+  padding-inline-start: 19px;
+}
+
+.wearbase-config-table th {
+  block-size: 43px;
+  border-block-end: 1px solid var(--border);
+  background: var(--wb-subtle, var(--bg));
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.wearbase-config-table td {
+  block-size: 57px;
+  padding-block: 8px;
+  border-block-end: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.wearbase-config-table tr:last-child td {
+  border-block-end: 0;
+}
+
+.wearbase-config-table small {
+  display: block;
+  margin-block-start: 2px;
+  color: var(--muted);
+}
+
+.wearbase-config-table .wearbase-config-row-actions {
+  inline-size: 1%;
+  white-space: nowrap;
+}
+
+.wearbase-config-row-actions button + button {
+  margin-inline-start: 4px;
+}
+
+.wearbase-config-page .wearbase-config-icon {
+  display: inline-grid;
+  place-items: center;
+  min-block-size: 32px;
+  min-inline-size: 32px;
+  padding: 0;
+  border-radius: 7px;
+  box-shadow: none;
+}
+
+.wearbase-config-icon[aria-current="page"] {
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 700;
+}
+
+.wearbase-config-empty {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  min-block-size: 170px;
+  padding: 25px;
+  gap: 10px;
+  text-align: center;
+}
+
+.wearbase-config-empty h2,
+.wearbase-config-empty p {
+  margin: 0;
+}
+
+.wearbase-config-empty h2 {
+  font-size: 17px;
+}
+
+.wearbase-config-empty p {
+  color: var(--muted);
+}
+
+.wearbase-config-pagination,
+.wearbase-config-pager,
+.wearbase-config-pages,
+.wearbase-config-page-slot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wearbase-config-pagination {
+  flex-wrap: wrap;
+  min-block-size: 57px;
+  padding: 9px 18px;
+  border-block-start: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+  gap: 8px 16px;
+}
+
+.wearbase-config-pager,
+.wearbase-config-pages {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.wearbase-config-pager {
+  gap: 6px 10px;
+  margin-inline-start: auto;
+}
+
+.wearbase-config-size {
+  max-inline-size: 100%;
+  block-size: 30px;
+  padding-inline: 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.wearbase-config-body {
+  padding: 20px;
+}
+
+.wearbase-config-page :is(.wearbase-config-body, .wearbase-config-drawer) .card {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.wearbase-config-page :is(.wearbase-config-body, .wearbase-config-drawer) .card__body {
+  padding: 0;
+}
+
+.wearbase-config-page .wearbase-config-drawer {
+  inline-size: min(432px, 100%);
+  border: 0;
+  overflow: hidden;
+  box-shadow: -7px 0 25px rgb(22 43 34 / 13%);
+}
+
+.wearbase-config-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.wearbase-config-drawer::backdrop {
+  background: rgb(15 34 27 / 28%);
+}
+
+.wearbase-config-drawer .wearbase-operation-drawer__header {
+  align-items: flex-start;
+  padding: 23px 24px;
+}
+
+.wearbase-config-drawer .wearbase-operation-drawer__header h2 {
+  margin: 0;
+  font-size: 21px;
+}
+
+.wearbase-config-drawer .wearbase-operation-drawer__header p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.wearbase-config-drawer .wearbase-operation-drawer__body {
+  flex: 1;
+  min-block-size: 0;
+  overflow-y: auto;
+  padding: 22px 24px;
+}
+
+.wearbase-config-drawer footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 9px;
+  padding: 15px 24px;
+  border-block-start: 1px solid var(--border);
+}
+
+.wearbase-config-drawer :is(.input, .select, .textarea) {
+  min-block-size: 40px;
+  border-radius: 8px;
+}
+
+.wearbase-config-drawer .field__label {
+  font-weight: 650;
+  font-size: 13px;
+}
+
+.wearbase-config-preview-text {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--wb-subtle, var(--bg));
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.wearbase-config-result-form {
+  margin-block-start: 18px;
+  padding-block-start: 14px;
+  border-block-start: 1px solid var(--border);
+}
+
+@media (min-width: 641px) {
+  .wearbase-config-toolbar {
+    flex-wrap: nowrap;
+  }
+
+  .wearbase-config-actions {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+  }
+}
+
+@media (max-width: 640px) {
+  .wearbase-config-toolbar,
+  .wearbase-config-feedback {
+    padding-inline: 13px;
+  }
+
+  .wearbase-config-tabs {
+    flex-basis: 100%;
+    gap: 6px;
+    font-size: 13px;
+  }
+
+  .wearbase-config-tabs a {
+    padding-inline: 1px;
+  }
+
+  .wearbase-config-table,
+  .wearbase-config-table tbody {
+    display: block;
+    min-inline-size: 0;
+  }
+
+  .wearbase-config-table thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+
+  .wearbase-config-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 8px;
+    padding: 10px 14px 12px;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .wearbase-config-table tr:last-child {
+    border: 0;
+  }
+
+  .wearbase-config-table td,
+  .wearbase-config-table td:first-child {
+    display: block;
+    grid-column: 1 / -1;
+    block-size: auto;
+    padding: 3px 0;
+    border: 0;
+  }
+
+  .wearbase-config-table td[data-label] {
+    display: grid;
+    grid-template-columns: minmax(6em, 30%) minmax(0, 1fr);
+    align-items: start;
+    gap: 8px;
+  }
+
+  .wearbase-config-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+  }
+
+  .wearbase-config-table tr:has(.wearbase-config-row-actions) td:first-child {
+    grid-area: 1 / 1;
+    align-self: center;
+  }
+
+  .wearbase-config-table td.wearbase-config-row-actions {
+    grid-area: 1 / 2;
+    display: flex;
+    justify-content: flex-end;
+    align-self: center;
+    gap: 5px;
+    inline-size: auto;
+  }
+
+  .wearbase-config-row-actions button + button {
+    margin: 0;
+  }
+
+  .wearbase-config-pager {
+    margin-inline-start: 0;
+    justify-content: flex-start;
+  }
+}

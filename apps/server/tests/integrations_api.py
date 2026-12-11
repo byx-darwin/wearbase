@@ -104,6 +104,141 @@ class IntegrationApiTest(unittest.TestCase):
         self.assertEqual(pb_api.first_str(pb_result, 6), result.get("failureReason"))
         return record
 
+    def test_should_list_active_storage_providers_and_notification_channels(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true")
+        self.post("StorageService/ListProviders", {}, http_status=401, business_code=40101)
+        _, cookies = self.login("reviewer-code")
+        self.post("NotificationService/ListProviders", {}, session_headers(cookies),
+                  http_status=403, business_code=40302)
+        headers, _, _ = self.bind_admin()
+        _, storage = self.post("StorageService/ListProviders", {}, headers)
+        _, notifications = self.post("NotificationService/ListProviders", {}, headers)
+        self.assertEqual(storage, {"providers": ["OSS", "COS"]})
+        self.assertEqual(notifications, {"providers": ["ALIYUN_SMS", "TENCENT_SMS", "SMTP"]})
+
+    def test_should_fail_closed_for_sms_challenges_outside_local_carrier_fixture(self):
+        self.start_server(RATE_LIMIT="1000")
+        headers, _, _ = self.bind_admin()
+        _, scenes = self.post("NotificationService/ListSmsScenes", {}, headers)
+        self.assertFalse(scenes.get("fixtureTestsAvailable"))
+        self.post("NotificationService/StartSmsSceneTest", {}, headers, http_status=503, business_code=50301)
+        self.post("NotificationService/VerifySmsSceneTest", {}, headers, http_status=503, business_code=50301)
+
+    def test_should_protect_fixture_sms_challenges_and_enforce_resend_cooldown(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        start = "NotificationService/StartSmsSceneTest"
+        check = "NotificationService/VerifySmsSceneTest"
+        self.post(start, {}, http_status=401, business_code=40101)
+        self.post(check, {}, http_status=401, business_code=40101)
+        headers, secret, instant = self.bind_admin()
+        update = {"provider": "ALIYUN_SMS", "credentialRef": "fixture", "expectedRevision": "0"}
+        grant = self.verify_write(update, headers, secret, instant)
+        self.post("NotificationService/SetChannelConfig", {**update, "stepUpToken": grant}, headers)
+        self.post("NotificationService/SaveTemplate", {"expectedRevision": "0", "template": {
+            "provider": "ALIYUN_SMS", "templateId": "otp", "providerTemplateId": "SMS_123456",
+            "text": "验证码 {{code}}", "variables": ["code"],
+        }}, headers)
+        _, scene = self.post("NotificationService/SaveSmsScene", {"expectedRevision": "0", "scene": {
+            "name": "登录验证", "provider": "ALIYUN_SMS", "templateId": "otp",
+            "ttlSeconds": 300, "resendSeconds": 60, "maxAttempts": 2,
+        }}, headers)
+        target = {"sceneId": scene["id"], "target": "13800000000"}
+        self.post(start, {**target, "target": "13800000001"}, headers, http_status=400, business_code=40001)
+        _, challenge = self.post(start, target, headers)
+        self.assertEqual(set(challenge), {"challengeId", "expiresAt", "resendAt"})
+        self.assertRegex(challenge["challengeId"], r"^[0-9a-f]{32}$")
+        response, _ = self.post(start, {**target, "target": "+8613800000000"},
+                                headers, http_status=429, business_code=42901)
+        self.assertGreater(int(response.getheader("Retry-After")), 0)
+        self.post(check, {"sceneId": scene["id"], "challengeId": challenge["challengeId"], "code": "non-code"},
+                  headers, http_status=400, business_code=40001)
+
+    def test_should_persist_sms_scene_metadata_with_eligible_template_and_audit(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        headers, _, _ = self.bind_admin()
+        self.post("NotificationService/ListSmsScenes", {}, http_status=401, business_code=40101)
+        _, reviewer = self.login("reviewer-code")
+        self.post("NotificationService/ListSmsScenes", {}, session_headers(reviewer),
+                  http_status=403, business_code=40302)
+
+        payload = {"expectedRevision": "0", "scene": {"name": "登录验证", "provider": "ALIYUN_SMS",
+                   "templateId": "account-otp", "ttlSeconds": 300, "resendSeconds": 60, "maxAttempts": 5}}
+        self.post("NotificationService/SaveSmsScene", payload, headers, http_status=400, business_code=40001)
+        _, template = self.post("NotificationService/SaveTemplate", {
+            "expectedRevision": "0", "template": {"provider": "ALIYUN_SMS", "templateId": "account-otp",
+                "providerTemplateId": "SMS_123456", "text": "验证码是 {{code}}", "variables": ["code"]},
+        }, headers)
+        response, scene = self.post("NotificationService/SaveSmsScene", payload, headers)
+        self.assertRegex(scene["id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(int(scene["revision"]), 1)
+        _, audit = self.post("AuditService/ListEvents", {"requestId": response.getheader("X-Request-Id"), "pageSize": 20}, headers)
+        self.assertEqual(audit["items"][0]["method"], "AUDIT_METHOD_SAVE_SMS_SCENE")
+
+        self.post("NotificationService/SaveTemplate", {
+            "expectedRevision": template["revision"], "template": {**template, "text": "不要发送验证码", "variables": []},
+        }, headers, http_status=400, business_code=40001)
+        edit = {**scene, "name": "设备验证"}
+        self.post("NotificationService/SaveSmsScene", {"expectedRevision": "0", "scene": edit},
+                  headers, http_status=409, business_code=40902)
+        _, updated = self.post("NotificationService/SaveSmsScene", {"expectedRevision": "1", "scene": edit}, headers)
+        self.assertEqual(updated["id"], scene["id"])
+        _, scenes = self.post("NotificationService/ListSmsScenes", {}, headers)
+        self.assertEqual(scenes["items"], [updated])
+
+    def test_should_manage_named_storage_locations_with_stable_ids(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        self.post("StorageService/GetTopology", {}, http_status=401, business_code=40101)
+        _, cookies = self.login("reviewer-code")
+        self.post("StorageService/GetTopology", {}, session_headers(cookies),
+                  http_status=403, business_code=40302)
+        headers, _, _ = self.bind_admin()
+        self.post("StorageService/SaveTopology", {
+            "expectedRevision": "0", "bucket": {"provider": "OSS", "name": "archive-fixture", "region": "cn-shenzhen"},
+        }, {"Cookie": headers["Cookie"], "Origin": ORIGIN}, http_status=401, business_code=40101)
+        _, initial = self.post("StorageService/GetTopology", {}, headers)
+        self.assertEqual(int(initial["revision"]), 0)
+
+        response, updated = self.post("StorageService/SaveTopology", {
+            "expectedRevision": "0", "bucket": {"provider": "OSS", "name": "archive-fixture", "region": "cn-shenzhen"},
+        }, headers)
+        bucket = updated["buckets"][0]["id"]
+        self.assertRegex(bucket, r"^[0-9a-f]{32}$")
+        _, audit = self.post("AuditService/ListEvents", {"requestId": response.getheader("x-request-id"), "pageSize": 20}, headers)
+        self.assertEqual(audit["items"][0]["method"], "AUDIT_METHOD_SET_STORAGE_CONFIG")
+
+        self.post("StorageService/SaveTopology", {
+            "expectedRevision": "1", "location": {"name": "日志", "bucketId": bucket, "prefix": "../logs"},
+        }, headers, http_status=400, business_code=40001)
+        _, updated = self.post("StorageService/SaveTopology", {
+            "expectedRevision": "1", "location": {"name": "设备日志", "bucketId": bucket, "prefix": "devices/logs"},
+        }, headers)
+        location = updated["locations"][0]["id"]
+        self.assertEqual(updated["locations"][0]["prefix"], "devices/logs/")
+
+        self.post("StorageService/SaveTopology", {"expectedRevision": "1", "deleteBucketId": bucket},
+                  headers, http_status=409, business_code=40902)
+        self.post("StorageService/SaveTopology", {"expectedRevision": "2", "deleteBucketId": bucket},
+                  headers, http_status=400, business_code=40001)
+        _, updated = self.post("StorageService/SaveTopology", {
+            "expectedRevision": "2", "location": {"id": location, "name": "设备归档", "bucketId": bucket},
+        }, headers)
+        self.assertEqual(updated["locations"][0]["id"], location)
+        self.assertEqual(updated["locations"][0]["name"], "设备归档")
+
+        pb_response, raw = pb_api.PbApiTest.request(
+            self, "POST", "/pb/admin/v1/StorageService/GetTopology", b"",
+            {**headers, "Content-Type": "application/x-protobuf"},
+        )
+        self.assertEqual(pb_response.status, 200)
+        self.assertEqual(pb_api.first_str(pb_api.parse(pb_api.str_fields(pb_api.parse(raw), 3)[0]), 1), location)
+
+        self.post("StorageService/SaveTopology", {"expectedRevision": "3", "deleteLocationId": location}, headers)
+        _, final = self.post("StorageService/SaveTopology", {"expectedRevision": "4", "deleteBucketId": bucket}, headers)
+        self.assertFalse(final.get("locations"))
+        self.assertFalse(final.get("buckets"))
+        _, legacy = self.post("StorageService/GetProviderConfig", {"provider": "OSS"}, headers)
+        self.assertEqual(int(legacy["revision"]), 0)
+
     def test_should_save_and_use_console_storage_without_restarting(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
         headers, secret, instant = self.bind_admin()

@@ -23,18 +23,23 @@ pub fn register(routes: &mut Router) {
     );
     routes.post("/admin/v1/AccessService/Apply", apply);
     routes.post("/admin/v1/AccessService/GetApplication", get_application);
+    routes.post(
+        "/admin/v1/AccessService/ListApplications",
+        crate::http::handlers::api::list_access_applications,
+    );
     routes.post("/admin/v1/AccessService/Review", review);
+    routes.post(
+        "/admin/v1/AccessService/ListDepartments",
+        crate::http::handlers::api::list_departments,
+    );
+    routes.post(
+        "/admin/v1/AccessService/SaveDepartment",
+        crate::http::handlers::api::save_department,
+    );
     routes.post("/admin/v1/AuthService/BeginTotpBinding", begin_totp_binding);
     routes.post("/admin/v1/AuthService/VerifyTotp", verify_totp);
     routes.post("/admin/v1/AuthService/Logout", logout);
-    routes.post("/admin/v1/IamService/ListUsers", list_users);
-    routes.post("/admin/v1/IamService/ListRoles", list_roles);
-    routes.post("/admin/v1/IamService/ListPermissions", list_permissions);
-    routes.post(
-        "/admin/v1/IamService/SetRolePermissions",
-        set_role_permissions,
-    );
-    routes.post("/admin/v1/IamService/AssignRole", assign_role);
+    register_iam(routes);
     routes.post("/admin/v1/SecurityService/VerifyStepUp", verify_step_up);
     routes.post(
         "/admin/v1/SecurityService/ListStepUpPolicies",
@@ -50,10 +55,41 @@ pub fn register(routes: &mut Router) {
         list_rate_limit_rules,
     );
     routes.post("/admin/v1/RateLimitService/GetRule", get_rate_limit_rule);
+    routes.post(
+        "/admin/v1/RateLimitService/SetDefaultRule",
+        crate::http::handlers::api::set_default_rate_limit_rule,
+    );
     routes.post("/admin/v1/RateLimitService/SetRule", set_rate_limit_rule);
     routes.get("/admin/v1/session", get_session);
     for endpoint in ENDPOINTS {
         let method = endpoint.name();
+        if method == "ProfileService/ConfirmEmail" {
+            routes.post(
+                "/admin/v1/ProfileService/ConfirmEmail",
+                crate::http::handlers::api::confirm_profile_email,
+            );
+        } else if method.starts_with("ProfileService/") {
+            routes.post(
+                &format!("/admin/v1/{method}"),
+                move |app: Inject<AppState>, request: Request| async move {
+                    crate::http::handlers::api::dispatch_profile_email(app, request, method).await
+                },
+            );
+        }
+        if method == "AuthService/ConfirmTotpReplacement" {
+            routes.post(
+                "/admin/v1/AuthService/ConfirmTotpReplacement",
+                crate::http::handlers::api::confirm_totp_replacement,
+            );
+        } else if crate::domain::quota::is_totp_replacement(method) {
+            routes.post(
+                &format!("/admin/v1/{method}"),
+                move |app: Inject<AppState>, request: Request| async move {
+                    crate::http::handlers::api::dispatch_totp_replacement(app, request, method)
+                        .await
+                },
+            );
+        }
         if method.starts_with("StorageService/") || method.starts_with("NotificationService/") {
             routes.post(
                 &format!("/admin/v1/{method}"),
@@ -63,4 +99,23 @@ pub fn register(routes: &mut Router) {
             );
         }
     }
+}
+
+fn register_iam(routes: &mut Router) {
+    use crate::http::handlers::api::{
+        list_api_resources, list_menu_rules, save_menu_rule, update_user,
+    };
+
+    routes.post("/admin/v1/IamService/ListUsers", list_users);
+    routes.post("/admin/v1/IamService/UpdateUser", update_user);
+    routes.post("/admin/v1/IamService/ListRoles", list_roles);
+    routes.post("/admin/v1/IamService/ListPermissions", list_permissions);
+    routes.post("/admin/v1/IamService/ListApiResources", list_api_resources);
+    routes.post("/admin/v1/IamService/ListMenuRules", list_menu_rules);
+    routes.post("/admin/v1/IamService/SaveMenuRule", save_menu_rule);
+    routes.post(
+        "/admin/v1/IamService/SetRolePermissions",
+        set_role_permissions,
+    );
+    routes.post("/admin/v1/IamService/AssignRole", assign_role);
 }

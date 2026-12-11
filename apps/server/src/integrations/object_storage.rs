@@ -16,7 +16,7 @@ use super::http_client;
 
 /// Maximum size of one test object, for both uploads and downloads.
 pub(crate) const MAX_OBJECT_BYTES: usize = 64 * 1024;
-pub(super) const MAX_PREFIX_BYTES: usize = 512;
+pub(crate) const MAX_PREFIX_BYTES: usize = 512;
 const MAX_KEY_BYTES: usize = 850;
 
 type RequestHeaders<'a> = BTreeMap<&'static str, Cow<'a, str>>;
@@ -79,15 +79,7 @@ impl ObjectSpace<'_> {
         if !dns_label(self.region, 3, 32) {
             return Some(ObjectField::Region);
         }
-        let bucket_valid = match self.vendor {
-            ObjectVendor::Oss => dns_label(self.bucket, 3, 63),
-            ObjectVendor::Cos => self.bucket.rsplit_once('-').is_some_and(|(name, app_id)| {
-                dns_label(name, 1, 51)
-                    && (1..=12).contains(&app_id.len())
-                    && app_id.bytes().all(|byte| byte.is_ascii_digit())
-            }),
-        };
-        if !bucket_valid {
+        if !self.vendor.valid_bucket(self.bucket) {
             return Some(ObjectField::Bucket);
         }
         if !relative_path(self.prefix()) || self.prefix.len() > MAX_PREFIX_BYTES {
@@ -148,7 +140,20 @@ impl ObjectSpace<'_> {
     }
 }
 
-fn dns_label(value: &str, minimum: usize, maximum: usize) -> bool {
+impl ObjectVendor {
+    pub(crate) fn valid_bucket(self, bucket: &str) -> bool {
+        match self {
+            Self::Oss => dns_label(bucket, 3, 63),
+            Self::Cos => bucket.rsplit_once('-').is_some_and(|(name, app_id)| {
+                dns_label(name, 1, 51)
+                    && (1..=12).contains(&app_id.len())
+                    && app_id.bytes().all(|byte| byte.is_ascii_digit())
+            }),
+        }
+    }
+}
+
+pub(crate) fn dns_label(value: &str, minimum: usize, maximum: usize) -> bool {
     (minimum..=maximum).contains(&value.len())
         && !value.starts_with('-')
         && !value.ends_with('-')
@@ -157,7 +162,7 @@ fn dns_label(value: &str, minimum: usize, maximum: usize) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn relative_path(value: &str) -> bool {
+pub(crate) fn relative_path(value: &str) -> bool {
     value.split('/').all(|segment| {
         !matches!(segment, "" | "." | "..")
             && segment

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, Navigate, useNavigate } from "react-router-dom";
+import { Link, Navigate, useLocation } from "react-router-dom";
 import { api } from "../api";
 import { ApiError } from "../api/errors";
 import type { TotpBinding } from "../api/types";
 import { useAuthFlow } from "../auth/flow";
-import { firstLandingPath } from "../auth/landing";
+import { adminHomePath, readAdminReturnTo } from "../auth/landing";
 import { useRateLimit } from "../auth/ratelimit";
 import { useSession } from "../auth/session";
 import { Button } from "../components/Button";
@@ -17,7 +17,7 @@ import { isValidTotpCode, normalizeTotpInput } from "../lib/totp";
 export function TotpSetup() {
   const { challenge, clearChallenge } = useAuthFlow();
   const { signIn } = useSession();
-  const navigate = useNavigate();
+  const { state } = useLocation();
   const { blocked } = useRateLimit();
 
   const [binding, setBinding] = useState<TotpBinding | null>(null);
@@ -27,6 +27,8 @@ export function TotpSetup() {
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [destination, setDestination] = useState<string>();
+  const [expired, setExpired] = useState(false);
   const startedRef = useRef(false);
 
   // 获取首次绑定信息；429/503/网络中断时保留错误并提供按限流窗口控制的手动重取，
@@ -43,14 +45,14 @@ export function TotpSetup() {
     } catch (err) {
       if (err instanceof ApiError && err.isChallengeExpired()) {
         clearChallenge();
-        navigate("/login", { replace: true, state: { message: "验证已过期，请重新登录。" } });
+        setExpired(true);
         return;
       }
       setLoadError(err instanceof ApiError ? err.userMessage() : "无法加载绑定信息，请重试。");
     } finally {
       setLoading(false);
     }
-  }, [challenge, clearChallenge, navigate]);
+  }, [challenge, clearChallenge]);
 
   useEffect(() => {
     if (!challenge || startedRef.current) {
@@ -60,8 +62,9 @@ export function TotpSetup() {
     void loadBinding();
   }, [challenge, loadBinding]);
 
-  if (!challenge) {
-    return <Navigate to="/login" replace />;
+  if (destination || !challenge) {
+    return <Navigate to={destination ?? "/login"} replace
+      state={expired ? { message: "验证已过期，请重新登录。" } : undefined} />;
   }
 
   async function handleSubmit(event: React.FormEvent) {
@@ -74,13 +77,13 @@ export function TotpSetup() {
     setSubmitting(true);
     try {
       const session = await api.verifyTotp(challenge ?? "", code);
+      setDestination(readAdminReturnTo(state?.returnTo) ?? adminHomePath);
       clearChallenge();
       signIn(session);
-      navigate(firstLandingPath(session) ?? "/admin", { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.isChallengeExpired()) {
         clearChallenge();
-        navigate("/login", { replace: true, state: { message: "验证已过期，请重新登录。" } });
+        setExpired(true);
         return;
       }
       setCodeError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");

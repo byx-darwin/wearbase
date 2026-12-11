@@ -1,5 +1,9 @@
 //! Test-only providers, their configuration targets, and result records.
 
+pub(crate) mod sms_scene;
+pub(crate) mod sms_test;
+pub(crate) mod topology;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,

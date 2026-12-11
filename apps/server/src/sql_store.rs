@@ -12,8 +12,13 @@
 //! roll back together.
 
 mod audit;
+mod departments;
 mod integration;
+mod menu_rules;
+mod profile_email;
 mod quota;
+mod replacement;
+mod user_directory;
 
 use secrecy::SecretString;
 use time::OffsetDateTime;
@@ -23,6 +28,7 @@ use crate::{
         ApiError, BusinessCode, Confirmation, Permission, TotpSecret, TotpVerifier, VerifyOutcome,
         audit::AuditWrite,
         confirmation_key,
+        role_grants::{self, ActorScope, GrantScopeChange},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
@@ -31,9 +37,10 @@ use crate::{
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
     short_term::ShortTermStore,
     store::{
-        ApplicationRecord, ApplyOutcome, ChallengePurpose, ConfirmationConsume, PreviewOutcome,
-        ReviewOutcome, RolePage, RoleRecord, SensitiveWrite, SessionLookup, SessionRecord,
-        TotpBinding, TotpVerification, UserPage, UserRecord, WriteAuth,
+        ApplicationListQuery, ApplicationRecord, ApplyOutcome, ChallengePurpose,
+        ConfirmationConsume, ListedApplication, PreviewOutcome, ReviewOutcome, RolePage,
+        RoleRecord, SensitiveWrite, SessionLookup, SessionRecord, TotpBinding, TotpVerification,
+        UserPage, UserRecord, WriteAuth,
     },
 };
 
@@ -86,37 +93,53 @@ impl SqlStore {
     /// # Errors
     ///
     /// Returns `service_unavailable` when the database is unreachable.
-    pub async fn apply(&self, subject: &str, display_name: &str) -> Result<ApplyOutcome, ApiError> {
+    pub(crate) async fn apply(
+        &self,
+        subject: &str,
+        display_name: &str,
+        department_id: Option<&str>,
+    ) -> Result<ApplyOutcome, ApiError> {
         use laravel::db;
 
         let id = crate::domain::totp::random_hex(16)?;
-        db::query!(
-            "INSERT INTO access_applications (id, subject, display_name, status, revision) VALUES \
-             ({id}, {subject}, {display_name}, 'PENDING', 1) ON CONFLICT (subject) WHERE status = \
-             'PENDING' DO NOTHING"
-        )
-        .insert()
-        .await
-        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        db::transaction(async |_tx| {
+            self.lock_sensitive_write().await?;
+            if let Some(department) = department_id
+                && !self.department_exists(department).await?
+            {
+                return Err(crate::service::departments::invalid("departmentId", "unknown").into());
+            }
+            db::query!(
+                "INSERT INTO access_applications (id, subject, display_name, department_id, \
+                 status, revision)
+                 VALUES ({id}, {subject}, {display_name}, {department_id}, 'PENDING', 1)
+                 ON CONFLICT (subject) WHERE status = 'PENDING' DO NOTHING"
+            )
+            .insert()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
 
-        let row = db::query!(
-            "SELECT id, subject, display_name, status, role_id, note, revision FROM \
-             access_applications WHERE subject = {subject} AND status = 'PENDING' ORDER BY \
-             created_at DESC LIMIT 1"
-        )
-        .select_one()
-        .await
-        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-        let application = row
-            .map(|row| application_row(&row))
-            .transpose()?
-            // Unreachable while the partial unique index exists; fail closed
-            // rather than returning a fabricated identifier.
-            .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
-        Ok(ApplyOutcome {
-            application_id: application.id,
-            status: application.status,
+            let row = db::query!(
+                "SELECT id, subject, display_name, status, role_id, note, revision, department_id
+                 FROM access_applications WHERE subject = {subject} AND status = 'PENDING'
+                 ORDER BY created_at DESC LIMIT 1"
+            )
+            .use_write_connection()
+            .select_one()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            let application = row
+                .as_ref()
+                .map(application_row)
+                .transpose()?
+                .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            Ok(ApplyOutcome {
+                application_id: application.id,
+                status: application.status,
+            })
         })
+        .await
+        .map_err(|error| recover_api_error(&error))
     }
 
     /// Looks up an application by id.
@@ -127,13 +150,49 @@ impl SqlStore {
     pub async fn application_by_id(&self, id: &str) -> Result<Option<ApplicationRecord>, ApiError> {
         use laravel::db;
         let row = db::query!(
-            "SELECT id, subject, display_name, status, role_id, note, revision FROM \
-             access_applications WHERE id = {id}"
+            "SELECT id, subject, display_name, status, role_id, note, revision, department_id \
+             FROM access_applications WHERE id = {id}"
         )
         .select_one()
         .await
         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
         row.map(|row| application_row(&row)).transpose()
+    }
+
+    pub(crate) async fn list_applications(
+        &self,
+        query: ApplicationListQuery<'_>,
+    ) -> Result<Vec<ListedApplication>, ApiError> {
+        use laravel::db;
+        let unavailable = |_| ApiError::new(BusinessCode::ServiceUnavailable);
+        let status = query.status.map(|status| status.as_str_name());
+        let limit = i64::try_from(query.limit).map_err(|_| ApiError::internal())?;
+        let offset = i64::try_from(query.offset).map_err(|_| ApiError::internal())?;
+        let rows = db::query!(
+            "SELECT id, subject, display_name, status, role_id, note, revision, department_id,
+                    EXTRACT(EPOCH FROM created_at)::bigint AS submitted_seconds
+             FROM access_applications
+             WHERE (CAST({status} AS text) IS NULL OR status = {status})
+               AND (strpos(lower(display_name), {query.search}) > 0
+                    OR strpos(lower(id), {query.search}) > 0)
+             ORDER BY created_at DESC NULLS LAST, id DESC LIMIT {limit} OFFSET {offset}"
+        )
+        .use_write_connection()
+        .select()
+        .await
+        .map_err(unavailable)?;
+        rows.iter()
+            .map(|row| {
+                let submitted_seconds: Option<i64> = row
+                    .try_get("submitted_seconds")
+                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+                let submitted_at = submitted_seconds
+                    .map(OffsetDateTime::from_unix_timestamp)
+                    .transpose()
+                    .map_err(|_| ApiError::internal())?;
+                Ok((application_row(row)?, submitted_at))
+            })
+            .collect()
     }
 
     /// Looks up the most recent application owned by a subject.
@@ -147,8 +206,8 @@ impl SqlStore {
     ) -> Result<Option<ApplicationRecord>, ApiError> {
         use laravel::db;
         let row = db::query!(
-            "SELECT id, subject, display_name, status, role_id, note, revision FROM \
-             access_applications WHERE subject = {subject} ORDER BY created_at DESC LIMIT 1"
+            "SELECT id, subject, display_name, status, role_id, note, revision, department_id \
+             FROM access_applications WHERE subject = {subject} ORDER BY created_at DESC LIMIT 1"
         )
         .select_one()
         .await
@@ -192,8 +251,8 @@ impl SqlStore {
         laravel::db::transaction(async |_tx| {
             self.authorize(auth, now).await?;
             let row = db::query!(
-                "SELECT id, subject, display_name, status, role_id, note, revision FROM \
-                 access_applications WHERE id = {application_id} FOR UPDATE"
+                "SELECT id, subject, display_name, status, role_id, note, revision, department_id \
+                 FROM access_applications WHERE id = {application_id} FOR UPDATE"
             )
             .use_write_connection()
             .select_one()
@@ -359,22 +418,26 @@ impl SqlStore {
             if decision == ReviewDecision::Approve {
                 let subject = existing.subject.clone();
                 let display_name = existing.display_name.clone();
+                let department_id = existing.department_id;
                 db::query!(
-                    "INSERT INTO users (id, subject, display_name, status, revision) VALUES \
-                     ({subject}, {subject}, {display_name}, 'ACTIVE', 1) ON CONFLICT (id) DO \
-                     NOTHING"
+                    "INSERT INTO users (id, subject, display_name, status, revision, \
+                     department_id) VALUES ({subject}, {subject}, {display_name}, 'ACTIVE', 1, \
+                     {department_id}) ON CONFLICT (id) DO NOTHING"
                 )
                 .insert()
                 .await
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
                 if role_assigned {
-                    db::query!(
+                    let added = db::query!(
                         "INSERT INTO user_roles (user_id, role_id) VALUES ({subject}, {role}) ON \
                          CONFLICT DO NOTHING"
                     )
                     .insert()
                     .await
                     .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+                    if added.rows_affected() > 0 {
+                        Self::revoke_scoped_recipient_sessions(&subject, role).await?;
+                    }
                 }
             }
 
@@ -399,8 +462,8 @@ impl SqlStore {
         use laravel::db;
         let limit = page_size.saturating_add(1);
         let rows = db::query!(
-            "SELECT id, subject, display_name, status, revision FROM users ORDER BY id LIMIT \
-             {limit} OFFSET {offset}"
+            "SELECT id, subject, display_name, status, revision, department_id, last_login_at \
+             FROM users ORDER BY id LIMIT {limit} OFFSET {offset}"
         )
         .select()
         .await
@@ -429,7 +492,8 @@ impl SqlStore {
         use laravel::db;
         let limit = page_size.saturating_add(1);
         let rows = db::query!(
-            "SELECT id, name, revision FROM roles ORDER BY id LIMIT {limit} OFFSET {offset}"
+            "SELECT id, name, revision, grantable_role_ids, allowed_rpcs::text AS allowed_rpcs \
+             FROM roles ORDER BY id LIMIT {limit} OFFSET {offset}"
         )
         .select()
         .await
@@ -447,6 +511,8 @@ impl SqlStore {
                 .try_get::<i64>("revision")
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
             roles.push(RoleRecord {
+                grantable_role_ids: scoped_ids_row(&row, "grantable_role_ids")?,
+                allowed_rpcs: scoped_ids_row(&row, "allowed_rpcs")?,
                 permissions: self.permissions_for_role(&id).await?,
                 id,
                 name,
@@ -466,10 +532,13 @@ impl SqlStore {
     /// Returns `service_unavailable` when the database is unreachable.
     pub async fn role(&self, id: &str) -> Result<Option<RoleRecord>, ApiError> {
         use laravel::db;
-        let row = db::query!("SELECT id, name, revision FROM roles WHERE id = {id}")
-            .select_one()
-            .await
-            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        let row = db::query!(
+            "SELECT id, name, revision, grantable_role_ids, allowed_rpcs::text AS allowed_rpcs \
+             FROM roles WHERE id = {id}"
+        )
+        .select_one()
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -480,6 +549,8 @@ impl SqlStore {
             .try_get::<i64>("revision")
             .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
         Ok(Some(RoleRecord {
+            grantable_role_ids: scoped_ids_row(&row, "grantable_role_ids")?,
+            allowed_rpcs: scoped_ids_row(&row, "allowed_rpcs")?,
             permissions: self.permissions_for_role(id).await?,
             id: id.to_owned(),
             name,
@@ -496,70 +567,32 @@ impl SqlStore {
     /// Returns `unauthenticated`, `permission_denied`, `not_found`,
     /// `revision_conflict`, or `service_unavailable`; the last is preserved so a
     /// database outage is never reported as an internal error.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the preview binds the session, method, target, change, and revision"
-    )]
-    pub async fn preview_set_role_permissions(
+    pub(crate) async fn preview_set_role_permissions(
         &self,
-        role_id: &str,
-        permissions: &[Permission],
-        expected_revision: i64,
+        change: RolePermissionsChange<'_>,
         auth: &WriteAuth<'_>,
-        method: &str,
-        change: &str,
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<PreviewOutcome, ApiError> {
-        use laravel::db;
         laravel::db::transaction(async |_tx| {
             self.authorize(auth, now).await?;
-            let row = db::query!("SELECT revision FROM roles WHERE id = {role_id} FOR UPDATE")
-                .use_write_connection()
-                .select_one()
-                .await
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-            let Some(row) = row else {
-                return Err(ApiError::new(BusinessCode::NotFound).into());
-            };
-            let revision: i64 = row
-                .try_get::<i64>("revision")
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-            if revision != expected_revision {
-                return Err(ApiError::new(BusinessCode::RevisionConflict).into());
-            }
-            let current = self.permissions_for_role(role_id).await?;
-            RolePermissionsChange {
-                role_id,
-                permissions,
-                revision: expected_revision,
-            }
-            .check_restricted_permissions(
-                &current,
-                &self.permissions_for_user(auth.operator_user_id).await?,
-            )?;
+            self.check_role_permissions(change, auth).await?;
+            let role = self
+                .role(change.role_id)
+                .await?
+                .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+            let diff = role_grants::permission_diff(&role, change);
             let confirmation = self
                 .issue_confirmation(
                     auth.session_token,
-                    method,
-                    role_id,
-                    change,
-                    expected_revision,
+                    "iam.set_role_permissions",
+                    change.role_id,
+                    &change.change(),
+                    change.revision,
                     expires_at,
                 )
                 .await?;
-            Ok(PreviewOutcome {
-                confirmation,
-                diff: crate::domain::ConfirmationDiff {
-                    target: role_id.to_owned(),
-                    before: serde_json::json!({
-                        "permissions": permission_codes(&current),
-                    }),
-                    after: serde_json::json!({
-                        "permissions": permission_codes(permissions),
-                    }),
-                },
-            })
+            Ok(PreviewOutcome { confirmation, diff })
         })
         .await
         .map_err(|error| recover_api_error(&error))
@@ -582,6 +615,8 @@ impl SqlStore {
             role_id,
             permissions,
             revision: expected_revision,
+            grant_scope,
+            rpc_scope,
         } = change;
         let new_revision = expected_revision.saturating_add(1);
         let audit = write.audit;
@@ -617,6 +652,46 @@ impl SqlStore {
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
             }
 
+            if !matches!(grant_scope, GrantScopeChange::Preserve) {
+                let ids = grant_scope
+                    .resolve(None)
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|_| ApiError::internal())?;
+                db::query!("UPDATE roles SET grantable_role_ids = {ids} WHERE id = {role_id}")
+                    .update()
+                    .await
+                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            }
+            if !matches!(rpc_scope, GrantScopeChange::Preserve) {
+                let current = self
+                    .role(role_id)
+                    .await?
+                    .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
+                if rpc_scope.changes(current.allowed_rpcs.as_deref()) {
+                    let names = rpc_scope
+                        .resolve(None)
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|_| ApiError::internal())?;
+                    db::query!(
+                        "UPDATE roles SET allowed_rpcs = {names}::jsonb WHERE id = {role_id}"
+                    )
+                    .update()
+                    .await
+                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+                    db::query!(
+                        "DELETE FROM admin_sessions AS s
+                         WHERE EXISTS (SELECT 1 FROM user_roles WHERE user_id = s.user_id AND \
+                         role_id = {role_id})
+                           AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = s.user_id AND \
+                         role_id = 'admin')"
+                    )
+                    .delete()
+                    .await
+                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+                }
+            }
             if let Some(event) = audit {
                 self.append_audit(&event.event).await?;
             }
@@ -636,8 +711,10 @@ impl SqlStore {
     pub async fn user(&self, id: &str) -> Result<Option<UserRecord>, ApiError> {
         use laravel::db;
         let row = db::query!(
-            "SELECT id, subject, display_name, status, revision FROM users WHERE id = {id}"
+            "SELECT id, subject, display_name, status, revision, department_id, last_login_at \
+             FROM users WHERE id = {id}"
         )
+        .use_write_connection()
         .select_one()
         .await
         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
@@ -766,13 +843,16 @@ impl SqlStore {
             if updated == 0 {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
             }
-            db::query!(
+            let added = db::query!(
                 "INSERT INTO user_roles (user_id, role_id) VALUES ({user_id}, {role_id}) ON \
                  CONFLICT DO NOTHING"
             )
             .insert()
             .await
             .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            if added.rows_affected() > 0 {
+                Self::revoke_scoped_recipient_sessions(user_id, role_id).await?;
+            }
             if let Some(event) = audit {
                 self.append_audit(&event.event).await?;
             }
@@ -782,6 +862,24 @@ impl SqlStore {
         })
         .await
         .map_err(|error| recover_api_error(&error))
+    }
+
+    async fn revoke_scoped_recipient_sessions(
+        user_id: &str,
+        role_id: &str,
+    ) -> Result<(), ApiError> {
+        use laravel::db;
+        db::query!(
+            "DELETE FROM admin_sessions
+             WHERE user_id = {user_id}
+               AND EXISTS (SELECT 1 FROM roles WHERE id = {role_id} AND allowed_rpcs IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = {user_id} AND role_id = \
+             'admin')"
+        )
+        .delete()
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        Ok(())
     }
 
     pub(crate) async fn list_step_up_policies(
@@ -898,6 +996,14 @@ impl SqlStore {
         change: RolePermissionsChange<'_>,
         auth: &WriteAuth<'_>,
     ) -> Result<(), ApiError> {
+        use laravel::db;
+        let id = change.role_id;
+        db::query!("SELECT id FROM roles WHERE id = {id} FOR UPDATE")
+            .use_write_connection()
+            .select_one()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?
+            .ok_or_else(|| ApiError::new(BusinessCode::NotFound))?;
         let role = self
             .role(change.role_id)
             .await?
@@ -905,10 +1011,29 @@ impl SqlStore {
         if role.revision != change.revision {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
-        change.check_restricted_permissions(
-            &role.permissions,
-            &self.permissions_for_user(auth.operator_user_id).await?,
-        )
+        self.actor_grant_scope(auth.operator_user_id)
+            .await?
+            .check_permission_edit(
+                &role,
+                change,
+                &self.permissions_for_user(auth.operator_user_id).await?,
+            )?;
+        if let GrantScopeChange::Limit(ids) = change.grant_scope {
+            let expected = i64::try_from(ids.len()).map_err(|_| ApiError::internal())?;
+            let json = serde_json::to_string(ids).map_err(|_| ApiError::internal())?;
+            let count: Option<i64> = db::query!(
+                "SELECT count(*) FROM roles WHERE id IN (SELECT \
+                 jsonb_array_elements_text({json}::jsonb))"
+            )
+            .use_write_connection()
+            .scalar()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            if count != Some(expected) {
+                return Err(role_grants::invalid("unknown_role"));
+            }
+        }
+        Ok(())
     }
 
     async fn consume_sensitive_write(
@@ -1130,6 +1255,9 @@ impl SqlStore {
             .await?
             .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
 
+        if challenge_record.purpose != ChallengePurpose::Login {
+            return Err(ApiError::new(BusinessCode::ChallengeExpired));
+        }
         let now_unix = now.unix_timestamp();
         let session_expires_unix = session_expires_at.unix_timestamp();
 
@@ -1138,10 +1266,18 @@ impl SqlStore {
         // rolls back every one of them.
         let (user_id, token, public_id, csrf_token, permissions, binding_was_required) =
             laravel::db::transaction(async move |_tx| {
-                let user_id = self
-                    .admitted_user_id(&challenge_record.subject)
-                    .await?
-                    .ok_or_else(|| ApiError::new(BusinessCode::ApplicationNotApproved))?;
+                let row = db::query!(
+                    "SELECT id FROM users WHERE subject = {challenge_record.subject}
+                     AND status = 'ACTIVE' FOR UPDATE"
+                )
+                .use_write_connection()
+                .select_one()
+                .await
+                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?
+                .ok_or_else(|| ApiError::new(BusinessCode::ApplicationNotApproved))?;
+                let user_id: String = row
+                    .try_get("id")
+                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
 
                 // Exactly one concurrent verification inserts this unique row.
                 let consumed = db::query!(
@@ -1181,6 +1317,7 @@ impl SqlStore {
                         return Err(ApiError::new(BusinessCode::ChallengeExpired).into());
                     }
                 } else {
+                    self.lock_totp_binding(&user_id).await?;
                     let binding = self
                         .totp_binding(&user_id)
                         .await?
@@ -1189,6 +1326,10 @@ impl SqlStore {
                         .await?;
                 }
 
+                db::query!("UPDATE users SET last_login_at = {now_unix} WHERE id = {user_id}")
+                    .update()
+                    .await
+                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
                 let permissions = self.permissions_for_user(&user_id).await?;
                 let token = crate::domain::totp::random_hex(32)?;
                 let public_id = crate::domain::totp::random_hex(16)?;
@@ -1574,10 +1715,44 @@ impl SqlStore {
     /// Returns `service_unavailable` when either permission set cannot be read.
     async fn grantable(&self, operator_user_id: &str, role_id: &str) -> Result<bool, ApiError> {
         let operator_permissions = self.permissions_for_user(operator_user_id).await?;
-        let role_permissions = self.permissions_for_role(role_id).await?;
-        Ok(role_permissions
+        let Some(target) = self.role(role_id).await? else {
+            return Ok(false);
+        };
+        Ok(target
+            .permissions
             .iter()
-            .all(|permission| operator_permissions.contains(permission)))
+            .all(|permission| operator_permissions.contains(permission))
+            && self
+                .actor_grant_scope(operator_user_id)
+                .await?
+                .can_grant(&target))
+    }
+
+    async fn actor_grant_scope(&self, operator: &str) -> Result<ActorScope, ApiError> {
+        use laravel::db;
+        let ids = self.role_ids_for(operator).await?;
+        let rows = db::query!(
+            "SELECT grantable_role_ids, allowed_rpcs::text AS allowed_rpcs
+             FROM roles JOIN user_roles ON roles.id = user_roles.role_id
+             WHERE user_roles.user_id = {operator}"
+        )
+        .use_write_connection()
+        .select()
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        let scopes = rows
+            .iter()
+            .map(|row| scoped_ids_row(row, "grantable_role_ids"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rpcs = rows
+            .iter()
+            .map(|row| scoped_ids_row(row, "allowed_rpcs"))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ActorScope::from_roles(
+            &ids,
+            scopes.iter().filter_map(Option::as_deref),
+            rpcs.iter().filter_map(Option::as_deref),
+        ))
     }
 
     /// Acquires the transaction-scoped advisory lock that serializes every
@@ -1648,6 +1823,9 @@ fn application_row(row: &laravel::db::AnyRow) -> Result<ApplicationRecord, ApiEr
         .try_get::<i64>("revision")
         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
     Ok(ApplicationRecord {
+        department_id: row
+            .try_get("department_id")
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
         id,
         subject,
         display_name,
@@ -1675,7 +1853,17 @@ fn user_row(row: &laravel::db::AnyRow, role_ids: &[String]) -> Result<UserRecord
     let revision: i64 = row
         .try_get::<i64>("revision")
         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+    let last_login_unix: Option<i64> = row
+        .try_get("last_login_at")
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
     Ok(UserRecord {
+        last_login_at: last_login_unix
+            .map(OffsetDateTime::from_unix_timestamp)
+            .transpose()
+            .map_err(|_| ApiError::internal())?,
+        department_id: row
+            .try_get("department_id")
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
         id,
         subject,
         display_name,
@@ -1743,6 +1931,19 @@ fn cursor(offset: usize, page_size: usize, has_more: bool) -> String {
     } else {
         String::new()
     }
+}
+
+fn scoped_ids_row(
+    row: &laravel::db::AnyRow,
+    column: &str,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let raw = row
+        .try_get::<Option<String>>(column)
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))
 }
 
 #[cfg(test)]

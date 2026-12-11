@@ -1,0 +1,50 @@
+.role-details { min-width: 0; display: grid; gap: 12px; }
+.role-profile, .role-list-filters, .role-tree-tools, .role-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.role-profile { padding: 16px 20px; justify-content: space-between; }
+.role-profile small, .role-profile b { display: block; overflow-wrap: anywhere; }
+.role-profile small, .role-grant-row small { color: var(--muted); font-size: 12px; }
+.role-list-filters { padding: 10px 14px; }
+.role-list-filters select, .role-search, .role-tree-tools button { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--panel, white); color: inherit; }
+.role-search { min-width: 0; max-width: 100%; flex: 1 1 140px; }
+.role-tree-tools { padding: 12px 0; }
+.role-tree-tools button { font-size: 12px; }
+.role-tabs { padding: 0 18px; border-bottom: 1px solid var(--line); }
+.role-tabs button { padding: 9px 5px; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); }
+.role-tabs button[aria-selected=true] { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
+.role-tree-panel { padding: 0 16px 15px; }
+.role-grant-tree { list-style: none; margin: 0; padding: 0; }
+.role-grant-tree .role-grant-tree { margin-left: 13px; border-left: 1px solid var(--line); }
+.role-grant-row, .role-grant-row label { display: flex; gap: 7px; align-items: center; min-height: 31px; min-width: 0; }
+.role-grant-row label { flex-wrap: wrap; overflow-wrap: anywhere; padding-block: 4px; line-height: 1.4; }
+.role-expander { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 22px; padding: 0; width: 22px; height: 24px; border: 0; background: none; color: var(--muted); }
+.role-grant-row small { white-space: normal; overflow-wrap: anywhere; }
+.role-grant-row input { flex-shrink: 0; }
+@media(max-width:600px) {
+  .role-tree-panel { padding-inline: 10px; }
+  .role-grant-tree .role-grant-tree { margin-left: 7px; }
+  .role-grant-row small { flex-basis: 100%; margin-left: 22px; }
+  .role-profile { padding: 14px; }
+}
+
+.role-delegation { margin: 0 16px 12px; padding: 8px 12px; min-width: 0; border: 1px solid var(--line); border-radius: 7px; }
+.role-delegation legend { padding-inline: 4px; font-weight: 600; }
+.role-delegation p { margin: 0 0 4px; color: var(--muted); font-size: 13px; }
+.role-delegation label { display: inline-flex; align-items: center; gap: 5px; margin-right: 14px; min-height: 30px; overflow-wrap: anywhere; }
+
+.role-tab-help { display: grid; justify-items: start; gap: 6px; margin: 12px 16px 0; font-size: 13px; }
+.perms.panel { overflow: clip; }
+.perm-save-area { background: var(--surface); }
+.perm-save-sticky { position: sticky; bottom: 0; z-index: 2; }
+.perm-save-area .perm-foot { flex-wrap: wrap; gap: 8px 12px; }
+.perm-save-area .perm-foot .actions { margin-inline-start: auto; }
+.perm-save-area .change-preview { max-height: min(32vh, 240px); overflow: auto; overflow-wrap: anywhere; }
+.grant-review h3 { font-size: 14px; }
+.grant-review-group { display: grid; gap: 6px; margin-top: 9px; }
+.grant-review-group + .grant-review-group { border-top: 1px solid var(--line); padding-top: 9px; }
+.grant-review-group h4 { font-size: 13px; }
+.grant-change-items { display: grid; grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); align-items: baseline; gap: 8px; }
+.grant-change-items ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.grant-change-items li { max-width: 100%; }
+@media (max-width: 640px) {
+  .grant-change-items { grid-template-columns: minmax(0, 8em) minmax(0, 1fr); }
+}

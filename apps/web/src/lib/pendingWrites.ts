@@ -7,11 +7,13 @@
 // 内存态、按会话与目标隔离，不进入持久存储；退出/换账号时由 SessionProvider
 // 调用 clearAllPendingWrites() 清空，避免跨身份泄露。
 
+import type { RoleGrantScope, RoleRpcScope } from "../api/types";
+
 export type PendingWritePhase = "unknown" | "saved";
 
 export type PendingWrite =
   | { kind: "assign"; target: string; roleId: string; phase: PendingWritePhase }
-  | { kind: "permissions"; target: string; permissions: string[]; phase: PendingWritePhase };
+  | { kind: "permissions"; target: string; permissions: string[]; grantScope?: RoleGrantScope; rpcScope?: RoleRpcScope; phase: PendingWritePhase };
 
 const store = new Map<string, PendingWrite>();
 

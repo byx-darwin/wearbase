@@ -27,6 +27,7 @@ const PENDING: Application = {
   status: "PENDING",
   displayName: "待审员工",
   roleId: undefined,
+  departmentId: undefined,
   revision: "1",
 };
 

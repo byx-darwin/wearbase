@@ -1,0 +1,54 @@
+.employee-content,.access-form,.access-form label,.access-details {display:grid;gap:14px}
+.employee-content {margin-top:22px}
+.employee-content form>.identity-options {margin-top:0}
+.employee-content a,.employee-back,.enterprise-login {color:var(--accent);font-weight:600}
+.employee-back {display:inline-flex;align-items:center;gap:7px;margin-top:22px;font-size:13px}
+.access-form label {gap:6px;font-weight:600;font-size:14px}
+.access-progress-form {grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px}
+.access-form input,.access-form textarea,.access-form select {width:100%;min-width:0;padding:10px 12px;color:var(--ink);border:1px solid var(--line);border-radius:8px;background:var(--surface);font:inherit;font-weight:400}
+.access-form textarea {resize:vertical}
+.access-form :is(input,textarea,select):focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.access-details {gap:0}
+.access-details>div {display:flex;align-items:baseline;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px}
+.access-details>div>span {flex:0 0 60px;color:var(--muted)}
+.access-details>div>b {min-width:0;font-weight:500;overflow-wrap:anywhere;white-space:pre-wrap}
+.access-details button {flex-shrink:0}
+.access-status {border-radius:4px;padding:1px 7px}
+.access-status.pending {background:#faf1d8;color:#725516}
+.access-status.approved {background:#e6f2eb;color:#235638}
+.access-status.rejected {background:#f9e9e7;color:#8b3432}
+.access-actions {display:flex;flex-wrap:wrap;gap:8px}
+.employee-content h2 {font-size:18px}
+.enterprise-providers {
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;
+  border:0;margin:0 0 13px;padding:0;min-width:0
+}
+.enterprise-providers legend {font-size:13px;font-weight:650;margin-bottom:7px}
+.enterprise-providers label {
+  display:flex;align-items:center;justify-content:center;gap:5px;
+  min-height:40px;padding:5px;border:1px solid var(--line);border-radius:8px;font-size:13px;cursor:pointer
+}
+.enterprise-providers label:hover {background:var(--subtle)}
+.enterprise-providers label.selected {border-color:var(--accent);background:var(--soft);color:var(--accent);font-weight:650}
+.enterprise-providers input {accent-color:var(--accent);margin:0}
+.enterprise-providers label:focus-within {outline:2px solid var(--accent);outline-offset:2px}
+.employee-content form>.enterprise-employees {margin-top:7px}
+.enterprise-application-identity {
+  display:flex;align-items:baseline;gap:12px;padding:9px 12px;background:var(--subtle);
+  color:var(--ink);border:1px solid var(--line);border-radius:7px
+}
+.enterprise-application-identity dt {font-size:13px;color:var(--muted)}
+
+.enterprise-setup { max-width: 560px; padding: clamp(16px, 3vw, 25px); display: grid; gap: 12px; }
+.enterprise-setup-help { margin-bottom: 14px; }
+.enterprise-setup-mode { display: grid; gap: 5px; }
+.enterprise-setup-mode dt { font-size: 13px; color: var(--muted); }
+.enterprise-setup-mode dd { font-size: 19px; font-weight: 650; }
+.enterprise-setup a { justify-self: start; }
+
+.enterprise-qr { display: grid; justify-items: center; gap: 12px; text-align: center; }
+.enterprise-qr img, .enterprise-qr-placeholder { width: 224px; height: 224px; }
+.enterprise-qr img { border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.enterprise-qr-placeholder { display: grid; place-items: center; border: 1px solid var(--line); border-radius: 10px; }
+.enterprise-qr-actions { display: flex; justify-content: center; align-items: center; gap: 15px; flex-wrap: wrap; }
+.enterprise-qr-actions a { color: var(--accent); font-weight: 650; }

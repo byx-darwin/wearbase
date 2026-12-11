@@ -20,12 +20,14 @@ pub(crate) fn confirmation_key<'a>(method: &str, value: &'a str) -> Result<Cow<'
     if !method.starts_with("step_up.") {
         return Ok(Cow::Borrowed(value));
     }
+    Ok(Cow::Owned(credential_digest(value)?))
+}
+
+pub(crate) fn credential_digest(value: &str) -> Result<String, ApiError> {
     let SupportedCipherSuite::Tls13(suite) = TLS13_AES_128_GCM_SHA256 else {
         return Err(ApiError::new(BusinessCode::InternalError));
     };
-    Ok(Cow::Owned(HEXLOWER.encode(
-        suite.common.hash_provider.hash(value.as_bytes()).as_ref(),
-    )))
+    Ok(HEXLOWER.encode(suite.common.hash_provider.hash(value.as_bytes()).as_ref()))
 }
 
 /// A pending confirmation awaiting explicit user approval.
@@ -187,6 +189,12 @@ impl ConfirmationService {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
         Ok(())
+    }
+
+    pub(crate) fn revoke_step_up(&mut self, session_keys: &std::collections::HashSet<String>) {
+        self.pending.retain(|_, pending| {
+            !pending.method.starts_with("step_up.") || !session_keys.contains(&pending.session)
+        });
     }
 
     /// Drops any token past its expiry.

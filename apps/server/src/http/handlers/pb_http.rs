@@ -42,13 +42,19 @@ pub(crate) async fn dispatch_pb(
     let body = request
         .content()
         .map_or_else(Vec::new, |bytes| bytes.as_ref().to_vec());
+    let replacement = crate::domain::quota::is_totp_replacement(method);
+    let nonce_cookie = if replacement {
+        api::TOTP_REPLACEMENT_NONCE_COOKIE
+    } else {
+        api::LOGIN_NONCE_COOKIE
+    };
     let metadata = PbMetadata {
         session_token: request.cookie(api::SESSION_COOKIE),
         csrf_token: request
             .header("x-csrf-token")
             .or_else(|| request.header("x-xsrf-token"))
             .map(str::to_owned),
-        browser_nonce: request.cookie(api::LOGIN_NONCE_COOKIE),
+        browser_nonce: request.cookie(nonce_cookie),
         origin: request.header("origin").map(str::to_owned),
         fetch_site: request.header("sec-fetch-site").map(str::to_owned),
     };
@@ -66,8 +72,18 @@ pub(crate) async fn dispatch_pb(
                 response = response.with_cookie(api::csrf_cookie(&csrf));
             }
             if let Some(nonce) = ok.browser_nonce {
-                response = response
-                    .with_cookie(api::login_nonce_cookie(&nonce, app.config.secure_cookies));
+                response = response.with_cookie(api::auth_nonce_cookie(
+                    nonce_cookie,
+                    &nonce,
+                    app.config.secure_cookies,
+                ));
+            }
+            if method == "AuthService/VerifyTotpReplacementIdentity" {
+                response = response.without_cookie(api::auth_nonce_cookie(
+                    nonce_cookie,
+                    "",
+                    app.config.secure_cookies,
+                ));
             }
             if ok.clear_session {
                 // Match the scope the cookies were issued with so the browser
@@ -92,6 +108,11 @@ pub(crate) async fn dispatch_pb(
             crate::http::errors::mark_encoded(&mut response);
             response
         }
+    };
+    let response = if replacement || method.starts_with("ProfileService/") {
+        response.with_header("cache-control", "no-store")
+    } else {
+        response
     };
     if audited {
         response.with_header("x-request-id", request_id)

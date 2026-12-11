@@ -11,9 +11,28 @@ export interface SessionView {
   expiresAt: string;
 }
 
+export interface AccessApplicationSummary {
+  applicationId: string;
+  status: ApplicationStatus;
+  displayName: string;
+  roleId: string | undefined;
+  revision: string;
+  submittedAt: string | undefined;
+  departmentId: string | undefined;
+}
+
+export interface DepartmentItem {
+  id: string;
+  name: string;
+  parentId: string | undefined;
+  revision: string;
+  memberCount: number | undefined;
+}
+
 export interface ApplyRequest {
   applicationProof: string;
   displayName: string;
+  departmentId: string | undefined;
 }
 
 export interface ApplyResponse {
@@ -32,6 +51,35 @@ export interface GetApplicationResponse {
   displayName: string | undefined;
   roleId: string | undefined;
   revision: string;
+  departmentId: string | undefined;
+}
+
+export interface ListAccessApplicationsRequest {
+  status: ApplicationStatus;
+  search: string;
+  pageSize: number;
+  pageToken: string;
+}
+
+export interface ListAccessApplicationsResponse {
+  items: AccessApplicationSummary[];
+  nextPageToken: string;
+}
+
+export interface ListDepartmentsRequest {
+  applicationProof: string | undefined;
+}
+
+export interface ListDepartmentsResponse {
+  items: DepartmentItem[];
+}
+
+export interface SaveDepartmentRequest {
+  id: string | undefined;
+  name: string;
+  parentId: string | undefined;
+  expectedRevision: string;
+  delete: boolean;
 }
 
 export interface ReviewRequest {
@@ -92,6 +140,32 @@ export interface VerifyTotpResponse {
   expiresAt: string;
 }
 
+export interface StartTotpReplacementRequest {
+}
+
+export interface VerifyTotpReplacementIdentityResponse {
+  challenge: string;
+}
+
+export interface BeginTotpReplacementRequest {
+  challenge: string;
+  code: string;
+}
+
+export interface BeginTotpReplacementResponse {
+  secret: string;
+  otpauthUri: string;
+  ticket: string;
+}
+
+export interface ConfirmTotpReplacementRequest {
+  ticket: string;
+  code: string;
+}
+
+export interface ConfirmTotpReplacementResponse {
+}
+
 export interface LogoutRequest {
 }
 
@@ -106,4 +180,25 @@ export interface GetSessionResponse {
   userId: string;
   permissions: string[];
   expiresAt: string;
+}
+
+export interface GetProfileEmailRequest {
+}
+
+export interface GetProfileEmailResponse {
+  email: string | undefined;
+}
+
+export interface SendProfileEmailCodeRequest {
+  email: string;
+}
+
+export interface SendProfileEmailCodeResponse {
+  challenge: string;
+  expiresAt: string;
+}
+
+export interface ConfirmProfileEmailRequest {
+  challenge: string;
+  code: string;
 }

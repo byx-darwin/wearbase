@@ -68,6 +68,14 @@ describe("Audit events", () => {
     }));
   });
 
+  it("should open the selected event details from the audit table", async () => {
+    vi.spyOn(api, "listAuditEvents").mockResolvedValue({ items: [recent, denied], nextBeforeEventId: undefined });
+    renderAudit();
+    expect(await screen.findByRole("table", { name: "审计结果" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查看 req-denied" }));
+    expect(screen.getByRole("dialog", { name: "审计详情" })).toHaveTextContent("req-denied");
+  });
+
   it("should show the forbidden view if the server refuses audit reads", async () => {
     vi.spyOn(api, "listAuditEvents").mockRejectedValue(new ApiError(403, 40302, "permission_denied"));
     renderAudit();

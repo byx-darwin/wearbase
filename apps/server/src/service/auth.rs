@@ -2,6 +2,8 @@
 
 use time::OffsetDateTime;
 
+pub(crate) mod replacement;
+
 use crate::{
     domain::{ApiError, BusinessCode, Permission},
     proto::admin::v1,
@@ -53,7 +55,6 @@ pub async fn start_login(
     purpose: v1::LoginPurpose,
     now: OffsetDateTime,
 ) -> Result<StartLoginOutcome, ApiError> {
-    let provider = enabled_provider(state)?;
     let challenge_purpose = match purpose {
         v1::LoginPurpose::Apply => ChallengePurpose::Apply,
         v1::LoginPurpose::Login => ChallengePurpose::Login,
@@ -64,6 +65,16 @@ pub async fn start_login(
             }]));
         }
     };
+    start_authorization(state, challenge_purpose, None, now).await
+}
+
+async fn start_authorization(
+    state: &AppState,
+    purpose: ChallengePurpose,
+    session: Option<&crate::store::SessionRecord>,
+    now: OffsetDateTime,
+) -> Result<StartLoginOutcome, ApiError> {
+    let provider = enabled_provider(state)?;
     let nonce_bytes =
         if provider == crate::domain::EnterpriseProvider::Feishu && !state.config.test_identities {
             32
@@ -71,13 +82,13 @@ pub async fn start_login(
             16
         };
     let browser_nonce = crate::domain::totp::random_hex(nonce_bytes)?;
+    let nonce_binding = session.map_or_else(
+        || browser_nonce.clone(),
+        |session| replacement::nonce_binding(&browser_nonce, session),
+    );
     let state_token = state
         .store
-        .create_login_state(
-            challenge_purpose,
-            &browser_nonce,
-            now + state.config.state_ttl,
-        )
+        .create_login_state(purpose, &nonce_binding, now + state.config.state_ttl)
         .await?;
 
     let authorize_url = state
@@ -129,6 +140,7 @@ pub async fn complete_enterprise_login(
         .ok_or_else(|| ApiError::new(BusinessCode::Unauthenticated))?;
 
     match purpose {
+        ChallengePurpose::ReplaceTotp => Err(ApiError::new(BusinessCode::ChallengeExpired)),
         ChallengePurpose::Apply => {
             let proof = state
                 .store

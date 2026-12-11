@@ -1,7 +1,10 @@
 //! Operation policy and the exact change covered by a verification grant.
 
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, Permission, integration::IntegrationChange},
+    domain::{
+        ApiError, BusinessCode, FieldError, Permission, integration::IntegrationChange,
+        role_grants::GrantScopeChange,
+    },
     proto::admin::v1::StepUpOperation,
 };
 
@@ -148,6 +151,8 @@ pub(crate) struct RolePermissionsChange<'a> {
     pub(crate) role_id: &'a str,
     pub(crate) permissions: &'a [Permission],
     pub(crate) revision: i64,
+    pub(crate) grant_scope: GrantScopeChange<'a>,
+    pub(crate) rpc_scope: GrantScopeChange<'a>,
 }
 
 impl RolePermissionsChange<'_> {
@@ -158,12 +163,15 @@ impl RolePermissionsChange<'_> {
             .map(|permission| permission.code())
             .collect();
         codes.sort_unstable();
-        format!(
+        let mut change = format!(
             "set_role_permissions:{}:{}:{}",
             self.role_id,
             codes.join(","),
             self.revision
-        )
+        );
+        self.grant_scope.append_binding("grant_scope", &mut change);
+        self.rpc_scope.append_binding("rpc_scope", &mut change);
+        change
     }
 
     // Delegation of restricted privileges requires holding the same privilege.

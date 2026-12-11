@@ -299,3 +299,53 @@ async fn test_should_fail_closed_when_feishu_has_no_tenant() -> anyhow::Result<(
         .assert_cookie_missing("wb_login_nonce");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_should_require_a_session_for_authenticator_replacement() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let application = app::configure(feishu_env(&directory, "fixture-tenant"))?.try_create()?;
+    for rpc in [
+        "StartTotpReplacement",
+        "VerifyTotpReplacementIdentity",
+        "BeginTotpReplacement",
+        "ConfirmTotpReplacement",
+    ] {
+        application
+            .post(format!("/api/admin/v1/AuthService/{rpc}"))
+            .json(json!({}))
+            .await
+            .assert_unauthorized()
+            .assert_json_path("code", 40101);
+        application
+            .post(format!("/pb/admin/v1/AuthService/{rpc}"))
+            .header("content-type", "application/x-protobuf")
+            .body(Vec::new())
+            .await
+            .assert_unauthorized()
+            .assert_header("content-type", "application/x-protobuf");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_require_a_session_for_personal_email_on_both_transports() -> anyhow::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let application = app::configure(feishu_env(&directory, "fixture-tenant"))?.try_create()?;
+    for rpc in ["GetEmail", "SendEmailCode", "ConfirmEmail"] {
+        application
+            .post(format!("/api/admin/v1/ProfileService/{rpc}"))
+            .json(json!({}))
+            .await
+            .assert_unauthorized()
+            .assert_json_path("code", 40101);
+        application
+            .post(format!("/pb/admin/v1/ProfileService/{rpc}"))
+            .header("content-type", "application/x-protobuf")
+            .body(Vec::new())
+            .await
+            .assert_unauthorized()
+            .assert_header("content-type", "application/x-protobuf");
+    }
+    Ok(())
+}

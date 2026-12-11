@@ -1,5 +1,9 @@
 //! PostgreSQL queries for isolated test providers.
 
+mod sms_scene;
+mod sms_test;
+mod topology;
+
 use laravel::db::{self, AnyRow};
 
 use super::{SqlStore, recover_api_error};
@@ -148,6 +152,7 @@ impl SqlStore {
         db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
             self.authorize_locked(auth, clock.now_utc()).await?;
+            sms_scene::ensure_template_can_change(&template).await?;
             let provider = template.provider;
             let template_id = template.template_id.as_str();
             let row = db::query!(

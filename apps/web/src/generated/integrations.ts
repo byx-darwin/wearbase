@@ -49,6 +49,44 @@ export interface SmtpCredentials {
   password: string;
 }
 
+export interface StorageBucket {
+  id: string | undefined;
+  provider: IntegrationProvider;
+  name: string;
+  region: string;
+}
+
+export interface StorageLocation {
+  id: string | undefined;
+  name: string;
+  bucketId: string;
+  prefix: string | undefined;
+}
+
+export interface ListIntegrationProvidersRequest {
+}
+
+export interface ListIntegrationProvidersResponse {
+  providers: IntegrationProvider[];
+}
+
+export interface GetStorageTopologyRequest {
+}
+
+export interface StorageTopology {
+  revision: string | undefined;
+  buckets: StorageBucket[];
+  locations: StorageLocation[];
+}
+
+export interface SaveStorageTopologyRequest {
+  expectedRevision: string | undefined;
+  bucket: StorageBucket | undefined;
+  location: StorageLocation | undefined;
+  deleteBucketId: string | undefined;
+  deleteLocationId: string | undefined;
+}
+
 export interface GetIntegrationConfigRequest {
   provider: IntegrationProvider;
 }
@@ -101,6 +139,52 @@ export interface IntegrationResult {
   target: string | undefined;
   failureReason: string | undefined;
   occurredAt: string;
+}
+
+export interface ListSmsScenesRequest {
+}
+
+export interface ListSmsScenesResponse {
+  items: SmsScene[];
+  templates: IntegrationTemplate[];
+  fixtureTestsAvailable: boolean;
+}
+
+export interface SaveSmsSceneRequest {
+  expectedRevision: string | undefined;
+  scene: SmsScene;
+}
+
+export interface SmsScene {
+  id: string | undefined;
+  name: string;
+  provider: IntegrationProvider;
+  templateId: string;
+  ttlSeconds: number;
+  resendSeconds: number;
+  maxAttempts: number;
+  revision: string | undefined;
+}
+
+export interface StartSmsSceneTestRequest {
+  sceneId: string;
+  target: string;
+}
+
+export interface StartSmsSceneTestResponse {
+  challengeId: string;
+  expiresAt: string;
+  resendAt: string;
+}
+
+export interface VerifySmsSceneTestRequest {
+  sceneId: string;
+  challengeId: string;
+  code: string;
+}
+
+export interface VerifySmsSceneTestResponse {
+  verified: boolean;
 }
 
 export interface ListNotificationTemplatesRequest {
