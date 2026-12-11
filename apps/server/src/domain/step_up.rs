@@ -13,15 +13,21 @@ pub(crate) enum StepUpAction {
     SetCosConfig,
     SetAwsSmsConfig,
     SetAmazonSesConfig,
+    SetAliyunSmsConfig,
+    SetTencentSmsConfig,
+    SetSmtpConfig,
 }
 
-pub(crate) const STEP_UP_OPERATIONS: [StepUpAction; 6] = [
+pub(crate) const STEP_UP_OPERATIONS: [StepUpAction; 9] = [
     StepUpAction::AssignRole,
     StepUpAction::SetRolePermissions,
     StepUpAction::SetOssConfig,
     StepUpAction::SetCosConfig,
     StepUpAction::SetAwsSmsConfig,
     StepUpAction::SetAmazonSesConfig,
+    StepUpAction::SetAliyunSmsConfig,
+    StepUpAction::SetTencentSmsConfig,
+    StepUpAction::SetSmtpConfig,
 ];
 
 impl StepUpAction {
@@ -33,6 +39,9 @@ impl StepUpAction {
             StepUpOperation::SetCosConfig => Some(Self::SetCosConfig),
             StepUpOperation::SetAwsSmsConfig => Some(Self::SetAwsSmsConfig),
             StepUpOperation::SetAmazonSesConfig => Some(Self::SetAmazonSesConfig),
+            StepUpOperation::SetAliyunSmsConfig => Some(Self::SetAliyunSmsConfig),
+            StepUpOperation::SetTencentSmsConfig => Some(Self::SetTencentSmsConfig),
+            StepUpOperation::SetSmtpConfig => Some(Self::SetSmtpConfig),
             StepUpOperation::Unspecified => None,
         }
     }
@@ -45,6 +54,9 @@ impl StepUpAction {
             Self::SetCosConfig => StepUpOperation::SetCosConfig,
             Self::SetAwsSmsConfig => StepUpOperation::SetAwsSmsConfig,
             Self::SetAmazonSesConfig => StepUpOperation::SetAmazonSesConfig,
+            Self::SetAliyunSmsConfig => StepUpOperation::SetAliyunSmsConfig,
+            Self::SetTencentSmsConfig => StepUpOperation::SetTencentSmsConfig,
+            Self::SetSmtpConfig => StepUpOperation::SetSmtpConfig,
         }
     }
 
@@ -53,7 +65,11 @@ impl StepUpAction {
             Self::AssignRole => Permission::UserRoleAssign,
             Self::SetRolePermissions => Permission::RolePermissionWrite,
             Self::SetOssConfig | Self::SetCosConfig => Permission::StorageConfigure,
-            Self::SetAwsSmsConfig | Self::SetAmazonSesConfig => Permission::NotificationConfigure,
+            Self::SetAwsSmsConfig
+            | Self::SetAmazonSesConfig
+            | Self::SetAliyunSmsConfig
+            | Self::SetTencentSmsConfig
+            | Self::SetSmtpConfig => Permission::NotificationConfigure,
         }
     }
 
@@ -65,6 +81,9 @@ impl StepUpAction {
             Self::SetCosConfig => "step_up.storage.cos.config",
             Self::SetAwsSmsConfig => "step_up.notification.aws_sms.config",
             Self::SetAmazonSesConfig => "step_up.notification.amazon_ses.config",
+            Self::SetAliyunSmsConfig => "step_up.notification.aliyun_sms.config",
+            Self::SetTencentSmsConfig => "step_up.notification.tencent_sms.config",
+            Self::SetSmtpConfig => "step_up.notification.smtp.config",
         }
     }
 }
@@ -208,12 +227,19 @@ impl<'a> StepUpTarget<'a> {
         let change = match self {
             Self::AssignRole(assignment) => assignment.change(),
             Self::SetRolePermissions(edit) => edit.change(),
-            Self::IntegrationConfig(edit) => format!(
-                "{}:{}:{}",
-                edit.provider.as_str_name(),
-                edit.credential_ref,
-                edit.revision
-            ),
+            Self::IntegrationConfig(edit) => {
+                let mut value = format!(
+                    "{}:{}:{}",
+                    edit.provider.as_str_name(),
+                    edit.credential_ref,
+                    edit.revision
+                );
+                if let Some(digest) = edit.connection_digest {
+                    value.push(':');
+                    value.push_str(&hex::encode(digest));
+                }
+                value
+            }
         };
         format!("{}:{change}", policy.revision)
     }

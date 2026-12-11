@@ -1,5 +1,7 @@
 import { Fragment, useState } from "react";
-import type { IntegrationSection, NotificationProvider, StorageProvider } from "../api/integrations";
+import {
+  isNotificationProvider, notificationProviders, type IntegrationSection, type NotificationProvider, type StorageProvider,
+} from "../api/integrations";
 import { useSession } from "../auth/session";
 import { Field } from "../components/Field";
 import { PageHeader } from "../components/PageHeader";
@@ -13,7 +15,7 @@ import { StorageTest } from "./integrations/StorageTest";
 export function Integrations({ section }: { section: IntegrationSection }) {
   const { session } = useSession();
   const [storage, setStorage] = useState<StorageProvider>("OSS");
-  const [notification, setNotification] = useState<NotificationProvider>("AWS_SMS");
+  const [notification, setNotification] = useState<NotificationProvider>(notificationProviders[0]);
   const [recordId, setRecordId] = useState("");
   const permits = (permission: string) => session?.permissions.includes(permission) ?? false;
   const canConfigure = permits(`${section}:configure`);
@@ -23,7 +25,7 @@ export function Integrations({ section }: { section: IntegrationSection }) {
   const isStorage = section === "storage";
   const provider = isStorage ? storage : notification;
   const canOperate = canConfigure || canTest || canManage;
-  const programs = isStorage ? (["OSS", "COS"] as const) : (["AWS_SMS", "AMAZON_SES"] as const);
+  const programs = isStorage ? (["OSS", "COS"] as const) : notificationProviders;
   const title = isStorage ? "对象存储" : "通知渠道";
 
   if (!canOperate && !canRead) return <ForbiddenPage />;
@@ -38,7 +40,7 @@ export function Integrations({ section }: { section: IntegrationSection }) {
             <select id="integration-provider" className="select" value={provider} onChange={(event) => {
               const value = event.target.value;
               if (value === "OSS" || value === "COS") setStorage(value);
-              if (value === "AWS_SMS" || value === "AMAZON_SES") setNotification(value);
+              if (isNotificationProvider(value)) setNotification(value);
             }}>
               {programs.map((entry) => <option key={entry} value={entry}>{providerNames[entry]}</option>)}
             </select>

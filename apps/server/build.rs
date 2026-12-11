@@ -34,6 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var_os("PROTOC").is_none() {
         config.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
     }
+    config.skip_debug([
+        ".wearbase.admin.v1.StorageCredentials",
+        ".wearbase.admin.v1.SmtpCredentials",
+    ]);
     config.file_descriptor_set_path(&descriptor_path);
     config.compile_protos(&protos, &[&proto_root])?;
 

@@ -25,7 +25,7 @@ tracing.workspace = true
 time = { version = "0.3", features = ["formatting", "parsing"] }
 regex = "1"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber.workspace = true
 volo = "0.12.5"
@@ -37,6 +37,7 @@ secrecy.workspace = true
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 rustls-platform-verifier = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 getrandom = "0.2"
 data-encoding = "2"
 hmac = "0.13"

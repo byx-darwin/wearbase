@@ -354,7 +354,7 @@ class PbApiTest(unittest.TestCase):
             "POST", "/pb/admin/v1/SecurityService/ListStepUpPolicies", b"", headers=admin_headers)
         self.assertEqual(response.status, 200, raw)
         operations = [first_varint(parse(item), 1) for item in str_fields(parse(raw), 1)]
-        self.assertEqual(operations, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(operations, [1, 2, 3, 4, 5, 6, 7, 8, 9])
         policy = message([tag_varint(1, 2), tag_varint(2, 0), tag_varint(3, 120), tag_varint(4, 1)])
         response, raw = self.request(
             "POST", "/pb/admin/v1/SecurityService/SetStepUpPolicy", policy, headers=admin_headers)

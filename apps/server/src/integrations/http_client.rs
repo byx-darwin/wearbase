@@ -25,12 +25,8 @@ static OUTBOUND_OPERATIONS: Semaphore = Semaphore::const_new(MAX_OUTBOUND_OPERAT
 
 /// Builds a client with the platform trust store and an explicit AWS-LC provider.
 pub(crate) fn build_client() -> anyhow::Result<Client> {
-    let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_platform_verifier()?
-        .with_no_client_auth();
     Ok(Client::builder()
-        .tls_backend_preconfigured(tls)
+        .tls_backend_preconfigured(build_tls_config()?)
         .https_only(true)
         .no_proxy()
         .redirect(redirect::Policy::none())
@@ -39,6 +35,16 @@ pub(crate) fn build_client() -> anyhow::Result<Client> {
         .timeout(Duration::from_secs(10))
         .dns_resolver(Arc::new(ProviderDns))
         .build()?)
+}
+
+/// Uses the platform trust store and an explicit AWS-LC crypto provider.
+pub(super) fn build_tls_config() -> anyhow::Result<ClientConfig> {
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_platform_verifier()?
+            .with_no_client_auth(),
+    )
 }
 
 /// Reserves a slot for a whole outbound operation without an unbounded wait queue.
@@ -58,13 +64,15 @@ impl Resolve for ProviderDns {
             }
             // Reqwest connects using these exact addresses and still uses the
             // original hostname for SNI and certificate verification.
-            let addresses = lookup_host((host, 0)).await?;
-            checked_addresses(addresses)
+            Ok(Box::new(resolve_public_addresses(host, 0).await?.into_iter()) as Addrs)
         })
     }
 }
 
 fn trusted_domain(host: &str) -> bool {
+    if matches!(host, "dysmsapi.aliyuncs.com" | "sms.tencentcloudapi.com") {
+        return true;
+    }
     if let Some((service, region)) = host
         .strip_suffix(".amazonaws.com")
         .and_then(|name| name.split_once('.'))
@@ -97,9 +105,17 @@ fn unsafe_destination() -> Box<dyn std::error::Error + Send + Sync> {
     ))
 }
 
+/// Resolves once and returns only a fully validated set of public destinations.
+pub(super) async fn resolve_public_addresses(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    checked_addresses(lookup_host((host, port)).await?)
+}
+
 fn checked_addresses(
     addresses: impl IntoIterator<Item = SocketAddr>,
-) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
     let mut safe = Vec::new();
     for address in addresses {
         if safe.len() == DNS_LIMIT
@@ -113,7 +129,7 @@ fn checked_addresses(
     if safe.is_empty() {
         return Err(unsafe_destination());
     }
-    Ok(Box::new(safe.into_iter()))
+    Ok(safe)
 }
 
 fn public_address(address: IpAddr) -> bool {
@@ -212,12 +228,14 @@ mod tests {
         assert!(checked_addresses([first, local]).is_err());
         assert!(checked_addresses(std::iter::repeat_n(first, DNS_LIMIT + 1)).is_err());
         assert_eq!(
-            checked_addresses([first, second])
-                .expect("public fixture addresses")
-                .collect::<Vec<_>>(),
+            checked_addresses([first, second]).expect("public fixture addresses"),
             [first, second]
         );
         assert!(trusted_domain("sqs.us-east-1.amazonaws.com"));
+        assert!(trusted_domain("dysmsapi.aliyuncs.com"));
+        assert!(trusted_domain("sms.tencentcloudapi.com"));
+        assert!(!trusted_domain("dysmsapi.aliyuncs.com.example.test"));
+        assert!(!trusted_domain("other.tencentcloudapi.com"));
         assert!(trusted_domain("test.oss-cn-hangzhou.aliyuncs.com"));
         assert!(trusted_domain(
             "test-1234543210.cos.ap-beijing.myqcloud.com"

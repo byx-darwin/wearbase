@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../api/errors";
-import { integrationApi, type NotificationProvider } from "../../api/integrations";
+import { integrationApi, validProviderTemplateId, type NotificationProvider } from "../../api/integrations";
 import { useSessionQueryKey } from "../../auth/queryKeys";
 import { useRateLimit } from "../../auth/ratelimit";
 import { Alert } from "../../components/Alert";
@@ -43,6 +43,7 @@ function TemplateEditor({ provider, template, onSaved }: {
 }) {
   const { blocked } = useRateLimit();
   const [templateId, setTemplateId] = useState(template?.templateId ?? "");
+  const [providerTemplateId, setProviderTemplateId] = useState(template?.providerTemplateId ?? "");
   const [subject, setSubject] = useState(template?.subject ?? "");
   const [text, setText] = useState(template?.text ?? "");
   const [html, setHtml] = useState(template?.html ?? "");
@@ -50,8 +51,10 @@ function TemplateEditor({ provider, template, onSaved }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [needsRefresh, setNeedsRefresh] = useState(false);
-  const email = provider === "AMAZON_SES";
-  const ready = templateId.trim() && (email ? subject.trim() && (text.trim() || html.trim()) : text.trim());
+  const email = provider === "SMTP";
+  const cloudTemplate = email ? undefined : providerTemplateId.trim();
+  const ready = templateId.trim() && validProviderTemplateId(provider, cloudTemplate) &&
+    (email ? subject.trim() && (text.trim() || html.trim()) : text.trim());
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -69,6 +72,7 @@ function TemplateEditor({ provider, template, onSaved }: {
           html: email && html ? html : undefined,
           variables: declarations.split(",").map((name) => name.trim()).filter(Boolean),
           revision: undefined,
+          providerTemplateId: cloudTemplate,
         },
       });
       await onSaved(value);
@@ -89,14 +93,25 @@ function TemplateEditor({ provider, template, onSaved }: {
         <input id="notification-template-id" className="input" disabled={busy || Boolean(template)}
           required maxLength={64} value={templateId} onChange={(event) => setTemplateId(event.target.value)} />
       </Field>
+      {!email ? (
+        <Field label="云端模板 ID" htmlFor="notification-cloud-template-id" required
+          hint={provider === "ALIYUN_SMS" ? "填写审核通过的阿里云模板 ID，例如 SMS_123456。" : "填写审核通过的腾讯云纯数字模板 ID。"}>
+          <input id="notification-cloud-template-id" className="input" disabled={busy} required
+            aria-describedby="notification-cloud-template-id-hint" autoCapitalize="none"
+            maxLength={provider === "ALIYUN_SMS" ? 28 : 24} inputMode={provider === "TENCENT_SMS" ? "numeric" : undefined}
+            value={providerTemplateId} onChange={(event) => setProviderTemplateId(event.target.value)} />
+        </Field>
+      ) : null}
       {email ? (
         <Field label="邮件主题" htmlFor="notification-template-subject" required>
           <input id="notification-template-subject" className="input" disabled={busy}
             required maxLength={255} value={subject} onChange={(event) => setSubject(event.target.value)} />
         </Field>
       ) : null}
-      <Field label="纯文本正文" htmlFor="notification-template-text" required={!email}>
+      <Field label={email ? "纯文本正文" : "短信预览正文"} htmlFor="notification-template-text" required={!email}
+        hint={email ? undefined : "填写云端审核模板的正文供预览，变量写成 {{name}}。发送时由云端模板生成实际短信。"}>
         <textarea id="notification-template-text" className="textarea" disabled={busy}
+          aria-describedby={email ? undefined : "notification-template-text-hint"}
           required={!email} rows={4} maxLength={16384} value={text} onChange={(event) => setText(event.target.value)} />
       </Field>
       {email ? (
@@ -105,8 +120,10 @@ function TemplateEditor({ provider, template, onSaved }: {
             rows={5} maxLength={32768} value={html} onChange={(event) => setHtml(event.target.value)} />
         </Field>
       ) : null}
-      <Field label="变量名称" htmlFor="notification-template-variables" hint="用逗号分隔，例如 name, orderId。">
+      <Field label="变量名称" htmlFor="notification-template-variables"
+        hint={provider === "TENCENT_SMS" ? "按腾讯云模板的占位顺序填写，用逗号分隔。" : "用逗号分隔，例如 name, orderId。"}>
         <input id="notification-template-variables" className="input" disabled={busy}
+          aria-describedby="notification-template-variables-hint"
           maxLength={1024} value={declarations} onChange={(event) => setDeclarations(event.target.value)} />
       </Field>
       <Button type="submit" loading={busy} disabled={blocked || !ready || needsRefresh}>保存模板</Button>
@@ -128,7 +145,10 @@ function TemplateTest({ template, canSend, onRecord }: {
   const [error, setError] = useState<unknown>(null);
   const names = template.variables ?? [];
   const valuesReady = names.every((name) => Object.prototype.hasOwnProperty.call(values, name));
-  const email = template.provider === "AMAZON_SES";
+  const email = template.provider === "SMTP";
+  const destination = target.trim();
+  const mobile = /^(?:\+86)?(1[0-9]{10})$/.exec(destination)?.[1];
+  const recipient = email ? destination : mobile && `+86${mobile}`;
   const request = { provider: template.provider, templateId: template.templateId, variables: values };
 
   async function previewTemplate() {
@@ -147,12 +167,12 @@ function TemplateTest({ template, canSend, onRecord }: {
 
   async function sendTest(event: FormEvent) {
     event.preventDefault();
-    if (!canSend || !valuesReady || !target.trim() || blocked || busy) return;
+    if (!canSend || !valuesReady || !recipient || blocked || busy) return;
     setBusy(true);
     setError(null);
     setResult(null);
     try {
-      const reply = await integrationApi.send({ ...request, target: target.trim() });
+      const reply = await integrationApi.send({ ...request, target: recipient });
       setResult(reply);
       onRecord?.(reply.recordId);
     } catch (failure) {
@@ -163,8 +183,8 @@ function TemplateTest({ template, canSend, onRecord }: {
   }
 
   return (
-    <form aria-label="通知沙箱测试" onSubmit={(event) => void sendTest(event)}>
-      <h3>模板预览与沙箱测试</h3>
+    <form aria-label={email ? "邮件测试" : "短信测试"} onSubmit={(event) => void sendTest(event)}>
+      <h3>{email ? "模板预览与邮件测试" : "模板预览与短信测试"}</h3>
       {names.map((name, index) => (
         <Field key={name} label={name} htmlFor={`notification-variable-${index}`}>
           <input id={`notification-variable-${index}`} className="input" disabled={busy} maxLength={1024}
@@ -183,15 +203,18 @@ function TemplateTest({ template, canSend, onRecord }: {
       ) : null}
       {canSend ? (
         <>
-          <Field label={email ? "模拟邮箱地址" : "模拟收件号码"} htmlFor="notification-test-target"
-            hint={email ? "使用 SES 邮箱模拟器提供的地址。" : "使用 AWS 短信模拟器提供的测试号码。"} required>
+          <Field label={email ? "测试邮箱" : "测试手机号"} htmlFor="notification-test-target"
+            hint={email ? "仅支持预发布部署白名单中的测试邮箱。试发会提交真实邮件。" : "仅支持预发布部署白名单中的中国大陆测试号码（11 位，可加 +86）。试发会到达真实手机。"} required>
             <input id="notification-test-target" className="input" type={email ? "email" : "tel"} required
-              disabled={busy} maxLength={email ? 254 : 16} value={target} onChange={(event) => setTarget(event.target.value)} />
+              aria-describedby="notification-test-target-hint" disabled={busy} maxLength={email ? 254 : 16}
+              value={target} onChange={(event) => setTarget(event.target.value)} />
           </Field>
-          <Button type="submit" loading={busy} disabled={!valuesReady || !target.trim() || blocked}>发起沙箱测试</Button>
+          <Button type="submit" loading={busy} disabled={!valuesReady || !recipient || blocked}>
+            {email ? "发送测试邮件" : "发送测试短信"}
+          </Button>
         </>
       ) : null}
-      <IntegrationError error={error} onRecord={onRecord} />
+      <IntegrationError error={error} onRecord={onRecord} smtpSend={email} />
       {result ? <ResultSummary result={result} /> : null}
     </form>
   );

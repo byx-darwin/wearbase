@@ -26,8 +26,9 @@ impl SqlStore {
     ) -> Result<ChannelConfig, ApiError> {
         let provider = i32::from(provider);
         let row = db::query!(
-            "SELECT credential_ref, revision FROM admin_integration_configs WHERE provider = \
-             {provider}"
+            "SELECT credential_ref, revision,
+             COALESCE(managed_storage_ciphertext, managed_smtp_ciphertext) AS managed_ciphertext \
+             FROM admin_integration_configs WHERE provider = {provider}"
         )
         .use_write_connection()
         .select_one()
@@ -39,6 +40,7 @@ impl SqlStore {
                 Ok(ChannelConfig {
                     credential_ref: row.try_get("credential_ref").map_err(unavailable)?,
                     revision: row.try_get("revision").map_err(unavailable)?,
+                    managed_ciphertext: row.try_get("managed_ciphertext").map_err(unavailable)?,
                 })
             },
         )
@@ -62,6 +64,7 @@ impl SqlStore {
     pub(crate) async fn set_integration_config(
         &self,
         change: IntegrationChange<'_>,
+        managed_ciphertext: Option<String>,
         auth: &WriteAuth<'_>,
         write: SensitiveWrite<'_>,
     ) -> Result<ChannelConfig, ApiError> {
@@ -74,11 +77,20 @@ impl SqlStore {
             self.consume_sensitive_write(StepUpTarget::IntegrationConfig(change), auth, write)
                 .await?;
             let provider = i32::from(change.provider);
+            let (storage, smtp) = if change.provider == IntegrationProvider::Smtp {
+                (None, managed_ciphertext.as_deref())
+            } else {
+                (managed_ciphertext.as_deref(), None)
+            };
             db::query!(
-                "INSERT INTO admin_integration_configs (provider, credential_ref, revision)
-                VALUES ({provider}, {change.credential_ref}, {revision}) ON CONFLICT (provider)
-                DO UPDATE SET credential_ref = EXCLUDED.credential_ref, revision = \
-                 EXCLUDED.revision"
+                "INSERT INTO admin_integration_configs
+                    (provider, credential_ref, revision, managed_storage_ciphertext, \
+                 managed_smtp_ciphertext)
+                VALUES ({provider}, {change.credential_ref}, {revision}, {storage}, {smtp})
+                ON CONFLICT (provider) DO UPDATE SET credential_ref = EXCLUDED.credential_ref,
+                    revision = EXCLUDED.revision,
+                    managed_storage_ciphertext = EXCLUDED.managed_storage_ciphertext,
+                    managed_smtp_ciphertext = EXCLUDED.managed_smtp_ciphertext"
             )
             .insert()
             .await
@@ -89,6 +101,7 @@ impl SqlStore {
             Ok(ChannelConfig {
                 credential_ref: change.credential_ref.to_owned(),
                 revision,
+                managed_ciphertext,
             })
         })
         .await
@@ -193,11 +206,13 @@ impl SqlStore {
                 .code();
             let provider = i32::from(record.provider);
             let status = record.status.code();
+            let sms_target = record.sms_target_ciphertext.as_deref();
             db::query!(
                 "INSERT INTO admin_integration_results
-              (id, provider, family, operation, status, target, occurred_at, credential_ref)
+              (id, provider, family, operation, status, target, occurred_at, credential_ref, \
+                 sms_target_ciphertext)
               VALUES ({record.id}, {provider}, {family}, {record.operation}, {status}, \
-                 {record.target}, {record.occurred_at}, {record.credential_ref})"
+                 {record.target}, {record.occurred_at}, {record.credential_ref}, {sms_target})"
             )
             .insert()
             .await
@@ -213,9 +228,10 @@ impl SqlStore {
         record: &TestResult,
     ) -> Result<(), ApiError> {
         let status = record.status.code();
+        let sms_target = record.sms_target_ciphertext.as_deref();
         db::query!(
             "UPDATE admin_integration_results SET status = {status}, reason = {record.reason}, \
-             message_id = {record.message_id}
+             message_id = {record.message_id}, sms_target_ciphertext = {sms_target}
             WHERE id = {record.id} AND status = 'PENDING'"
         )
         .update()
@@ -238,7 +254,7 @@ impl SqlStore {
             let family = family.code();
             let row = db::query!(
                 "SELECT id, provider, operation, status, target, reason, occurred_at, \
-                 credential_ref, message_id
+                 credential_ref, message_id, sms_target_ciphertext
                 FROM admin_integration_results WHERE id = {id} AND family = {family} AND \
                  occurred_at >= {cutoff}"
             )
@@ -321,5 +337,6 @@ fn result_row(row: &AnyRow) -> Result<TestResult, ApiError> {
         occurred_at: row.try_get("occurred_at").map_err(unavailable)?,
         credential_ref: row.try_get("credential_ref").map_err(unavailable)?,
         message_id: row.try_get("message_id").map_err(unavailable)?,
+        sms_target_ciphertext: row.try_get("sms_target_ciphertext").map_err(unavailable)?,
     })
 }

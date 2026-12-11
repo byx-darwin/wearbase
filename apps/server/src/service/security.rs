@@ -152,15 +152,20 @@ pub async fn verify_step_up(
             )?)
         }
         (None, None, Some(input)) => {
+            let connection = crate::domain::integration::ManagedConnection::from_inputs(
+                input.storage_connection.as_ref(),
+                input.smtp_connection.as_ref(),
+            )?;
             let change = crate::domain::integration::IntegrationChange::new(
                 input.provider,
                 &input.credential_ref,
                 input.expected_revision,
+                connection,
             )?;
+            let required = [change.action.permission()];
             require(principal, change.action.permission())?;
-            state
-                .integrations
-                .require_profile(change.provider, change.credential_ref)?;
+            let auth = write_auth(principal, session_token, &required);
+            super::integration::prepare_config_change(state, &auth, change, connection).await?;
             StepUpTarget::IntegrationConfig(change)
         }
         _ => return Err(invalid_field("operation", "exactly_one_required")),

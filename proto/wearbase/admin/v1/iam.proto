@@ -34,6 +34,9 @@ enum StepUpOperation {
   SET_COS_CONFIG = 4;
   SET_AWS_SMS_CONFIG = 5;
   SET_AMAZON_SES_CONFIG = 6;
+  SET_ALIYUN_SMS_CONFIG = 7;
+  SET_TENCENT_SMS_CONFIG = 8;
+  SET_SMTP_CONFIG = 9;
 }
 
 message ListStepUpPoliciesRequest {}

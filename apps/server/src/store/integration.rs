@@ -66,6 +66,7 @@ impl Store {
     pub(crate) async fn set_integration_config(
         &self,
         change: IntegrationChange<'_>,
+        managed_ciphertext: Option<String>,
         auth: &WriteAuth<'_>,
         write: SensitiveWrite<'_>,
     ) -> Result<ChannelConfig, ApiError> {
@@ -92,6 +93,7 @@ impl Store {
                 let config = ChannelConfig {
                     credential_ref: change.credential_ref.to_owned(),
                     revision,
+                    managed_ciphertext,
                 };
                 state
                     .integrations
@@ -102,7 +104,11 @@ impl Store {
                 }
                 Ok(config)
             }
-            Self::Sql(store) => store.set_integration_config(change, auth, write).await,
+            Self::Sql(store) => {
+                store
+                    .set_integration_config(change, managed_ciphertext, auth, write)
+                    .await
+            }
         }
     }
 

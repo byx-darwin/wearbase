@@ -227,7 +227,10 @@ const endpointNames = [...services.entries()]
 iamLines.push("export const ADMIN_ENDPOINTS = [", ...endpointNames.map((name) => `  "${name}",`), "] as const;", "");
 writeFileSync(path.join(outDir, "iam.ts"), `${iamLines.join("\n").trimEnd()}\n`);
 
-const integrationMessages = new Set(["IntegrationConfigChange"]);
+const integrationMessages = new Set([
+  "IntegrationConfigChange", "ManagedStorageConfig", "StorageConnectionInput", "StorageCredentials",
+  "ManagedSmtpConfig", "SmtpConnectionInput", "SmtpCredentials",
+]);
 for (const serviceName of ["StorageService", "NotificationService"]) {
   for (const rpc of services.get(serviceName)?.values() ?? []) {
     integrationMessages.add(rpc.request);

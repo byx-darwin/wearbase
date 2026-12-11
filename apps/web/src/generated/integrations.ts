@@ -8,6 +8,45 @@ export interface IntegrationConfigChange {
   provider: IntegrationProvider;
   credentialRef: string;
   expectedRevision: string;
+  storageConnection: StorageConnectionInput | undefined;
+  smtpConnection: SmtpConnectionInput | undefined;
+}
+
+export interface ManagedStorageConfig {
+  region: string;
+  bucket: string;
+  objectPrefix: string;
+}
+
+export interface StorageConnectionInput {
+  region: string;
+  bucket: string;
+  objectPrefix: string;
+  credentials: StorageCredentials | undefined;
+}
+
+export interface StorageCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken: string | undefined;
+}
+
+export interface ManagedSmtpConfig {
+  host: string;
+  port: number;
+  sender: string;
+  senderName: string | undefined;
+  allowedTestEmails: string[];
+}
+
+export interface SmtpConnectionInput {
+  settings: ManagedSmtpConfig;
+  credentials: SmtpCredentials | undefined;
+}
+
+export interface SmtpCredentials {
+  username: string;
+  password: string;
 }
 
 export interface GetIntegrationConfigRequest {
@@ -19,6 +58,10 @@ export interface IntegrationConfig {
   credentialRef: string | undefined;
   revision: string | undefined;
   credentialRefs: string[];
+  managedStorage: ManagedStorageConfig | undefined;
+  managedStorageAllowed: boolean;
+  managedSmtp: ManagedSmtpConfig | undefined;
+  managedSmtpAllowed: boolean;
 }
 
 export interface SetIntegrationConfigRequest {
@@ -26,6 +69,8 @@ export interface SetIntegrationConfigRequest {
   credentialRef: string;
   expectedRevision: string;
   stepUpToken: string | undefined;
+  storageConnection: StorageConnectionInput | undefined;
+  smtpConnection: SmtpConnectionInput | undefined;
 }
 
 export interface PutTestObjectRequest {
@@ -79,6 +124,7 @@ export interface IntegrationTemplate {
   html: string | undefined;
   variables: string[];
   revision: string | undefined;
+  providerTemplateId: string | undefined;
 }
 
 export interface PreviewNotificationRequest {

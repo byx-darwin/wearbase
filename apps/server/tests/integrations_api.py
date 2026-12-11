@@ -104,6 +104,127 @@ class IntegrationApiTest(unittest.TestCase):
         self.assertEqual(pb_api.first_str(pb_result, 6), result.get("failureReason"))
         return record
 
+    def test_should_save_and_use_console_storage_without_restarting(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        headers, secret, instant = self.bind_admin()
+        _, initial = self.post("StorageService/GetProviderConfig", {"provider": "OSS"}, headers)
+        self.assertTrue(initial.get("managedStorageAllowed"))
+        self.assertNotIn("managedStorage", initial)
+        draft = {
+            "provider": "OSS", "credentialRef": "console-managed", "expectedRevision": "0",
+            "storageConnection": {
+                "region": "cn-shenzhen", "bucket": "console-oss-test", "objectPrefix": "tests/",
+                "credentials": {
+                    "accessKeyId": "example_access_key",
+                    "secretAccessKey": "nonsecret_fixture_value",
+                    "sessionToken": "fixture-session-token",
+                },
+            },
+        }
+        _, error = self.post("StorageService/SetProviderConfig", draft, headers,
+                             http_status=403, business_code=40303)
+        self.assertIsNone(error)
+        grant = self.verify_write(draft, headers, secret, instant)
+        changed = {**draft, "storageConnection": {**draft["storageConnection"],
+                   "bucket": "changed-target-test"}, "stepUpToken": grant}
+        self.post("StorageService/SetProviderConfig", changed, headers,
+                  http_status=403, business_code=40303)
+        _, saved = self.post("StorageService/SetProviderConfig", {**draft, "stepUpToken": grant}, headers)
+        self.assertEqual(saved["credentialRef"], "console-managed")
+        self.assertEqual(saved["managedStorage"], {
+            "region": "cn-shenzhen", "bucket": "console-oss-test", "objectPrefix": "tests/",
+        })
+        self.assertNotIn("credentials", saved["managedStorage"])
+        self.assertNotIn("nonsecret_fixture_value", json.dumps(saved))
+
+        payload = {"provider": "OSS", "objectKey": "console-live"}
+        _, written = self.post("StorageService/PutTestObject", {**payload, "content": "Y29uc29sZQ=="}, headers)
+        _, read = self.post("StorageService/GetTestObject", payload, headers)
+        self.assertEqual((written["result"]["status"], read["result"]["status"]), ("SUCCEEDED", "SUCCEEDED"))
+        self.assertEqual(read["content"], "Y29uc29sZQ==")
+
+    def test_should_require_totp_to_save_console_smtp_without_returning_credentials(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        headers, secret, instant = self.bind_admin()
+        _, initial = self.post("NotificationService/GetChannelConfig", {"provider": "SMTP"}, headers)
+        self.assertTrue(initial.get("managedSmtpAllowed"))
+        draft = {
+            "provider": "SMTP", "credentialRef": "console-managed", "expectedRevision": "0",
+            "smtpConnection": {
+                "settings": {"host": "smtp.example.test", "port": 465,
+                             "sender": "mailer@example.test", "allowedTestEmails": ["success@smtp.example.test"]},
+                "credentials": {"username": "smtp-fixture-user", "password": "smtp-fixture-password"},
+            },
+        }
+        save = "NotificationService/SetChannelConfig"
+        self.post(save, {**draft, "smtpConnection": {"settings": draft["smtpConnection"]["settings"]}},
+                  headers, http_status=400, business_code=40001)
+        self.post(save, draft, headers, http_status=403, business_code=40303)
+        grant = self.verify_write(draft, headers, secret, instant)
+        altered = {**draft["smtpConnection"], "credentials": {"username": "different", "password": "different"}}
+        self.post(save, {**draft, "smtpConnection": altered, "stepUpToken": grant},
+                  headers, http_status=403, business_code=40303)
+        _, saved = self.post(save, {**draft, "stepUpToken": grant}, headers)
+        self.assertEqual(saved["managedSmtp"], draft["smtpConnection"]["settings"])
+        self.assertNotIn("smtp-fixture-user", json.dumps(saved))
+        self.assertNotIn("smtp-fixture-password", json.dumps(saved))
+
+    def test_should_distinguish_smtp_acceptance_from_mail_delivery(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        headers, secret, instant = self.bind_admin()
+        provider = "SMTP"
+        _, cfg = self.post("NotificationService/GetChannelConfig", {"provider": provider}, headers)
+        self.assertIn("fixture", cfg["credentialRefs"])
+        config = {"provider": provider, "credentialRef": "fixture", "expectedRevision": "0"}
+        self.post("NotificationService/SetChannelConfig", config, headers,
+                  http_status=403, business_code=40303)
+        grant = self.verify_write(config, headers, secret, instant)
+        self.post("NotificationService/SetChannelConfig", {**config, "stepUpToken": grant}, headers)
+        self.save_template(provider, "smtp-preview", headers,
+                           subject="Hello {{name}}", text="Hello {{name}}", html="<p>Hello {{name}}</p>",
+                           variables=["name"])
+        request = {"provider": provider, "templateId": "smtp-preview", "variables": {"name": "WearBase"}}
+        self.post("NotificationService/SendTest", {**request, "target": "outside@example.invalid"}, headers,
+                  http_status=400, business_code=40001)
+        for target, expected in (("success@smtp.example.test", "ACCEPTED"),
+                                 ("reject@smtp.example.test", "FAILED")):
+            with self.subTest(target=target):
+                _, submitted = self.post("NotificationService/SendTest", {**request, "target": target}, headers)
+                self.assertEqual(submitted["status"], expected)
+                _, result = self.post("NotificationService/GetResult", {"recordId": submitted["recordId"]}, headers)
+                self.assertEqual(result["status"], expected)
+                self.assertNotIn(target, json.dumps(result))
+        _, error = self.post("NotificationService/SendTest", {**request, "target": "ambiguous@smtp.example.test"},
+                             headers, http_status=503, business_code=50301)
+        _, ambiguous = self.post("NotificationService/GetResult", {"recordId": error["integrationRecordId"]}, headers)
+        self.assertEqual(ambiguous["status"], "PENDING")
+
+    def test_should_limit_domestic_sms_to_designated_test_numbers(self):
+        self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
+        headers, secret, instant = self.bind_admin()
+        for provider, cloud_template in (("ALIYUN_SMS", "SMS_123456"), ("TENCENT_SMS", "123456")):
+            with self.subTest(provider=provider):
+                _, cfg = self.post("NotificationService/GetChannelConfig", {"provider": provider}, headers)
+                self.assertIn("fixture", cfg["credentialRefs"])
+                draft = {"provider": provider, "credentialRef": "fixture", "expectedRevision": "0"}
+                grant = self.verify_write(draft, headers, secret, instant)
+                self.post("NotificationService/SetChannelConfig", {**draft, "stepUpToken": grant}, headers)
+                instant += 30
+                _, template = self.post("NotificationService/SaveTemplate", {
+                    "expectedRevision": "0",
+                    "template": {"provider": provider, "templateId": "verify", "providerTemplateId": cloud_template,
+                                 "text": "验证码 {{code}}", "variables": ["code"]},
+                }, headers)
+                self.assertEqual(template["providerTemplateId"], cloud_template)
+                send = {"provider": provider, "templateId": "verify", "variables": {"code": "123456"}}
+                self.post("NotificationService/SendTest", {**send, "target": "+8613700000000"}, headers,
+                          http_status=400, business_code=40001)
+                _, submitted = self.post("NotificationService/SendTest", {**send, "target": "+8613800000000"}, headers)
+                self.assertEqual(submitted["status"], "PENDING")
+                _, final = self.post("NotificationService/GetResult", {"recordId": submitted["recordId"]}, headers)
+                self.assertEqual(final["status"], "SUCCEEDED")
+                self.assertNotIn("13800000000", json.dumps(final))
+
     def test_should_configure_render_and_verify_both_provider_simulators(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
         headers, secret, instant = self.bind_admin()

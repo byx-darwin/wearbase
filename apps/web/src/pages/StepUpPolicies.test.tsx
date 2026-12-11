@@ -48,6 +48,23 @@ describe("Step-up policies", () => {
     expect(save).toHaveBeenCalledWith({ operation: "ASSIGN_ROLE", expectedRevision: "1", required: false, ttlSeconds: 120 });
   });
 
+  it("should show active domestic SMS and SMTP operations while accepting legacy policies", async () => {
+    const operations = ["SET_OSS_CONFIG", "SET_COS_CONFIG", "SET_AWS_SMS_CONFIG", "SET_AMAZON_SES_CONFIG",
+      "SET_ALIYUN_SMS_CONFIG", "SET_TENCENT_SMS_CONFIG", "SET_SMTP_CONFIG"];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (!String(url).endsWith("/ListStepUpPolicies")) return new Response(null, { status: 401 });
+      return Response.json({ code: 200, msg: "ok", data: {
+        items: [assign, permissions, ...operations.map((operation) => ({ ...assign, operation }))],
+      } });
+    });
+    openPolicies();
+    expect(await screen.findByRole("form", { name: "保存阿里云短信配置" })).toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "保存腾讯云短信配置" })).toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "保存 SMTP 邮件配置" })).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "保存 AWS 短信配置" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "保存 Amazon SES 邮件配置" })).not.toBeInTheDocument();
+  });
+
   it("should clear the restricted policy screen after save is refused", async () => {
     vi.spyOn(api, "listStepUpPolicies").mockResolvedValue({ items: [assign, permissions] });
     vi.spyOn(api, "setStepUpPolicy").mockRejectedValue(new ApiError(403, 40302, "permission_denied"));

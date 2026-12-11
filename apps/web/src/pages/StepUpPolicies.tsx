@@ -14,13 +14,17 @@ import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { ForbiddenPage } from "./errors/ForbiddenPage";
 
-const names: Record<Exclude<StepUpOperation, "STEP_UP_OPERATION_UNSPECIFIED">, string> = {
+const names: Record<StepUpOperation, string | null> = {
+  STEP_UP_OPERATION_UNSPECIFIED: null,
+  SET_AWS_SMS_CONFIG: null,
+  SET_AMAZON_SES_CONFIG: null,
   ASSIGN_ROLE: "分配用户角色",
   SET_ROLE_PERMISSIONS: "修改角色权限",
   SET_OSS_CONFIG: "保存 OSS 配置",
   SET_COS_CONFIG: "保存 COS 配置",
-  SET_AWS_SMS_CONFIG: "保存 AWS 短信配置",
-  SET_AMAZON_SES_CONFIG: "保存 Amazon SES 邮件配置",
+  SET_ALIYUN_SMS_CONFIG: "保存阿里云短信配置",
+  SET_TENCENT_SMS_CONFIG: "保存腾讯云短信配置",
+  SET_SMTP_CONFIG: "保存 SMTP 邮件配置",
 };
 
 interface PolicyDraft {
@@ -155,10 +159,11 @@ export function StepUpPolicies() {
       <RateLimitAlert />
       {notice ? <Alert kind="success">{notice}</Alert> : null}
       <ListState loading={query.isLoading} error={query.data ? null : query.error} onRetry={() => void read()}>
-        {query.data?.items.map((item) => item.operation === "STEP_UP_OPERATION_UNSPECIFIED" ? null : (
-          <PolicyForm key={item.operation} policy={item}
-            name={names[item.operation]} onSave={save} onRead={read} onForbidden={handleForbidden} />
-        ))}
+        {query.data?.items.map((item) => {
+          const name = names[item.operation];
+          return name ? <PolicyForm key={item.operation} policy={item}
+            name={name} onSave={save} onRead={read} onForbidden={handleForbidden} /> : null;
+        })}
       </ListState>
     </>
   );

@@ -75,9 +75,6 @@ pub(crate) fn configure_with_runtime(
             if persistent_store {
                 schedule.command("audit:prune").daily();
                 schedule.command("integration-results:prune").daily();
-                schedule
-                    .command("integration-notifications:reconcile")
-                    .every_minute();
             }
         })
         .with_commands(|commands, _| {

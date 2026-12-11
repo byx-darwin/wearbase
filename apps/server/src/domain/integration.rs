@@ -5,10 +5,16 @@ use std::{
     sync::LazyLock,
 };
 
+use prost::Message;
 use regex::Regex;
+use secrecy::zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
 
 use super::{ApiError, BusinessCode, FieldError, Permission, step_up::StepUpAction};
-use crate::proto::admin::v1::{IntegrationProvider, IntegrationTemplate, NotificationPreview};
+use crate::proto::admin::v1::{
+    IntegrationProvider, IntegrationTemplate, NotificationPreview, SmtpConnectionInput,
+    StorageConnectionInput,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntegrationFamily {
@@ -59,9 +65,15 @@ impl IntegrationProvider {
     pub(crate) fn family(self) -> Option<IntegrationFamily> {
         match self {
             Self::Oss | Self::Cos => Some(IntegrationFamily::Storage),
-            Self::AwsSms | Self::AmazonSes => Some(IntegrationFamily::Notification),
+            Self::AwsSms | Self::AmazonSes | Self::AliyunSms | Self::TencentSms | Self::Smtp => {
+                Some(IntegrationFamily::Notification)
+            }
             Self::Unspecified => None,
         }
+    }
+
+    pub(crate) fn is_domestic_sms(self) -> bool {
+        matches!(self, Self::AliyunSms | Self::TencentSms)
     }
 
     pub(crate) fn step_up(self) -> Option<StepUpAction> {
@@ -70,6 +82,9 @@ impl IntegrationProvider {
             Self::Cos => Some(StepUpAction::SetCosConfig),
             Self::AwsSms => Some(StepUpAction::SetAwsSmsConfig),
             Self::AmazonSes => Some(StepUpAction::SetAmazonSesConfig),
+            Self::AliyunSms => Some(StepUpAction::SetAliyunSmsConfig),
+            Self::TencentSms => Some(StepUpAction::SetTencentSmsConfig),
+            Self::Smtp => Some(StepUpAction::SetSmtpConfig),
             Self::Unspecified => None,
         }
     }
@@ -81,10 +96,43 @@ pub(crate) struct IntegrationChange<'a> {
     pub(crate) action: StepUpAction,
     pub(crate) credential_ref: &'a str,
     pub(crate) revision: i64,
+    pub(crate) connection_digest: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ManagedConnection<'a> {
+    Storage(&'a StorageConnectionInput),
+    Smtp(&'a SmtpConnectionInput),
+}
+
+impl<'a> ManagedConnection<'a> {
+    pub(crate) fn from_inputs(
+        storage: Option<&'a StorageConnectionInput>,
+        smtp: Option<&'a SmtpConnectionInput>,
+    ) -> Result<Option<Self>, ApiError> {
+        match (storage, smtp) {
+            (None, None) => Ok(None),
+            (Some(input), None) => Ok(Some(Self::Storage(input))),
+            (None, Some(input)) => Ok(Some(Self::Smtp(input))),
+            (Some(_), Some(_)) => Err(invalid("smtpConnection", "conflicting_connection")),
+        }
+    }
+
+    pub(crate) fn has_credentials(self) -> bool {
+        match self {
+            Self::Storage(input) => input.credentials.is_some(),
+            Self::Smtp(input) => input.credentials.is_some(),
+        }
+    }
 }
 
 impl<'a> IntegrationChange<'a> {
-    pub(crate) fn new(raw: i32, credential_ref: &'a str, revision: i64) -> Result<Self, ApiError> {
+    pub(crate) fn new(
+        raw: i32,
+        credential_ref: &'a str,
+        revision: i64,
+        connection: Option<ManagedConnection<'_>>,
+    ) -> Result<Self, ApiError> {
         let provider =
             IntegrationProvider::try_from(raw).map_err(|_| invalid("provider", "invalid"))?;
         let action = provider
@@ -101,6 +149,13 @@ impl<'a> IntegrationChange<'a> {
             action,
             credential_ref,
             revision,
+            connection_digest: connection.map(|input| {
+                let encoded = Zeroizing::new(match input {
+                    ManagedConnection::Storage(input) => input.encode_to_vec(),
+                    ManagedConnection::Smtp(input) => input.encode_to_vec(),
+                });
+                Sha256::digest(encoded.as_slice()).into()
+            }),
         })
     }
 
@@ -116,11 +171,13 @@ impl<'a> IntegrationChange<'a> {
 pub(crate) struct ChannelConfig {
     pub(crate) credential_ref: String,
     pub(crate) revision: i64,
+    pub(crate) managed_ciphertext: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResultStatus {
     Pending,
+    Accepted,
     Succeeded,
     Failed,
 }
@@ -129,6 +186,7 @@ impl ResultStatus {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Pending => "PENDING",
+            Self::Accepted => "ACCEPTED",
             Self::Succeeded => "SUCCEEDED",
             Self::Failed => "FAILED",
         }
@@ -137,6 +195,7 @@ impl ResultStatus {
     pub(crate) fn from_code(value: &str) -> Result<Self, ApiError> {
         match value {
             "PENDING" => Ok(Self::Pending),
+            "ACCEPTED" => Ok(Self::Accepted),
             "SUCCEEDED" => Ok(Self::Succeeded),
             "FAILED" => Ok(Self::Failed),
             _ => Err(ApiError::new(BusinessCode::ServiceUnavailable)),
@@ -155,6 +214,7 @@ pub(crate) struct TestResult {
     pub(crate) occurred_at: i64,
     pub(crate) credential_ref: String,
     pub(crate) message_id: Option<String>,
+    pub(crate) sms_target_ciphertext: Option<String>,
 }
 
 pub(crate) fn invalid(field: &'static str, reason: &'static str) -> ApiError {
@@ -189,13 +249,15 @@ pub(crate) fn validate_template(template: &IntegrationTemplate) -> Result<(), Ap
     }
     match provider {
         IntegrationProvider::AwsSms
+        | IntegrationProvider::AliyunSms
+        | IntegrationProvider::TencentSms
             if template.subject.is_some()
                 || template.html.is_some()
                 || template.text.as_ref().is_none_or(String::is_empty) =>
         {
             return Err(invalid("text", "sms_text_required"));
         }
-        IntegrationProvider::AmazonSes
+        IntegrationProvider::AmazonSes | IntegrationProvider::Smtp
             if template
                 .subject
                 .as_ref()
@@ -207,6 +269,9 @@ pub(crate) fn validate_template(template: &IntegrationTemplate) -> Result<(), Ap
         }
         _ => {}
     }
+    if !valid_provider_template_id(provider, template.provider_template_id.as_deref()) {
+        return Err(invalid("providerTemplateId", "invalid_for_channel"));
+    }
     validate_variable_declarations(&template.variables)?;
     let variables: HashMap<String, String> = template
         .variables
@@ -214,6 +279,19 @@ pub(crate) fn validate_template(template: &IntegrationTemplate) -> Result<(), Ap
         .map(|key| (key.clone(), String::new()))
         .collect();
     render_content(template, &variables).map(|_| ())
+}
+
+fn valid_provider_template_id(provider: IntegrationProvider, id: Option<&str>) -> bool {
+    let digits = |value: &str| {
+        (1..=24).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    match provider {
+        IntegrationProvider::AliyunSms => id
+            .and_then(|value| value.strip_prefix("SMS_"))
+            .is_some_and(digits),
+        IntegrationProvider::TencentSms => id.is_some_and(digits),
+        _ => id.is_none(),
+    }
 }
 
 fn validate_variable_declarations(names: &[String]) -> Result<(), ApiError> {
@@ -247,7 +325,9 @@ fn render_content(
     template: &IntegrationTemplate,
     values: &HashMap<String, String>,
 ) -> Result<NotificationPreview, ApiError> {
-    let text_limit = if template.provider == i32::from(IntegrationProvider::AwsSms) {
+    let text_limit = if IntegrationProvider::try_from(template.provider)
+        .is_ok_and(|provider| provider == IntegrationProvider::AwsSms || provider.is_domestic_sms())
+    {
         1600
     } else {
         16_384

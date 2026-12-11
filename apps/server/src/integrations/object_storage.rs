@@ -16,6 +16,7 @@ use super::http_client;
 
 /// Maximum size of one test object, for both uploads and downloads.
 pub(crate) const MAX_OBJECT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_PREFIX_BYTES: usize = 512;
 const MAX_KEY_BYTES: usize = 850;
 
 type RequestHeaders<'a> = BTreeMap<&'static str, Cow<'a, str>>;
@@ -55,9 +56,29 @@ pub(crate) enum ObjectError {
     TooLarge,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ObjectField {
+    Region,
+    Bucket,
+    Prefix,
+    AccessKeyId,
+    SecretAccessKey,
+    SessionToken,
+}
+
 impl ObjectSpace<'_> {
-    /// Validates the deployment profile before signing a request.
+    /// Validates the profile before signing a request.
     pub(crate) fn validate(&self) -> Result<(), ObjectError> {
+        if self.invalid_field().is_some() {
+            return Err(ObjectError::InvalidTarget);
+        }
+        Ok(())
+    }
+
+    pub(super) fn invalid_field(&self) -> Option<ObjectField> {
+        if !dns_label(self.region, 3, 32) {
+            return Some(ObjectField::Region);
+        }
         let bucket_valid = match self.vendor {
             ObjectVendor::Oss => dns_label(self.bucket, 3, 63),
             ObjectVendor::Cos => self.bucket.rsplit_once('-').is_some_and(|(name, app_id)| {
@@ -66,28 +87,38 @@ impl ObjectSpace<'_> {
                     && app_id.bytes().all(|byte| byte.is_ascii_digit())
             }),
         };
-        let token_valid = self.session_token.is_none_or(|token| {
-            !token.is_empty()
-                && token.len() <= 8_192
-                && token.bytes().all(|byte| byte.is_ascii_graphic())
-        });
-        if !bucket_valid
-            || !dns_label(self.region, 3, 32)
-            || !relative_path(self.prefix())
-            || self.prefix.len() >= MAX_KEY_BYTES
-            || self.access_key_id.is_empty()
+        if !bucket_valid {
+            return Some(ObjectField::Bucket);
+        }
+        if !relative_path(self.prefix()) || self.prefix.len() > MAX_PREFIX_BYTES {
+            return Some(ObjectField::Prefix);
+        }
+        if self.access_key_id.is_empty()
             || self.access_key_id.len() > 128
             || !self
                 .access_key_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            || self.secret_access_key.is_empty()
-            || self.secret_access_key.len() > 256
-            || !token_valid
         {
-            return Err(ObjectError::InvalidTarget);
+            return Some(ObjectField::AccessKeyId);
         }
-        Ok(())
+        if self.secret_access_key.is_empty()
+            || self.secret_access_key.len() > 256
+            || !self
+                .secret_access_key
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+        {
+            return Some(ObjectField::SecretAccessKey);
+        }
+        if self.session_token.is_some_and(|token| {
+            token.is_empty()
+                || token.len() > 8_192
+                || !token.bytes().all(|byte| byte.is_ascii_graphic())
+        }) {
+            return Some(ObjectField::SessionToken);
+        }
+        None
     }
 
     /// Checks that the caller supplied only a relative key in the test prefix.

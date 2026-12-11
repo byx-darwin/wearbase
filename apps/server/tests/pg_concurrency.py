@@ -23,7 +23,9 @@ then the HTTP/PB parity scenarios against the same candidate binary:
 * the same 40901/40902/50301 scenarios driven through both the HTTP/JSON and
   the protobuf entry points, checking the full diff (40901), the absence of
   confirmation details (40902/50301), and that business data, revisions, and
-  pending confirmations were not changed by the failed write.
+  pending confirmations were not changed by the failed write;
+* console-managed OSS and COS writes bound to TOTP grants across transports,
+  encrypted PostgreSQL persistence, and mock cloud operations after restart.
 
 Environment:
     WEARBASE_TEST_PG_ADMIN_URL  admin connection to an empty maintenance DB
@@ -659,6 +661,27 @@ def verify_step_up_request(operation, code, headers=None, *, pb=False):
                       message([tag_bytes(1, code.encode()), tag_bytes(2, target)]), headers)
 
 
+def pb_managed_storage_draft(draft, provider, connection_field):
+    connection = draft["storageConnection"]
+    credentials = connection["credentials"]
+    connection_wire = message([
+        tag_bytes(1, connection["region"].encode()),
+        tag_bytes(2, connection["bucket"].encode()),
+        tag_bytes(3, connection["objectPrefix"].encode()),
+        tag_bytes(4, message([
+            tag_bytes(1, credentials["accessKeyId"].encode()),
+            tag_bytes(2, credentials["secretAccessKey"].encode()),
+            tag_bytes(3, credentials["sessionToken"].encode()),
+        ])),
+    ])
+    return message([
+        tag_varint(1, provider),
+        tag_bytes(2, draft["credentialRef"].encode()),
+        tag_varint(3, int(draft["expectedRevision"])),
+        tag_bytes(connection_field, connection_wire),
+    ])
+
+
 def cookies_of(response):
     jar = SimpleCookie()
     for header, value in response.getheaders():
@@ -911,8 +934,10 @@ class PgBootstrapTest(unittest.TestCase):
         self.assertEqual(fetch(self.database.dsn,
             "SELECT operation || ':' || required || ':' || ttl_seconds "
             "FROM admin_step_up_policies ORDER BY operation;"),
-            "ASSIGN_ROLE:true:120\nSET_AMAZON_SES_CONFIG:true:120\nSET_AWS_SMS_CONFIG:true:120\n"
-            "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120")
+            "ASSIGN_ROLE:true:120\nSET_ALIYUN_SMS_CONFIG:true:120\nSET_AMAZON_SES_CONFIG:true:120\n"
+            "SET_AWS_SMS_CONFIG:true:120\n"
+            "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120\n"
+            "SET_SMTP_CONFIG:true:120\nSET_TENCENT_SMS_CONFIG:true:120")
         self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "5")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
@@ -1111,6 +1136,251 @@ class PgAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.database.verify_target()
         seed(self.database)
+
+    def test_should_persist_smtp_relay_acceptance_separately(self):
+        overrides = {
+            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
+            "WEARBASE_INTEGRATION_FIXTURES": "true",
+        }
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+
+        def rpc(method, fields, status=200):
+            response, raw = http_request("POST", f"/api/admin/v1/NotificationService/{method}", fields, address=address)
+            self.assertEqual(response.status, status, method)
+            self.assertNotIn("smtp-db-fixture", raw.decode())
+            return envelope(raw).get("data")
+
+        settings = {
+            "host": "smtp.example.test", "port": 465, "sender": "mailer@example.test",
+            "allowedTestEmails": ["success@smtp.example.test"],
+        }
+        draft = {"provider": "SMTP", "credentialRef": "console-managed", "expectedRevision": "0"}
+        replacement = {"settings": settings, "credentials": {
+            "username": "smtp-db-fixture-user", "password": "smtp-db-fixture-password",
+        }}
+        config = rpc("SetChannelConfig", {**draft, "smtpConnection": replacement})
+        self.assertEqual(config["managedSmtp"], settings)
+        where = " FROM admin_integration_configs WHERE provider = 7"
+        sealed = fetch(self.database.dsn, "SELECT managed_smtp_ciphertext" + where)
+        self.assertTrue(sealed)
+        self.assertNotIn("smtp-db-fixture", sealed)
+
+        self.stop_quota_process(process)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+        config = rpc("GetChannelConfig", {"provider": "SMTP"})
+        self.assertEqual(config["managedSmtp"], settings)
+
+        draft["expectedRevision"] = "1"
+        rpc("SetChannelConfig", {**draft, "smtpConnection": {
+            "settings": {**settings, "port": 2465},
+        }}, 400)
+        pb_settings = b"".join((
+            tag_bytes(1, settings["host"].encode()), tag_varint(2, settings["port"]),
+            tag_bytes(3, settings["sender"].encode()), tag_bytes(4, b"WearBase"),
+            tag_bytes(5, settings["allowedTestEmails"][0].encode()),
+        ))
+        response, body = pb_request("/pb/admin/v1/NotificationService/SetChannelConfig",
+                                    tag_varint(1, 7) + tag_bytes(2, b"console-managed") + tag_varint(3, 1)
+                                    + tag_bytes(6, tag_bytes(1, pb_settings)), address=address)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(first_varint(parse(body), 3), 2)
+        self.assertNotIn(b"smtp-db-fixture", body)
+        self.assertEqual(rpc("GetChannelConfig", {"provider": "SMTP"})["managedSmtp"]["senderName"], "WearBase")
+
+        rpc("SaveTemplate", {"expectedRevision": "0", "template": {
+            "provider": "SMTP", "templateId": "smtp-preview", "subject": "Hello {{name}}",
+            "text": "Hello {{name}}", "html": "<p>Hello {{name}}</p>", "variables": ["name"],
+        }})
+        target = "success@smtp.example.test"
+        rpc("SendTest", {"provider": "SMTP", "templateId": "smtp-preview",
+                         "variables": {"name": "WearBase"}, "target": "outside@example.test"}, 400)
+        result = rpc("SendTest", {"provider": "SMTP", "templateId": "smtp-preview",
+                                "variables": {"name": "WearBase"}, "target": target})
+        self.assertEqual(result["status"], "ACCEPTED")
+        self.assertNotIn(target, json.dumps(result))
+        record = sql_literal(result["recordId"])
+        self.assertEqual(fetch(self.database.dsn, f"SELECT status FROM admin_integration_results WHERE id = {record};"), "ACCEPTED")
+        response, body = pb_request("/pb/admin/v1/NotificationService/GetResult",
+                                    tag_bytes(1, result["recordId"].encode()), address=address)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(first_str(parse(body), 4), "ACCEPTED")
+        self.assertNotIn(target.encode(), body)
+
+    def test_should_clear_domestic_sms_number_after_final_receipt(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, WEARBASE_INTEGRATION_FIXTURES="true")
+        self.addCleanup(self.stop_quota_process, process)
+
+        def rpc(method, fields, expected=200):
+            response, raw = http_request("POST", f"/api/admin/v1/NotificationService/{method}", fields, address=address)
+            self.assertEqual(response.status, expected, method)
+            return envelope(raw)
+
+        for provider, template_id, number, terminal in (
+            ("ALIYUN_SMS", "SMS_123456", "13800000000", "SUCCEEDED"),
+            ("TENCENT_SMS", "123456", "+8613900000000", "FAILED"),
+        ):
+            with self.subTest(provider=provider):
+                rpc("SetChannelConfig", {"provider": provider, "credentialRef": "fixture", "expectedRevision": "0"})
+                rpc("SaveTemplate", {"expectedRevision": "0", "template": {
+                    "provider": provider, "templateId": "test", "providerTemplateId": template_id,
+                    "text": "验证码 {{code}}", "variables": ["code"],
+                }})
+                request = {"provider": provider, "templateId": "test", "variables": {"code": "123456"}}
+                blocked = rpc("SendTest", {**request, "target": "+8613700000000"}, 400)
+                self.assertEqual(blocked["code"], 40001)
+                result = rpc("SendTest", {**request, "target": number})["data"]
+                self.assertEqual(result["status"], "PENDING")
+                self.assertNotIn(number.removeprefix("+86"), json.dumps(result))
+                record = sql_literal(result["recordId"])
+                where = f" FROM admin_integration_results WHERE id = {record};"
+                self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NOT NULL)" + where), "t")
+                self.assertEqual(fetch(self.database.dsn, "SELECT (target LIKE '%" + number.removeprefix("+86") + "%')" + where), "f")
+                resolved = rpc("GetResult", {"recordId": result["recordId"]})["data"]
+                self.assertEqual(resolved["status"], terminal)
+                self.assertNotIn(number.removeprefix("+86"), json.dumps(resolved))
+                self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NULL)" + where), "t")
+
+    def test_should_persist_console_managed_storage_across_restart(self):
+        run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true "
+                 "WHERE operation IN ('SET_OSS_CONFIG', 'SET_COS_CONFIG');")
+        overrides = {
+            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
+            "WEARBASE_INTEGRATION_FIXTURES": "true",
+        }
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+        headers, secret = self._bind_step_up_admin(address)
+        instant = time.time()
+        json_base = "/api/admin/v1/"
+        pb_base = "/pb/admin/v1/"
+        set_config = "StorageService/SetProviderConfig"
+        get_config = "StorageService/GetProviderConfig"
+        providers = (
+            ("OSS", 1, "cn-shenzhen", "console-oss-test"),
+            ("COS", 2, "ap-beijing", "console-cos-test-1250000000"),
+        )
+        metadata = {}
+        credential_values = {}
+
+        def assert_hidden(raw):
+            self.assertFalse(any(value in raw for values in credential_values.values() for value in values),
+                             "response exposed credential material")
+
+        def rpc(method, payload, *, auth=None, status=200):
+            response, raw = http_request("POST", json_base + method, payload, auth, address=address)
+            assert_hidden(raw)
+            self.assertEqual(response.status, status, method)
+            return envelope(raw)
+
+        def pb_rpc(method, payload, *, auth=None):
+            response, raw = pb_request(pb_base + method, payload, auth, address=address)
+            assert_hidden(raw)
+            self.assertEqual(response.status, 200, method)
+            return parse(raw)
+
+        def assert_json_config(config, provider):
+            self.assertEqual(config["provider"], provider)
+            self.assertEqual(config["credentialRef"], "console-managed")
+            self.assertEqual(config["revision"], "1")
+            self.assertTrue(config["managedStorageAllowed"])
+            self.assertTrue(config["managedStorage"] == metadata[provider],
+                            f"{provider} returned unexpected managed metadata")
+
+        def assert_pb_config(fields, provider, wire_provider):
+            self.assertEqual(first_varint(fields, 1), wire_provider)
+            self.assertEqual(first_str(fields, 2), "console-managed")
+            self.assertEqual(first_varint(fields, 3), 1)
+            self.assertEqual(first_varint(fields, 6), 1)
+            public = sorted(parse(first_bytes(fields, 5) or b""))
+            self.assertTrue(public == [
+                (field, 2, metadata[provider][name].encode())
+                for field, name in ((1, "region"), (2, "bucket"), (3, "objectPrefix"))
+            ], f"{provider} returned unexpected PB metadata")
+
+        for provider, wire_provider, region, bucket in providers:
+            metadata[provider] = {"region": region, "bucket": bucket, "objectPrefix": "console-test/"}
+            credentials = {
+                "accessKeyId": secrets.token_hex(16),
+                "secretAccessKey": secrets.token_hex(24),
+                "sessionToken": secrets.token_hex(24),
+            }
+            credential_values[provider] = [value.encode() for value in credentials.values()]
+            draft = {"provider": provider, "credentialRef": "console-managed", "expectedRevision": "0",
+                     "storageConnection": {**metadata[provider], "credentials": credentials}}
+
+            rejected = rpc(set_config, draft, auth=headers, status=403)
+            self.assertEqual(rejected["code"], 40303)
+
+            if provider == "OSS":
+                code = totp_code(secret, instant)
+                verified = rpc("SecurityService/VerifyStepUp", {"integrationConfig": draft, "code": code}, auth=headers)
+                grant = verified["data"]["stepUpToken"]
+            else:
+                # Enrolment consumed the previous step and OSS consumed the current step.
+                code = totp_code(secret, instant + 30)
+                verified = pb_rpc("SecurityService/VerifyStepUp", message([
+                    tag_bytes(1, code.encode()),
+                    tag_bytes(4, pb_managed_storage_draft(draft, wire_provider, 4)),
+                ]), auth=headers)
+                grant = first_str(verified, 1)
+            self.assertTrue(grant)
+
+            altered_key = secrets.token_hex(24)
+            credential_values[provider].append(altered_key.encode())
+            altered = {**draft, "stepUpToken": grant, "storageConnection": {
+                **draft["storageConnection"], "credentials": {**credentials, "secretAccessKey": altered_key},
+            }}
+            rejected = rpc(set_config, altered, auth=headers, status=403)
+            self.assertEqual(rejected["code"], 40303)
+
+            if provider == "OSS":
+                payload = pb_managed_storage_draft(draft, wire_provider, 5) + tag_bytes(4, grant.encode())
+                assert_pb_config(pb_rpc(set_config, payload, auth=headers), provider, wire_provider)
+            else:
+                saved = rpc(set_config, {**draft, "stepUpToken": grant}, auth=headers)
+                assert_json_config(saved["data"], provider)
+
+            sealed = fetch(self.database.dsn, "SELECT managed_storage_ciphertext "
+                           f"FROM admin_integration_configs WHERE provider = {wire_provider};").encode()
+            self.assertTrue(sealed, f"{provider} is missing persisted ciphertext")
+            public_and_private = credential_values[provider] + [value.encode() for value in metadata[provider].values()]
+            self.assertFalse(any(value in sealed for value in public_and_private),
+                             f"{provider} stored plaintext connection data")
+            decoded = base64.b64decode(sealed, validate=True)
+            payload = json.loads(decoded)
+            self.assertTrue(payload.get("iv") and payload.get("value") and (payload.get("mac") or payload.get("tag")),
+                            f"{provider} is missing the authenticated Laravel payload")
+            ciphertext = base64.b64decode(payload["value"], validate=True)
+            self.assertFalse(any(value in decoded or value in ciphertext for value in public_and_private),
+                             f"{provider} stored connection data in base64 without encryption")
+
+        self.stop_quota_process(process)
+        process, address = start_server(self.database, directory.name, **overrides)
+        self.addCleanup(self.stop_quota_process, process)
+
+        object_contents = {provider: base64.b64encode(provider.encode()).decode() for provider, *_ in providers}
+        for provider, wire_provider, _, _ in providers:
+            config = rpc(get_config, {"provider": provider})
+            assert_json_config(config["data"], provider)
+            assert_pb_config(pb_rpc(get_config, tag_varint(1, wire_provider)), provider, wire_provider)
+
+            written = rpc("StorageService/PutTestObject", {
+                "provider": provider, "objectKey": "after-restart", "content": object_contents[provider],
+            })
+            self.assertEqual(written["data"]["result"]["status"], "SUCCEEDED")
+
+        for provider, _, _, _ in providers:
+            result = rpc("StorageService/GetTestObject", {"provider": provider, "objectKey": "after-restart"})["data"]
+            self.assertEqual(result["result"]["status"], "SUCCEEDED")
+            self.assertEqual(result["content"], object_contents[provider])
 
     def test_should_store_and_prune_integration_results_independently(self):
         overrides = {

@@ -24,8 +24,11 @@ enum IntegrationProvider {
   INTEGRATION_PROVIDER_UNSPECIFIED = 0;
   OSS = 1;
   COS = 2;
-  AWS_SMS = 3;
-  AMAZON_SES = 4;
+  AWS_SMS = 3; // Historical AWS simulator records.
+  AMAZON_SES = 4; // Historical SES results.
+  ALIYUN_SMS = 5;
+  TENCENT_SMS = 6;
+  SMTP = 7;
 }
 
 message GetIntegrationConfigRequest {
@@ -37,12 +40,59 @@ message IntegrationConfig {
   optional string credential_ref = 2;
   optional int64 revision = 3;
   repeated string credential_refs = 4;
+  optional ManagedStorageConfig managed_storage = 5;
+  bool managed_storage_allowed = 6;
+  optional ManagedSmtpConfig managed_smtp = 7;
+  bool managed_smtp_allowed = 8;
+}
+
+// Public metadata for a storage connection configured in the admin console.
+message ManagedStorageConfig {
+  string region = 1;
+  string bucket = 2;
+  string object_prefix = 3;
+}
+
+// Write-only credentials. An omitted pair retains existing managed credentials.
+message StorageCredentials {
+  string access_key_id = 1;
+  string secret_access_key = 2;
+  optional string session_token = 3;
+}
+
+message StorageConnectionInput {
+  string region = 1;
+  string bucket = 2;
+  string object_prefix = 3;
+  optional StorageCredentials credentials = 4;
+}
+
+// Connection settings visible to notification administrators.
+message ManagedSmtpConfig {
+  string host = 1;
+  uint32 port = 2;
+  string sender = 3;
+  optional string sender_name = 4;
+  repeated string allowed_test_emails = 5;
+}
+
+// Write-only pair. Omit it to retain previously saved credentials.
+message SmtpCredentials {
+  string username = 1;
+  string password = 2;
+}
+
+message SmtpConnectionInput {
+  ManagedSmtpConfig settings = 1;
+  optional SmtpCredentials credentials = 2;
 }
 
 message IntegrationConfigChange {
   IntegrationProvider provider = 1;
   string credential_ref = 2;
   int64 expected_revision = 3;
+  optional StorageConnectionInput storage_connection = 4;
+  optional SmtpConnectionInput smtp_connection = 5;
 }
 
 message SetIntegrationConfigRequest {
@@ -50,6 +100,8 @@ message SetIntegrationConfigRequest {
   string credential_ref = 2;
   int64 expected_revision = 3;
   optional string step_up_token = 4;
+  optional StorageConnectionInput storage_connection = 5;
+  optional SmtpConnectionInput smtp_connection = 6;
 }
 
 message PutTestObjectRequest {
@@ -90,6 +142,7 @@ message IntegrationTemplate {
   optional string html = 5;
   repeated string variables = 6;
   optional int64 revision = 7;
+  optional string provider_template_id = 8;
 }
 
 message ListNotificationTemplatesRequest {
