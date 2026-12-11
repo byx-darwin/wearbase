@@ -23,7 +23,6 @@ pub use enterprise::{
     DingtalkIdentityVerifier, EnterpriseProvider, FeishuIdentityVerifier, IdentityVerification,
     IdentityVerifier, MockEnterpriseProvider, NoopIdentityVerifier, WecomIdentityVerifier,
 };
-pub(crate) use ratelimit::Bucket;
 pub use ratelimit::RateLimiter;
 use serde::Serialize;
 pub use totp::{TotpSecret, TotpVerifier, VerifyOutcome};

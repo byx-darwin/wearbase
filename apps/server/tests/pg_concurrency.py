@@ -1889,11 +1889,14 @@ class PgAcceptanceTest(unittest.TestCase):
             "(token, public_id, user_id, permissions, csrf_token, expires_at) VALUES "
             "('sess-audit-viewer', 'public-audit-viewer', 'uA', 'user:read', 'csrf-audit-viewer', 4102444800);")
         viewer_headers = {"Cookie": "wb_session=sess-audit-viewer", "X-CSRF-Token": "csrf-audit-viewer"}
+        submitted_id = "client-pb-label"
         response, raw = pb_request("/pb/admin/v1/SecurityService/SetStepUpPolicy",
             message([tag_varint(1, 1), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)]),
-            viewer_headers)
+            {**viewer_headers, "X-Request-Id": submitted_id})
         self.assertEqual(response.status, 403, raw)
         denied_id = response.getheader("x-request-id")
+        self.assertTrue(denied_id)
+        self.assertNotEqual(denied_id, submitted_id)
         self.assertEqual(pb_business(raw)["code"], 40302)
 
         response, raw = pb_request(pb_audit_path, tag_bytes(1, successful_id.encode()))
@@ -1908,6 +1911,7 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.status, 200, raw)
         events = envelope(raw)["data"]["items"]
         self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["requestId"], denied_id)
         self.assertEqual(events[0]["businessCode"], 40302)
         self.assertEqual(events[0]["actorUserId"], "uA")
         self.assertEqual(set(events[0]), {

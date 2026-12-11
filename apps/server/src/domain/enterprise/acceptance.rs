@@ -357,7 +357,7 @@ async fn wearbase_server(
         clock,
     };
     let server = tokio::spawn(async move {
-        let result = volo_http::server::Server::new(LaravelService(app.into_router()))
+        let result = volo_http::server::Server::new(LaravelService(app::router(app)))
             .run(DefaultIncoming::from(listener))
             .await;
         assert!(result.is_ok());

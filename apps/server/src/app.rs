@@ -120,7 +120,18 @@ pub(crate) fn configure_with_runtime(
             state.integrations = Arc::clone(&integrations);
             app.instance(state);
         })
+        .with_middleware(|middleware, _| {
+            middleware.prepend(crate::http::errors::RenderApiErrors);
+        })
+        .with_errors(|errors, _| {
+            errors.respond(crate::http::errors::capture);
+        })
         .with_routing(routes::register))
+}
+
+/// Builds the listener router with the protocol error boundary and request IDs.
+pub fn router(app: Application) -> axum::Router {
+    crate::http::errors::wrap(app.into_router())
 }
 
 fn enterprise_verifier(env: &Env, config: &AppConfig) -> Arc<dyn IdentityVerifier> {

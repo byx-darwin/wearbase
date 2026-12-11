@@ -173,10 +173,11 @@ class PbApiTest(unittest.TestCase):
                 self.server.kill()
                 self.server.wait()
 
-    def request(self, method, route, body=b"", headers=None):
+    def request(self, method, route, body=b"", headers=None, *, chunked=False):
         connection = http.client.HTTPConnection(*self.address, timeout=8)
         self.addCleanup(connection.close)
-        connection.request(method, route, body=body, headers=headers or {})
+        payload = iter((body,)) if chunked else body
+        connection.request(method, route, body=payload, headers=headers or {})
         response = connection.getresponse()
         raw = response.read()
         return response, raw
@@ -215,6 +216,62 @@ class PbApiTest(unittest.TestCase):
         )
         self.assertEqual(response.status, 200)
         return parse(raw)
+
+    def assert_business_error(self, response, raw, http_status, rpc_code, code, msg):
+        self.assertEqual(response.status, http_status, raw[:160])
+        self.assertEqual(response.getheader("Content-Type"), "application/x-protobuf")
+        self.assertTrue(response.getheader("X-Request-Id"))
+        status = parse(raw)
+        self.assertEqual(first_varint(status, 1), rpc_code)
+        self.assertEqual(first_str(status, 2), msg)
+        details = str_fields(status, 3)
+        self.assertTrue(details, "google.rpc.Status must contain a WearBase error detail")
+        detail = parse(details[0])
+        self.assertEqual(first_str(detail, 1), "type.googleapis.com/wearbase.admin.v1.BusinessError")
+        business = parse(str_fields(detail, 2)[0])
+        self.assertEqual(first_varint(business, 1), code)
+        self.assertEqual(first_str(business, 2), msg)
+        return business
+
+    def test_should_return_pb_status_for_routing_errors(self):
+        self.start_server()
+        prefix = "/pb/admin/v1/AuthService/"
+        supplied = "client-routing-marker"
+        for method, route, http_status, rpc_code in (
+            ("POST", prefix + "NoSuchMethod", 404, 5),
+            ("GET", prefix + "StartLogin", 405, 12),
+        ):
+            with self.subTest(method=method, status=http_status):
+                response, raw = self.request(method, route, headers={"X-Request-Id": supplied})
+                self.assert_business_error(response, raw, http_status, rpc_code, 40401, "not_found")
+                if http_status == 405:
+                    self.assertEqual(response.getheader("Allow"), "POST")
+                self.assertNotEqual(response.getheader("X-Request-Id"), supplied)
+
+    def test_should_limit_pb_request_bodies_to_two_mib(self):
+        self.start_server()
+        route = "/pb/admin/v1/AuthService/StartLogin"
+        headers = {"Content-Type": "application/x-protobuf"}
+        purpose = tag_varint(1, 1)  # APPLY
+        body_limit = 2 * 1024 * 1024
+        # Unknown field 100 has a two-byte tag and a three-byte length at this size.
+        padding = bytes(body_limit - len(purpose) - 5)
+        body = purpose + tag_bytes(100, padding)
+        self.assertEqual(len(body), body_limit)
+        response, raw = self.request("POST", route, body, headers)
+        self.assertEqual(response.status, 200, raw[:160])
+
+        oversized = purpose + tag_bytes(100, padding + b"\x00")
+        expect_headers = {**headers, "Content-Length": str(len(oversized)), "Expect": "100-continue"}
+        for request_body, request_headers, chunked in (
+            (b"", expect_headers, False),
+            (oversized, headers, True),
+        ):
+            with self.subTest(chunked=chunked):
+                response, raw = self.request("POST", route, request_body, request_headers, chunked=chunked)
+                business = self.assert_business_error(response, raw, 413, 8, 40001, "invalid_field")
+                violations = [parse(field) for field in str_fields(business, 3)]
+                self.assertEqual([(first_str(v, 1), first_str(v, 2)) for v in violations], [("body", "too_large")])
 
     def test_pb_flow_success_and_errors(self):
         self.start_server()

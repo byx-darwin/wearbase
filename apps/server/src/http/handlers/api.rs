@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 pub use crate::routes::api::register;
 use crate::{
     domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
+    http::errors,
     proto::admin::v1,
     service::{self, AppState},
     store::SessionRecord,
@@ -47,11 +48,8 @@ fn success(data: Value) -> Response {
 )]
 fn error(err: ApiError) -> Response {
     let status = err.code().http_status();
-    let body = match err.data() {
-        Some(data) => json!({ "code": err.business_code(), "msg": err.msg(), "data": data }),
-        None => json!({ "code": err.business_code(), "msg": err.msg() }),
-    };
-    let mut response: Response = Json(body).into_response().with_status(status);
+    let mut response = errors::json(&err).into_response().with_status(status);
+    errors::mark_encoded(&mut response);
     if let Some(seconds) = err.retry_after_seconds() {
         response = response.with_header("retry-after", seconds.to_string());
     }
@@ -491,6 +489,9 @@ pub(crate) async fn list_permissions(app: Inject<AppState>, request: Request) ->
 }
 
 pub(crate) fn audit_request_id(request: &Request) -> String {
+    if let Some(id) = errors::server_request_id(request) {
+        return id.to_owned();
+    }
     if request.header("x-request-id").is_none()
         && let Some(id) = request.id()
     {

@@ -5144,7 +5144,16 @@ dependencies = [
  "volo",
  "volo-http",
  "wearbase-core",
+ "wearbase-server-support",
  "winapi-util",
+]
+
+[[package]]
+name = "wearbase-server-support"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
 ]
 
 [[package]]

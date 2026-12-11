@@ -17,6 +17,7 @@
 //! and must be protected in the same way (never exposed to scripts).
 
 use prost::Message;
+use wearbase_server_support::protobuf;
 
 use crate::{
     domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
@@ -269,7 +270,7 @@ async fn principal_for(
 
 /// Decodes a request message of type `M`, mapping failures to `invalid_field`.
 fn decode<M: Message + Default>(body: &[u8]) -> Result<M, ApiError> {
-    M::decode(body).map_err(|_| {
+    protobuf::decode_body(body).map_err(|_| {
         ApiError::invalid_field(vec![FieldError {
             field: "body",
             reason: "invalid_pb",

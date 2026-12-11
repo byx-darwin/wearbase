@@ -1,8 +1,11 @@
 //! Fixed-window request counters for in-process testing and shared Redis.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, num::NonZeroU64, sync::Mutex};
 
 use time::{Duration as TimeDuration, OffsetDateTime};
+use wearbase_server_support::rate_limit::{
+    Bucket as CounterBucket, CounterStore, Decision, LimitExceeded, Quotas, StoreUnavailable,
+};
 
 use crate::domain::{ApiError, BusinessCode};
 
@@ -16,10 +19,24 @@ pub struct RateLimitDecision {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Bucket<'a> {
-    pub(crate) namespace: &'a str,
-    pub(crate) max_requests: u64,
-    pub(crate) window: TimeDuration,
+struct Bucket<'a> {
+    namespace: &'a str,
+    max_requests: u64,
+    window: TimeDuration,
+}
+
+impl<'a> TryFrom<CounterBucket<'a>> for Bucket<'a> {
+    type Error = StoreUnavailable;
+
+    fn try_from(bucket: CounterBucket<'a>) -> Result<Self, Self::Error> {
+        let quota = bucket.quota();
+        let seconds = i64::try_from(quota.window_seconds().get()).map_err(|_| StoreUnavailable)?;
+        Ok(Self {
+            namespace: bucket.key(),
+            max_requests: quota.capacity(),
+            window: TimeDuration::seconds(seconds),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +57,7 @@ impl RateLimitScope {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct WindowWaits(u64, u64);
+struct WindowWaits(u64, u64);
 
 impl WindowWaits {
     fn single_decision(self) -> RateLimitDecision {
@@ -50,14 +67,15 @@ impl WindowWaits {
         }
     }
 
-    pub(crate) fn check(self) -> Result<(), ApiError> {
-        let scope = match (self.0 > 0, self.1 > 0) {
-            (false, false) => return Ok(()),
-            (true, false) => RateLimitScope::Endpoint,
-            (false, true) => RateLimitScope::Personal,
-            (true, true) => RateLimitScope::Both,
-        };
-        Err(ApiError::scoped_rate_limited(self.0.max(self.1), scope))
+    fn decision(self) -> Decision {
+        match (NonZeroU64::new(self.0), NonZeroU64::new(self.1)) {
+            (None, None) => Decision::Allowed,
+            (Some(wait), None) => Decision::Limited(LimitExceeded::Endpoint(wait)),
+            (None, Some(wait)) => Decision::Limited(LimitExceeded::Personal(wait)),
+            (Some(endpoint), Some(personal)) => {
+                Decision::Limited(LimitExceeded::Both { endpoint, personal })
+            }
+        }
     }
 }
 
@@ -304,14 +322,50 @@ impl RateLimiter {
 
     pub(crate) async fn check_buckets(
         &self,
-        endpoint: Bucket<'_>,
-        personal: Option<Bucket<'_>>,
+        endpoint: CounterBucket<'_>,
+        personal: Option<CounterBucket<'_>>,
         now: OffsetDateTime,
-    ) -> Result<WindowWaits, ApiError> {
-        match self {
-            Self::Memory(limiter) => Ok(limiter.check_buckets(endpoint, personal, now)),
-            Self::Redis(limiter) => limiter.check_buckets(endpoint, personal).await,
-        }
+    ) -> Result<(), ApiError> {
+        let quotas = Quotas::new(endpoint, personal)
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        let decision = WearBaseCounter { limiter: self, now }
+            .check_and_consume(quotas)
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        let Decision::Limited(limited) = decision else {
+            return Ok(());
+        };
+        let scope = match limited {
+            LimitExceeded::Endpoint(_) => RateLimitScope::Endpoint,
+            LimitExceeded::Personal(_) => RateLimitScope::Personal,
+            LimitExceeded::Both { .. } => RateLimitScope::Both,
+        };
+        Err(ApiError::scoped_rate_limited(
+            limited.retry_after().get(),
+            scope,
+        ))
+    }
+}
+
+/// Binds the call's clock to the process-local store. Redis uses its own shared clock.
+#[derive(Debug)]
+struct WearBaseCounter<'a> {
+    limiter: &'a RateLimiter,
+    now: OffsetDateTime,
+}
+
+impl CounterStore for WearBaseCounter<'_> {
+    async fn check_and_consume(&self, quotas: Quotas<'_>) -> Result<Decision, StoreUnavailable> {
+        let endpoint = Bucket::try_from(quotas.endpoint())?;
+        let personal = quotas.personal().map(Bucket::try_from).transpose()?;
+        let waits = match self.limiter {
+            RateLimiter::Memory(limiter) => limiter.check_buckets(endpoint, personal, self.now),
+            RateLimiter::Redis(limiter) => limiter
+                .check_buckets(endpoint, personal)
+                .await
+                .map_err(|_| StoreUnavailable)?,
+        };
+        Ok(waits.decision())
     }
 }
 
@@ -325,6 +379,7 @@ fn retry_after_from_duration(remaining: TimeDuration) -> u64 {
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
+    use wearbase_server_support::rate_limit::Quota;
 
     use super::*;
 
@@ -375,31 +430,45 @@ mod tests {
             namespace: "user:B",
             ..personal
         };
-        assert!(
+        assert_eq!(
             limiter
                 .check_buckets(endpoint, Some(personal), start)
-                .check()
-                .is_ok()
+                .decision(),
+            Decision::Allowed
         );
         let denied = limiter.check_buckets(endpoint, Some(personal), start);
         assert_eq!((denied.0, denied.1), (4, 9));
         let denied = limiter.check_buckets(endpoint, Some(second_user), start);
         assert_eq!((denied.0, denied.1), (4, 0));
-        assert!(
+        assert_eq!(
             limiter
                 .check_buckets(other, Some(second_user), start)
-                .check()
-                .is_ok()
+                .decision(),
+            Decision::Allowed
         );
         let denied =
             limiter.check_buckets(endpoint, Some(personal), start + TimeDuration::seconds(4));
         assert_eq!((denied.0, denied.1), (0, 5));
-        assert!(
+        assert_eq!(
             limiter
                 .check_buckets(endpoint, None, start + TimeDuration::seconds(4))
-                .check()
-                .is_ok()
+                .decision(),
+            Decision::Allowed
         );
+    }
+
+    #[tokio::test]
+    async fn test_should_reject_shared_bucket_keys_before_debiting() {
+        let limiter = RateLimiter::memory(1, TimeDuration::seconds(4));
+        let start = datetime!(2030-01-01 00:00:01 UTC);
+        let bucket = CounterBucket::new("shared", Quota::new(1, NonZeroU64::MIN));
+
+        let rejected = limiter.check_buckets(bucket, Some(bucket), start).await;
+        assert_eq!(
+            rejected.err().map(|error| error.code()),
+            Some(BusinessCode::ServiceUnavailable)
+        );
+        assert!(matches!(limiter.check("shared", start).await, Ok(result) if result.allowed));
     }
 
     #[tokio::test]
