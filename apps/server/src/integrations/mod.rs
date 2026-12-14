@@ -5,6 +5,7 @@ pub(crate) mod domestic_sms;
 mod http_client;
 mod managed_storage;
 pub(crate) mod object_storage;
+pub mod outbound_http;
 pub(crate) mod smtp;
 pub(crate) mod smtp_profiles;
 

@@ -29,3 +29,4 @@ pub mod store;
 mod volo_adapter;
 
 pub use http::handlers::{api, pb_http};
+pub use integrations::outbound_http;

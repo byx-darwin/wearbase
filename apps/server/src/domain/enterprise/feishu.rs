@@ -1,4 +1,5 @@
 use data_encoding::BASE64URL_NOPAD;
+use http::{HeaderValue, Method};
 use reqwest::{Client, StatusCode, Url};
 use rustls::{SupportedCipherSuite, crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256};
 use secrecy::{ExposeSecret, SecretString};
@@ -7,12 +8,19 @@ use time::OffsetDateTime;
 
 use super::{
     EnterpriseIdentity, EnterpriseProvider, IdentityVerification, IdentityVerifier,
-    ascii_identifier, enterprise_http_client, https_callback, read_provider_json,
+    MAX_PROVIDER_RESPONSE_BYTES, ascii_identifier, enterprise_http_client, https_callback,
+    read_provider_json,
 };
-use crate::domain::{ApiError, BusinessCode};
+use crate::{
+    domain::{ApiError, BusinessCode},
+    outbound_http::{
+        CallOptions, Client as OutboundClient, Operation, Retry, Upstream, UpstreamSettings,
+    },
+};
 
 const LOGIN_URL: &str = "https://accounts.feishu.cn/open-apis/authen/v1/authorize";
 const API_URL: &str = "https://open.feishu.cn/";
+const UPSTREAM: &str = "feishu";
 const USER_ID_SCOPE: &str = "contact:user.employee_id:readonly";
 
 /// Authorization for one Feishu custom application and enterprise tenant.
@@ -24,6 +32,8 @@ pub struct FeishuIdentityVerifier {
     callback: Url,
     api_url: Url,
     client: Client,
+    profile_client: OutboundClient,
+    profile_operation: Operation,
 }
 
 #[derive(Serialize)]
@@ -82,6 +92,22 @@ impl FeishuIdentityVerifier {
             callback: https_callback(callback_url)?,
             api_url: Url::parse(API_URL).ok()?,
             client: enterprise_http_client()?,
+            profile_client: OutboundClient::new([Upstream::new(
+                UPSTREAM,
+                API_URL,
+                profile_settings(),
+            )
+            .ok()?])
+            .ok()?,
+            profile_operation: Operation::new(
+                UPSTREAM,
+                "user_info",
+                Method::GET,
+                &["open-apis", "authen", "v1", "user_info"],
+            )
+            .ok()?
+            .retry(Retry::ReadOnly)
+            .allow_mislabeled_json_at(StatusCode::OK),
         })
     }
 
@@ -149,21 +175,21 @@ impl FeishuIdentityVerifier {
     }
 
     async fn resolve_profile(&self, token: &SecretString) -> Result<Option<Profile>, ApiError> {
-        let url = self
-            .api_url
-            .join("open-apis/authen/v1/user_info")
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
             .map_err(|_| unavailable())?;
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(token.expose_secret())
-            .send()
+        authorization.set_sensitive(true);
+        let profile: ProfileResponse = self
+            .profile_client
+            .send_json::<(), _>(
+                &self.profile_operation,
+                None,
+                CallOptions {
+                    authorization: Some(&authorization),
+                    ..CallOptions::default()
+                },
+            )
             .await
             .map_err(|_| unavailable())?;
-        if response.status() != StatusCode::OK {
-            return Err(unavailable());
-        }
-        let profile: ProfileResponse = read_provider_json(response).await?;
         match profile.code {
             0 => profile.data.map(Some).ok_or_else(unavailable),
             20005 | 20008 | 20021 | 20022 | 20023 => Ok(None),
@@ -278,6 +304,12 @@ fn sha256() -> Option<&'static dyn rustls::crypto::hash::Hash> {
         return None;
     };
     Some(suite.common.hash_provider)
+}
+
+fn profile_settings() -> UpstreamSettings {
+    UpstreamSettings::default()
+        .with_body_limits(MAX_PROVIDER_RESPONSE_BYTES, MAX_PROVIDER_RESPONSE_BYTES)
+        .with_total_timeout_ms(8_000)
 }
 
 fn unavailable() -> ApiError {

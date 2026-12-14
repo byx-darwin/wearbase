@@ -1,9 +1,16 @@
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Json, Router,
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, Uri},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -31,8 +38,14 @@ struct TokenRequest {
     code_verifier: String,
 }
 
+#[derive(Default)]
+struct Fixture {
+    codes: Mutex<HashSet<String>>,
+    retrying_profile_requests: AtomicUsize,
+}
+
 async fn token(
-    State(codes): State<std::sync::Arc<Mutex<HashSet<String>>>>,
+    State(fixture): State<Arc<Fixture>>,
     Json(request): Json<TokenRequest>,
 ) -> (StatusCode, Json<Value>) {
     assert_eq!(request.grant_type, "authorization_code");
@@ -61,11 +74,20 @@ async fn token(
     if actor == "bad-redirect" {
         return (StatusCode::BAD_REQUEST, Json(json!({"code": 20071})));
     }
-    if !codes.lock().await.insert(request.code.clone()) {
+    if !fixture.codes.lock().await.insert(request.code.clone()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"code": 20065})));
     }
     match actor {
-        "first-admin" | "employee" | "wrong-tenant" | "no-tenant" | "no-user-id" | "resigned"
+        "token-unavailable" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"code": 20050})),
+        ),
+        "long-token" => (
+            StatusCode::OK,
+            Json(json!({"code":0,"access_token":"a".repeat(4096),"token_type":"Bearer"})),
+        ),
+        "retry-profile" | "large-profile" | "accepted-profile" | "plain-profile"
+        | "first-admin" | "employee" | "wrong-tenant" | "no-tenant" | "no-user-id" | "resigned"
         | "custom-id" => (
             StatusCode::OK,
             Json(
@@ -76,14 +98,38 @@ async fn token(
     }
 }
 
-async fn profile(headers: HeaderMap) -> Json<Value> {
-    let actor = headers
+async fn profile(State(fixture): State<Arc<Fixture>>, uri: Uri, headers: HeaderMap) -> Response {
+    let token = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer fixture-token-"));
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let actor = token.and_then(|value| value.strip_prefix("fixture-token-"));
     let current = |user_id: &str| json!({"code":0,"data":{"tenant_key":TENANT,"user_id":user_id,"name":"飞书成员"}});
-    Json(match actor {
-        Some("first-admin") => current("first-admin"),
+    assert!(uri.query().is_none());
+    if actor == Some("retry-profile")
+        && fixture
+            .retrying_profile_requests
+            .fetch_add(1, Ordering::Relaxed)
+            == 0
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code": 0}))).into_response();
+    }
+    let status = if actor == Some("accepted-profile") {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    if actor == Some("plain-profile") {
+        return current("first-admin").to_string().into_response();
+    }
+    if token.is_some_and(|value| value.len() == 4096 && value.bytes().all(|byte| byte == b'a')) {
+        return Json(current("first-admin")).into_response();
+    }
+    (status, Json(match actor {
+        Some("first-admin" | "retry-profile" | "accepted-profile") => current("first-admin"),
+        Some("large-profile") => {
+            json!({"code":0,"data":{"tenant_key":TENANT,"user_id":"first-admin","name":"x".repeat(16 * 1024)}})
+        }
         Some("employee") => current("employee"),
         Some("custom-id") => current("alice+ops"),
         Some("wrong-tenant") => {
@@ -95,16 +141,17 @@ async fn profile(headers: HeaderMap) -> Json<Value> {
         }
         Some("resigned") => json!({"code":20021}),
         _ => json!({"code":20005}),
-    })
+    })).into_response()
 }
 
 async fn fixture() -> anyhow::Result<(FeishuIdentityVerifier, JoinHandle<()>)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    let address = listener.local_addr()?;
+    let url = Url::parse(&format!("http://{address}/"))?;
     let app = Router::new()
         .route("/open-apis/authen/v2/oauth/token", post(token))
         .route("/open-apis/authen/v1/user_info", get(profile))
-        .with_state(std::sync::Arc::new(Mutex::new(HashSet::new())));
+        .with_state(Arc::new(Fixture::default()));
     let server = tokio::spawn(async move {
         assert!(axum::serve(listener, app).await.is_ok());
     });
@@ -116,7 +163,88 @@ async fn fixture() -> anyhow::Result<(FeishuIdentityVerifier, JoinHandle<()>)> {
     )
     .ok_or_else(|| anyhow::anyhow!("invalid fixture configuration"))?;
     verifier.api_url = url;
+    verifier.profile_client =
+        OutboundClient::new([Upstream::fixture(UPSTREAM, address, profile_settings())?])?;
     Ok((verifier, server))
+}
+
+#[tokio::test]
+async fn test_should_retry_a_temporary_failure_in_the_feishu_profile_lookup() -> anyhow::Result<()>
+{
+    let (verifier, server) = fixture().await?;
+    let identity = verifier
+        .verify("retry-profile_1", NONCE, OffsetDateTime::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        identity.map(|user| user.subject).as_deref(),
+        Some("feishu:feishu-tenant:first-admin")
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_return_service_unavailable_for_a_non_200_feishu_profile() -> anyhow::Result<()>
+{
+    let (verifier, server) = fixture().await?;
+    let result = verifier
+        .verify("accepted-profile_1", NONCE, OffsetDateTime::UNIX_EPOCH)
+        .await;
+    assert!(matches!(result, Err(error) if error.code() == BusinessCode::ServiceUnavailable));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_decode_feishu_json_independent_of_its_response_content_type()
+-> anyhow::Result<()> {
+    let (verifier, server) = fixture().await?;
+    let identity = verifier
+        .verify("plain-profile_1", NONCE, OffsetDateTime::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        identity.map(|user| user.subject).as_deref(),
+        Some("feishu:feishu-tenant:first-admin")
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_forward_a_feishu_access_token_at_its_existing_length_limit()
+-> anyhow::Result<()> {
+    let (verifier, server) = fixture().await?;
+    let identity = verifier
+        .verify("long-token_1", NONCE, OffsetDateTime::UNIX_EPOCH)
+        .await?;
+    assert_eq!(
+        identity.map(|user| user.subject).as_deref(),
+        Some("feishu:feishu-tenant:first-admin")
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_reject_feishu_profiles_over_16_kib() -> anyhow::Result<()> {
+    let (verifier, server) = fixture().await?;
+    let result = verifier
+        .verify("large-profile_1", NONCE, OffsetDateTime::UNIX_EPOCH)
+        .await;
+    assert!(matches!(result, Err(error) if error.code() == BusinessCode::ServiceUnavailable));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_send_feishu_token_redemption_only_once() -> anyhow::Result<()> {
+    let (verifier, server) = fixture().await?;
+    let result = verifier
+        .verify("token-unavailable_1", NONCE, OffsetDateTime::UNIX_EPOCH)
+        .await;
+    assert!(matches!(result, Err(error) if error.code() == BusinessCode::ServiceUnavailable));
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]

@@ -50,6 +50,8 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 - 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
 - 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
 
+飞书登录通过 Volo 客户端向固定的飞书 HTTPS 地址发送用户资料 GET。资料查询最多尝试三次，含重试共用 8 秒期限，响应上限为 16 KiB。授权码兑换 POST 仍由原客户端单次发送，飞书业务错误继续由登录适配层解释。现有 `FEISHU_*` 配置即可启用飞书登录。 [飞书登录适配](../apps/server/src/domain/enterprise/feishu.rs) · [出站 HTTP 客户端](../apps/server/src/integrations/outbound_http/mod.rs)
+
 角色分配和角色权限变更默认要求 TOTP，差异预览由原有的业务确认配置管理。拥有 `security:policy:manage` 的会话可通过 `SecurityService.ListStepUpPolicies` 和 `SetStepUpPolicy` 读取和保存每项策略，默认有效期为 120 秒，可设为 30 至 600 秒。数据库迁移向内置管理员角色授予此权限并推进角色版本。内置管理员保留此权限，以便在分配策略管理角色后仍可管理策略。
 
 `SecurityService.VerifyStepUp` 校验已绑定的验证器，签发绑定会话、目标、变更内容、目标版本和策略版本的单次票据。两项 IAM 写入在同一个事务中复查当前权限和策略，并消费所需的票据及差异确认凭据。更新策略会使该操作的旧票据失效。登录和逐笔验证共用 TOTP 的已使用时间步。
