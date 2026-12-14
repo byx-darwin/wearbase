@@ -5,11 +5,21 @@ description: Use when working on protected Laravel routes, login and logout, ses
 
 # Authentication and authorization
 
+Start with the [client authentication plan](../../../docs/agents/authentication.md). Identify the caller, accepted credential, authorization scope and retry behavior. Only the admin Web session flow is current. Implement other client profiles when their integration is requested.
+
 Read `authentication.md`, `authorization.md`, and `session.md` from the [resolved Laravel documentation](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version).
+
+## WearBase admin v1
+
+- Follow the [JSON handler](../../../apps/server/src/http/handlers/api.rs) and [PB dispatch](../../../apps/server/src/pb_transport.rs) into the [shared guards](../../../apps/server/src/service/guards.rs). Resolve the `wb_session` cookie server-side. For protected writes verify Origin and the session-bound CSRF token. Preserve the existing challenge and proof flows for login and applications.
+- Keep RPC authorization in the shared request rules and enforce business permissions in the service. Recheck mutable permissions, scope, revision and required one-time approvals inside the write transaction. UI visibility alone cannot authorize an operation.
+- For audited writes pass the decoder to [audit::execute](../../../apps/server/src/service/audit.rs). A malformed body with valid session and write binding must still produce a rejection attributed to the actor under the response request ID. See the [input skill](../validation-and-input/SKILL.md).
+
+## Framework routes
 
 - Check route groups in `apps/server/src/routes/`. WearBase admin login uses the cookie and request checks in the JSON and Protobuf handlers and the shared logic in `apps/server/src/service/auth.rs`. The `/session` example exercises Laravel's own web session middleware.
 - If Web sessions are enabled, use the server's `key:generate` command for local setup and a persistent environment-managed `APP_KEY` on deployment. Keep credentials out of source, logs, and responses.
-- Apply Laravel policies or gates to a specific resource. Use the authenticated identity from the configured guard. Scope the query and authorization to the current tenant when the resource is tenant-owned.
+- For routes using Laravel guards, apply policies or gates to a specific resource. Use the authenticated identity from the configured guard. Scope the query and authorization to the current tenant when the resource is tenant-owned.
 - Keep password hashes and remember tokens out of JSON or view data. Follow existing model and response types.
 - Keep host validation, cookies, and session middleware in Laravel. Verify that Volo forwards the request metadata and response headers they need.
 

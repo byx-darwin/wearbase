@@ -1,6 +1,6 @@
 ---
 name: queues-and-workflows
-description: Use when adding Laravel jobs, queue workers, events, scheduled tasks, or durable workflows to a generated server.
+description: Use when adding Laravel jobs, queue workers, events, scheduled tasks, or durable workflows in WearBase.
 ---
 
 # Queues, workflows, and scheduling
@@ -8,8 +8,8 @@ description: Use when adding Laravel jobs, queue workers, events, scheduled task
 Read `queues.md`, `workflows.md`, `events.md`, and `scheduling.md` from the [resolved Laravel documentation](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version).
 
 - Use jobs for work that needs retries, workflows for durable multistep processes or waits, events to decouple side effects, and in-process tasks for work that may be lost on restart.
-- Check the configured `QUEUE_CONNECTION`. The synchronous driver executes jobs inline. For Redis, [initialize the workspace lockfile](../writing-laravel-rust-apps/SKILL.md#initialize-the-workspace-lockfile), then run `cargo run --locked -p example-server -- queue:work` in a separate process, substituting the server package name.
-- When a Redis instance serves both cache and sessions or queues, use a `REDIS_URL` without a database suffix and separate `REDIS_DB` from `REDIS_CACHE_DB`. With a database enabled, run the queue migration before the worker. The Redis queue profile without a database reports and discards terminal failures.
+- Check [app.rs](../../../apps/server/src/app.rs) for the Redis queue default and registered migrations. The isolated replay environment uses `QUEUE_CONNECTION=sync` to execute jobs inline. For worker tests, use a [disposable PostgreSQL cluster and Redis](../../../docs/agents/database.md). Apply migrations on the isolated database before running `cargo run --locked -p wearbase-server -- queue:work` from the workspace root.
+- Keep business migrations in `database/migrations/` and queue migrations in `apps/server/database/queue-migrations/`. Use isolated Redis namespaces and verify job delivery and terminal failure handling.
 - Give queued jobs owned data or stable IDs. Ensure the Rust modules for jobs, listeners, and workflows are compiled, and follow the installed guide for discovery or registration.
 - Keep durable workflow side effects inside named replay-safe steps. Keep schedule callbacks thin so the underlying job or action can be tested directly.
 
@@ -17,8 +17,4 @@ Test dispatch and job behavior separately. The existing smoke test covers in-fli
 
 ## Durable workflows
 
-Workflows that sleep, wait, or retry need a queue that supports delayed jobs and a persistent workflow store. With the template's built-in options, choose `laravel_queue=redis` and a database driver such as `laravel_database=sqlite`. Configure `REDIS_URL` and the selected database.
-
-For Laravel's default database workflow store, add a migration in `database/migrations/` containing `laravel::workflow::tables!();`. Run the server's `migrate` command from the workspace root before starting the worker or dispatching a workflow.
-
-Verify that a suspended workflow can resume after a worker restart. For the local persistence check, set `APP_ENV=local` and use an isolated Redis instance and database. Use the framework's in-process tests for workflow logic.
+For durable waits and retries, verify delayed job support in the Redis queue and configure a persistent store on PostgreSQL. Check the registered migrations before adding any workflow tables. Exercise a suspended workflow across worker restart in the isolated environment.

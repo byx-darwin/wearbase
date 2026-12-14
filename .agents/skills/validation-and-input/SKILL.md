@@ -1,11 +1,19 @@
 ---
 name: validation-and-input
-description: Use when adding or changing Laravel request bodies, query filters, form validation, partial updates, or uploaded input in the server template.
+description: Use when adding or changing Laravel request bodies, query filters, form validation, partial updates, or uploaded input in WearBase.
 ---
 
 # Validation and typed request input
 
 Read `validation.md`, `requests.md`, and `errors.md` from the [resolved Laravel documentation](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version).
+
+## WearBase admin v1
+
+- Use the shared [IDL](../../../proto/wearbase/admin/v1) and preserve the [JSON and Protobuf contract](../../../docs/agents/api-contract.md). Keep domain validation and permissions in the shared service.
+- For audited writes, supply the JSON `parse_body` or PB `decode` closure to [audit::execute](../../../apps/server/src/service/audit.rs). An eager `Valid<T>` extractor can reject the request before actor attribution. Preserve the [session, Origin, CSRF and RPC checks](../auth-and-authorization/SKILL.md).
+- Exercise malformed requests in [admin_api.py](../../../apps/server/tests/admin_api.py). With valid write binding, query the rejection by `X-Request-Id` and verify the actor. An invalid binding must not attribute the request to that user.
+
+## Other Laravel routes
 
 - Use Laravel typed body input (`#[laravel::input]` and `Valid<T>`) and typed query input (`#[laravel::query]` and `Query<T>`) in Laravel handlers. Laravel then produces the appropriate validation response for the route group. The Volo adapter forwards the HTTP body.
 - Keep path parameters, query filters, and body data distinct. Put the body-consuming extractor last. Check the installed guide for `ValidRequest<T>` when a handler also needs request metadata.

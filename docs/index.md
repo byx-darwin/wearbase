@@ -23,6 +23,7 @@
 - [Rust agent guide](./agents/rust.md) — Laravel Rust skills, server boundaries, and coding conventions.
 - [Astryx development](./agents/frontend.md) — management platform, shared navigation, and permission checks.
 - [API contracts](./agents/api-contract.md) — JSON, Protobuf, and client generation.
+- [客户端鉴权规划](./agents/authentication.md) — 管理 Web 现行会话方案、小程序与 App 令牌、第三方签名、防重放和业务幂等验收。
 - [Database acceptance](./agents/database.md) — isolated PostgreSQL, Redis, and upgrade verification.
 - [Git workflow](./agents/git-workflow.md) — branches, pull requests, release approvals, and cleanup.
 - [Verification checklist](./agents/verification.md) — checks by changed layer, isolated fixtures, and browser acceptance.

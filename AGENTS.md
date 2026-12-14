@@ -14,6 +14,7 @@ WearBase 是可穿戴设备运营平台，服务端使用 Laravel Rust 和 Volo-
 | 任务 | 先读什么，核对什么 |
 | --- | --- |
 | Rust、启动、路由、认证、持久化、队列 | 先读[架构与修改入口](docs/architecture.md)和 [Rust 规范与技能表](docs/agents/rust.md)。共享业务逻辑放在 `service/`、`domain/`，处理函数负责传输层。 |
+| 新增客户端、登录、凭据、接口鉴权或敏感写入 | 按[客户端鉴权规划](docs/agents/authentication.md)明确调用方、凭据、权限和重试语义。管理 Web 沿用服务端会话。小程序、移动 App 和第三方服务端方案按各自接入任务实施。 |
 | JSON、Protobuf、字段或错误码 | 读[双协议契约](docs/agents/api-contract.md)，核对共享 IDL、两端路由、Web 客户端与生成物。 |
 | Astryx 管理平台的页面、菜单、权限或交互 | 在 [apps/web/src](apps/web/src) 实施，按[前端指引](docs/agents/frontend.md)核对原版样式、共享菜单清单、深链接和实际接口。 |
 | 数据库迁移、Redis、并发 | 读[数据库验收](docs/agents/database.md)，先确认隔离资源与候选版本，分别验证空库和旧数据。 |

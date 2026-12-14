@@ -20,8 +20,8 @@ New server and combined projects resolve dependencies for their selected feature
 - `apps/server/src/app.rs` assembles the Laravel application. `apps/server/src/main.rs` sets up the process and registers the Volo `serve` command from `console.rs`.
 - Register routes in `apps/server/src/routes/` and place handlers in `apps/server/src/http/handlers/`. The `routing.api` group provides the `/api` prefix, `routing.web` runs Laravel's web session middleware, and the Protobuf routes use `routing.routes` with their full `/pb` paths.
 - `apps/server/src/volo_adapter.rs` adapts the completed Laravel router to Volo. Keep connection metadata, body conversion, and streaming in the adapter. Keep routing, validation, and middleware with Laravel.
-- Keep handlers resource-oriented. Decode input, authorize the action, call the domain operation, and return a Laravel response. Extract shared work into its owning module when a route, job, or command also needs it.
+- Keep handlers resource-oriented. For audited admin writes, follow the [input skill](../validation-and-input/SKILL.md) and defer decoding to `audit::execute`. Extract shared work into its owning module when a route, job, or command also needs it.
 - Check the server manifest and application configuration before using a database driver, guard, view engine, or frontend stack.
-- After [initializing the lockfile](#initialize-the-workspace-lockfile), run console commands from the workspace root with `cargo run --locked -p example-server -- route:list`, substituting the actual server package name. Use `make run-server` to serve the generated project.
+- After [initializing the lockfile](#initialize-the-workspace-lockfile), run console commands from the workspace root with `cargo run --locked -p wearbase-server -- route:list`. Use `cargo run --locked -p wearbase-server -- serve` to start the HTTP server.
 
 Read `routing.md`, `handlers.md`, `middleware.md`, `requests.md`, `responses.md`, and `configuration.md` for these interfaces. For changed behavior, see the [testing skill](../testing-laravel-rust-apps/SKILL.md) and the [input skill](../validation-and-input/SKILL.md).

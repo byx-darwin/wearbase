@@ -5,6 +5,7 @@
 | 改动范围 | 本地检查 |
 | --- | --- |
 | 仅文档、规格或 Agent 指引 | 检查内容、相对链接、索引和 `git diff --check`。改动 Agent 指引或技能时运行 `make check-agent-sync`，改动校验脚本或进程环境时运行 `make test-guards`，改动技能目录时再用技能校验器验证。无需 Rust 构建和测试。 |
+| 客户端接入、会话、签名或敏感写入 | 按[鉴权验收](authentication.md#验收)选择对应客户端，核对凭据失效、越权拒绝、防重放与重复提交结果。 |
 | Rust 源码、测试、示例、构建脚本、features、清单或生成代码 | `make build`、`make test`、`make lint`。测试含 nextest 与文档测试，lint 含 nightly 格式检查及全目标、全特性 pedantic Clippy。与 [CI](../../.github/workflows/build.yml) 对齐时再跑 `cargo build --locked --workspace --all-features` 和 `cargo test --locked --workspace --all-features`。 |
 | Rust 依赖、锁文件、许可证、供应链或发布打包 | 增加 `cargo audit` 和 `cargo deny check`。 |
 | [Astryx 管理平台](../../apps/web/src) | `npm --prefix apps/web test` 和 `npm --prefix apps/web run build`。[Vitest 初始化](../../apps/web/src/test/setup.ts)使用 MSW。构建含生成漂移检查、TypeScript 类型检查和 Vite 打包。CI 的 Web 测试与构建通过不能证明后端已联调。界面改动对照[原版页面](../../apps/web/astryx/src)，在管理平台复验。 |
@@ -13,11 +14,21 @@
 
 ## 服务端进程和数据库
 
-用 `cargo build --locked -p wearbase-server` 构建本次候选。按[架构与测试映射](../architecture.md)从[进程测试](../../apps/server/tests)中选择脚本。普通 JSON、PB 和集成回放使用[白名单环境](../../apps/server/tests/replay_env.py)，显式选择内存业务存储和限流。默认构建目录下的双协议回放命令如下。
+从 Cargo 的构建结果读取本次候选的实际路径，兼容自定义构建目录。按[架构与测试映射](../architecture.md)从[进程测试](../../apps/server/tests)中选择脚本。普通 JSON、PB 和集成回放使用[白名单环境](../../apps/server/tests/replay_env.py)，显式选择内存业务存储和限流。在同一终端构建并回放。
 
 ```sh
-python3 apps/server/tests/admin_api.py target/debug/wearbase-server
-python3 apps/server/tests/pb_api.py target/debug/wearbase-server
+binary=$(python3 - <<'PYTHON'
+import json, subprocess
+result = subprocess.check_output(
+    ["cargo", "build", "--locked", "-p", "wearbase-server", "--message-format=json"],
+    text=True,
+)
+[binary] = [m["executable"] for m in map(json.loads, result.splitlines())
+            if m.get("executable") and m["target"]["name"] == "wearbase-server"]
+print(binary)
+PYTHON
+) && python3 apps/server/tests/admin_api.py "$binary" &&
+    python3 apps/server/tests/pb_api.py "$binary"
 ```
 
 - 启动与会话选 `smoke.py`，文件边界选 `bounded_file.py`，存储与通知选 `integrations_api.py`，传入同一候选路径。

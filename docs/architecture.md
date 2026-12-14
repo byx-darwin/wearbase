@@ -91,9 +91,7 @@ Redis 在同一次脚本中读取两个窗口，通过两层检查才扣减。�
 ```sh
 make fmt
 cargo test --locked --workspace --all-features
-cargo build --locked -p wearbase-server
-python3 apps/server/tests/admin_api.py target/debug/wearbase-server
-python3 apps/server/tests/pb_api.py target/debug/wearbase-server
+make test-guards
 ```
 
-JSON/PB 进程测试使用内存驱动和模拟身份。检查真实 Redis 会话时给 `smoke.py` 提供隔离的测试 `REDIS_URL`。使用 PostgreSQL 验证迁移及并发时先读 [pg_concurrency.py](../apps/server/tests/pg_concurrency.py) 的环境和隔离约定。
+按[服务端进程和数据库](agents/verification.md#服务端进程和数据库)构建候选并取得可执行文件路径。JSON/PB 进程测试使用内存驱动和模拟身份。检查真实 Redis 会话时给 `smoke.py` 提供隔离的测试 `REDIS_URL`。使用 PostgreSQL 验证迁移及并发时先读 [pg_concurrency.py](../apps/server/tests/pg_concurrency.py) 的环境和隔离约定。

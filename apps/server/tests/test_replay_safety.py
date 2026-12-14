@@ -17,6 +17,17 @@ with patch.object(sys, "argv", ["pb_api.py", sys.executable]):
 
 
 class ReplayGuardTests(unittest.TestCase):
+    def test_should_refuse_user_tables_even_in_default_maintenance_databases(self):
+        for database in ("postgres", "template1", "other"):
+            with self.subTest(database=database), patch.object(
+                pg, "fetch", side_effect=[database, "1:1", "12"]
+            ), self.assertRaisesRegex(pg.TargetRefused, "12 user tables"):
+                pg.preflight("fixture")
+
+    def test_should_accept_empty_maintenance_database_with_required_privileges(self):
+        with patch.object(pg, "fetch", side_effect=["postgres", "1:1", "0"]):
+            self.assertEqual(pg.preflight("fixture"), "postgres")
+
     def test_should_isolate_memory_replays_from_parent_settings(self):
         ambient = dict(STORE_DRIVER="sql", RATE_LIMIT_STORE="redis", DATABASE_URL="unused",
                        REDIS_URL="unused", WEARBASE_INTEGRATION_PROFILES="unused",

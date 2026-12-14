@@ -16,7 +16,7 @@ DESTINATION = re.compile(
 )
 
 
-def markdown_lines(content):
+def markdown_lines(content, *, keep_code=False):
     fence = None
     for number, line in enumerate(content.splitlines(), 1):
         if fence:
@@ -28,7 +28,25 @@ def markdown_lines(content):
             marker = match[1]
             fence = re.compile(rf" {{0,3}}{marker}{marker[0]}*\s*")
         elif not line.startswith(("    ", "\t")):
-            yield number, CODE_SPAN.sub("", line)
+            yield number, line if keep_code else CODE_SPAN.sub("", line)
+
+
+def heading_ids(content):
+    """Resolve the ATX headings used by the repository's Markdown guides."""
+    ids = set()
+    for _, line in markdown_lines(content, keep_code=True):
+        match = re.match(r"^ {0,3}#{1,6}\s+(.+?)\s*$", line)
+        if not match:
+            continue
+        title = re.sub(r"\s+#+$", "", match[1])
+        title = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", title)
+        base = re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+        slug, suffix = base, 0
+        while slug in ids:
+            suffix += 1
+            slug = f"{base}-{suffix}"
+        ids.add(slug)
+    return ids
 
 
 def reference_key(label):
@@ -46,11 +64,15 @@ def check_links(source, content):
             location = f"{source}:{number}"
             try:
                 url = urlsplit(angled or plain)
-                if url.scheme or url.netloc or not url.path:
+                if url.scheme or url.netloc:
                     continue
-                target = source.parent / unquote(url.path)
-                if not target.exists():
+                target = source.parent / unquote(url.path) if url.path else source
+                if url.path and not target.exists():
                     yield f"{location}: missing local target {url.path}"
+                elif url.fragment and target.suffix.lower() == ".md":
+                    page = content if target == source else target.read_text(encoding="utf-8")
+                    if unquote(url.fragment) not in heading_ids(page):
+                        yield f"{location}: missing heading {url.path}#{url.fragment}"
             except (OSError, ValueError):
                 yield f"{location}: invalid Markdown destination"
 
@@ -62,7 +84,10 @@ def main():
     imports = claude.read_text(encoding="utf-8").splitlines() if claude.is_file() else []
     if imports != ["@AGENTS.md"]:
         errors.append("CLAUDE.md must contain only @AGENTS.md")
-    for source in [guide, *sorted(Path("docs/agents").glob("*.md"))]:
+    sources = [guide, Path("docs/architecture.md"),
+               *sorted(Path("docs/agents").rglob("*.md")),
+               *sorted(Path(".agents/skills").rglob("*.md"))]
+    for source in sources:
         if not source.is_file():
             errors.append(f"{source} is missing")
             continue

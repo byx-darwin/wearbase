@@ -44,7 +44,7 @@ async function login(request: APIRequestContext, fixtureCode: string) {
   await rpc(request, 'AuthService/VerifyTotp', { challenge: complete.challenge, code: totp(binding.secret) });
 }
 
-test('live session, request directory and shell work at desktop and phone widths', async ({ page }) => {
+test('review the workspace and application at 1440, 390 and 320px, then approve, edit and disable at 320px', async ({ page }) => {
   const demoRequests: string[] = [];
   page.on('request', request => {
     if (new URL(request.url()).pathname.startsWith('/api/mock/')) demoRequests.push(request.url());
@@ -75,6 +75,7 @@ test('live session, request directory and shell work at desktop and phone widths
     await expect(page.getByText('联调部门', { exact: true })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath(`approval-${viewport.width}.png`) });
   }
+  expect(page.viewportSize()?.width).toBe(320);
   await page.getByRole('button', { name: '批准', exact: true }).click();
   const confirmed = page.getByText('申请已批准，角色未分配。', { exact: true }).first();
   const confirmation = page.getByRole('button', { name: '确认批准', exact: true });

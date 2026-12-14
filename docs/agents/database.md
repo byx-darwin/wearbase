@@ -4,9 +4,9 @@
 
 ## 候选版本与连接
 
-1. 用受控环境提供 `WEARBASE_TEST_PG_ADMIN_URL`，目标为空维护库，使用能建库和建角色的专用测试账号。运行 `python3 apps/server/tests/pg_concurrency.py --preflight-only`。预检只核对维护库，不能代替迁移和回放。
+1. 用受控环境提供 `WEARBASE_TEST_PG_ADMIN_URL`，目标为空维护库，使用能建库和建角色的专用测试账号。运行 `python3 apps/server/tests/pg_concurrency.py --preflight-only`。包括 `postgres` 和 `template1` 在内，维护库已有用户表就拒绝运行。预检只检查当前数据库和账号权限。建库和建角色影响整个集群，须独立确认集群为本次测试专用。
 2. 准备 `psql` 或设置 `PSQL` 指向已有客户端。本机隔离 Redis 通过 `REDIS_URL` 提供。验证企微、钉钉、飞书时，按范围将 `WEARBASE_TEST_WECOM_FLOW`、`WEARBASE_TEST_DINGTALK_FLOW`、`WEARBASE_TEST_FEISHU_FLOW` 设为 `1`。这些开关调用当前源码的 Rust 库测试，逐家报告模拟身份流程。另列候选二进制的进程结果。
-3. 按[验证清单](verification.md)构建候选。清除旧的 `WEARBASE_BINARY`，或确保与命令行候选一致。运行 `python3 apps/server/tests/pg_concurrency.py target/debug/wearbase-server`。核对实际路径和 SHA-256，逐项记录跳过的场景。
+3. 按[验证清单](verification.md)构建候选。清除旧的 `WEARBASE_BINARY`，或确保与命令行候选一致。运行 `python3 apps/server/tests/pg_concurrency.py "$binary"`。核对实际路径和 SHA-256，逐项记录跳过的场景。
 
 ## 迁移变更
 

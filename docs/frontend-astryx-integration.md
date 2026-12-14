@@ -35,6 +35,8 @@ Astryx 是 WearBase 管理平台的界面与交互基础。日常开发从[平�
 
 管理平台 Vitest 使用 MSW 模拟接口，原版 Playwright 使用离线数据。[管理平台浏览器联调](../apps/web/astryx/tests-live/workspace.spec.ts)通过本地 Volo-HTTP、Cookie 和 CSRF 验证工作台、部门、审批和用户管理。按[验证清单](agents/verification.md)启动套件，分别记录使用的身份夹具、存储驱动和实际覆盖的接口。数据库验收另用隔离的 PostgreSQL 和 Redis。
 
+联调套件在默认视口创建部门，通过 API 提交一份申请。随后在 1440、390、320 px 依次核对工作台和申请详情，仅在 320 px 批准申请、修改姓名并停用账号。其他宽度的写入交互仍待独立验证。
+
 受控夹具用于复验企业身份协议和交互。实际扫码与回调白名单、真实 OSS/COS 读写、阿里云和腾讯云真机收件、正式 SMTP 投递仍需要各自的受控环境验收。
 
 ## 测试站部署记录

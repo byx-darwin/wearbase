@@ -98,7 +98,6 @@ ADMIN_PERMISSIONS = [
     "notification:test",
     "notification:read",
 ]
-MAINTENANCE_DATABASES = {"postgres", "template1"}
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
 ROLE_STATE_SQL = (
     "SELECT revision || ':' || COALESCE(string_agg(permission_code, ',' "
@@ -243,10 +242,9 @@ def fetch(url, sql):
 def preflight(admin_url):
     """Rejects an unsafe admin target before any create/migrate/truncate.
 
-    A maintenance database may be empty or populated; the script never writes
-    into it, it only issues ``CREATE DATABASE``. Any other database that already
-    contains user tables is refused because it may be a shared/business
-    database that a misconfigured environment pointed at.
+    Require an empty maintenance database regardless of its name. This check
+    covers only the connected database. Independently confirm the cluster is
+    disposable before allowing the harness to create databases and roles.
     """
     if not admin_url:
         raise TargetRefused(
@@ -262,15 +260,17 @@ def preflight(admin_url):
     )
     if privileges != "1:1":
         raise TargetRefused("the admin role must have CREATEDB and CREATEROLE")
+    # information_schema.tables omits tables the test role cannot access.
     tables = int(
         fetch(
             admin_url,
-            "SELECT count(*) FROM information_schema.tables "
-            "WHERE table_schema NOT IN ('pg_catalog', 'information_schema') "
-            "AND table_type = 'BASE TABLE';",
+            "SELECT count(*) FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND c.relkind IN ('r', 'p', 'f', 'm');",
         )
     )
-    if current not in MAINTENANCE_DATABASES and tables:
+    if tables:
         raise TargetRefused(
             f"refusing to use database {current!r}: it already contains {tables} "
             "user tables; point WEARBASE_TEST_PG_ADMIN_URL at an empty maintenance database"
