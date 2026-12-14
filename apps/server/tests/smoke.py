@@ -1,6 +1,7 @@
 """Run real loopback HTTP checks against a generated server binary."""
 
 import base64
+import hashlib
 import http.client
 import json
 from http.cookies import SimpleCookie
@@ -13,6 +14,7 @@ import tempfile
 import time
 import unittest
 
+from agent_socket import AgentSocket, METRICS_PATH
 from replay_env import local_redis, process_environment
 
 
@@ -81,6 +83,210 @@ class ServerSmokeTest(unittest.TestCase):
         if response.status != expected_status:
             self.fail(f"HTTP {response.status} for {route}: {response.read(512)!r}")
         return response
+
+    def start_agent(self, cidrs="127.0.0.1/32", **settings):
+        token = os.urandom(32).hex()
+        self.start_server(app_env="testing", WEARBASE_AGENT_ALLOWED_CIDRS=cidrs, **settings,
+                          WEARBASE_AGENT_TOKEN_SHA256=hashlib.sha256(token.encode()).hexdigest())
+        return token
+
+    def test_agent_disabled_by_default(self):
+        self.start_server(app_env="testing")
+        AgentSocket(self, status=404)
+        AgentSocket(self, path=METRICS_PATH, status=404)
+
+    def test_agent_read_only_metrics_isolated_from_diagnostics(self):
+        token = os.urandom(32).hex()
+        diagnostic = self.start_agent(WEARBASE_METRICS_TOKEN_SHA256=hashlib.sha256(token.encode()).hexdigest())
+        agent = AgentSocket(self, diagnostic)
+        key = agent.receive()["event_id"]
+        AgentSocket(self, token, status=401)
+        AgentSocket(self, diagnostic, path=METRICS_PATH, status=401)
+        AgentSocket(self, path=METRICS_PATH, status=401)
+        AgentSocket(self, token, path=METRICS_PATH, status=403, Cookie="not-a-session")
+        AgentSocket(self, token, path=METRICS_PATH, status=403, Origin="https://admin.example.test")
+        AgentSocket(self, token, path=METRICS_PATH + "?test=1", status=400)
+        reader = AgentSocket(self, token, path=METRICS_PATH)
+        reader.send("metrics_query", request_id="read", scope="summary")
+        self.assertEqual(reader.receive(), {"kind": "metrics_error", "request_id": "read",
+                                            "code": "not_configured"})
+        for kind in ("ack", "result", "heartbeat"):
+            reader.send(kind, event_id=key)
+            self.assertEqual(reader.receive()["kind"], "metrics_error")
+        agent.send("result", event_id=key, result_json='{"ok":true}')
+        self.assertEqual(agent.receive()["error_message"], "ack_required")
+        agent.send("ack", event_id=key)
+        self.assertEqual(agent.receive()["kind"], "accepted")
+        self.stop_server()
+        for log in [self.stderr_path, Path(self.directory.name) / "server.log"]:
+            self.assertFalse(token in log.read_text())
+
+    def test_agent_read_only_metrics_limits_shared_by_connections(self):
+        token = os.urandom(32).hex()
+        self.start_server(app_env="testing", WEARBASE_AGENT_ALLOWED_CIDRS="127.0.0.1/32",
+                          WEARBASE_METRICS_TOKEN_SHA256=hashlib.sha256(token.encode()).hexdigest())
+        AgentSocket(self, token, status=404)
+        readers = [AgentSocket(self, token, path=METRICS_PATH) for _ in range(4)]
+        AgentSocket(self, token, path=METRICS_PATH, status=429)
+        for i in range(31):
+            reader = readers[i % len(readers)]
+            reader.send("metrics_query", request_id=str(i), scope="summary")
+            self.assertEqual(reader.receive(), {"kind": "metrics_error", "request_id": str(i),
+                                                "code": "not_configured" if i < 30 else "rate_limited"})
+        self.assertEqual(reader.receive(), 4429)
+
+    def test_agent_read_only_metrics_uses_real_query_contract(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        class Stub(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                body = {"results": [{"name": q["name"], "series": {}} for q in request["queries"]]}
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        token = os.urandom(32).hex()
+        self.start_server(app_env="testing", WEARBASE_AGENT_ALLOWED_CIDRS="127.0.0.1/32",
+                          WEARBASE_METRICS_TOKEN_SHA256=hashlib.sha256(token.encode()).hexdigest(),
+                          WEARBASE_TRACEWAY_URL=f"http://127.0.0.1:{server.server_port}",
+                          WEARBASE_TRACEWAY_READ_TOKEN=os.urandom(32).hex(),
+                          WEARBASE_TRACEWAY_PROJECT_ID="test")
+        reader = AgentSocket(self, token, path=METRICS_PATH)
+        reader.send("metrics_query", request_id="read", scope="summary", audience="postgres")
+        result = reader.receive()
+        self.assertEqual((result["kind"], result["request_id"], result["items"][0]["probes"]),
+                         ("metrics_result", "read", 0))
+        reader.send("metrics_query", request_id="custom", scope="summary", query="custom")
+        self.assertEqual(reader.receive()["code"], "invalid_query")
+
+    def test_agent_authenticates_before_upgrade(self):
+        token = self.start_agent()
+        AgentSocket(self, status=401)
+        AgentSocket(self, os.urandom(32).hex(), status=401)
+        AgentSocket(self, token, status=403, Cookie="not-a-session")
+        AgentSocket(self, token, status=403, Origin="https://admin.example.test")
+        AgentSocket(self, token, path="/api/v1/agent/stream?test=1", status=400)
+        AgentSocket(self, token, status=400, **{"Sec-WebSocket-Key": "invalid"})
+        AgentSocket(self, token)
+        self.request("/health")
+        self.stop_server()
+        for log in [self.stderr_path, Path(self.directory.name) / "server.log"]:
+            self.assertFalse(token in log.read_text())
+
+    def test_agent_ignores_forwarded_address(self):
+        reader = os.urandom(32).hex()
+        token = self.start_agent("192.0.2.0/24", WEARBASE_METRICS_TOKEN_SHA256=hashlib.sha256(reader.encode()).hexdigest())
+        AgentSocket(self, token, status=403, **{"X-Forwarded-For": "192.0.2.1"})
+        AgentSocket(self, reader, path=METRICS_PATH, status=403, **{"X-Forwarded-For": "192.0.2.1"})
+
+    def test_agent_slow_metrics_do_not_block_heartbeat_or_leak_upstream_errors(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Event, Thread
+
+        started, release = Event(), Event()
+
+        class Stub(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                started.set()
+                release.wait(timeout=4)
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"private upstream response")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        agent = AgentSocket(self, self.start_agent(
+            WEARBASE_TRACEWAY_URL=f"http://127.0.0.1:{server.server_port}",
+            WEARBASE_TRACEWAY_READ_TOKEN=os.urandom(32).hex(),
+            WEARBASE_TRACEWAY_PROJECT_ID="test"))
+        agent.receive()
+        agent.send("metrics_query", scope="summary", request_id="first")
+        self.assertTrue(started.wait(timeout=3))
+        agent.send("heartbeat")
+        self.assertEqual(agent.receive(), {"kind": "heartbeat"})
+        agent.send("metrics_query", scope="summary", request_id="second")
+        self.assertEqual(agent.receive(), {"kind": "metrics_error", "request_id": "second",
+                                           "code": "busy"})
+        release.set()
+        self.assertEqual(agent.receive(), {"kind": "metrics_error", "request_id": "first",
+                                           "code": "access_denied"})
+
+    def test_agent_metrics_without_configuration(self):
+        agent = AgentSocket(self, self.start_agent())
+        agent.receive()
+        agent.send("metrics_query", request_id="q1", scope="summary")
+        self.assertEqual(agent.receive(), {"kind": "metrics_error", "request_id": "q1",
+                                           "code": "not_configured"})
+
+    def test_agent_dependency_queries_are_aggregate_only(self):
+        agent = AgentSocket(self, self.start_agent())
+        agent.receive()
+        for dependency in ["postgres", "redis"]:
+            for scope, code in [("by_endpoint", "invalid_query"), ("summary", "not_configured")]:
+                agent.send("metrics_query", request_id="dep", scope=scope, audience=dependency)
+                self.assertEqual(agent.receive(), {"kind": "metrics_error", "request_id": "dep",
+                                                   "code": code})
+
+    def test_agent_metrics_reject_cross_scope_and_custom_queries(self):
+        agent = AgentSocket(self, self.start_agent())
+        agent.receive()
+        for params in [
+            {"scope": "endpoint", "endpoint": "AuthService/GetSession"},
+            {"scope": "endpoint", "audience": "app", "endpoint": "POST /device/v1/sync"},
+            {"scope": "summary", "query": "custom"},
+            {"scope": "summary", "window_minutes": 0},
+            {"scope": "summary", "audience": "postgres", "offset": 0},
+        ]:
+            agent.send("metrics_query", request_id="scope", **params)
+            self.assertEqual(agent.receive()["kind"], "metrics_error")
+
+    def test_agent_probe_and_replacement(self):
+        token = self.start_agent()
+        agent = AgentSocket(self, token)
+        event = agent.receive()
+        self.assertEqual(event["kind"], "event")
+        self.assertEqual(event["event"]["event_type"], "wearbase.ping")
+        key = event["event_id"]
+        self.assertEqual(event["event"]["event_id"], key)
+        agent.send("heartbeat")
+        self.assertEqual(agent.receive(), {"kind": "heartbeat"})
+        agent.send("result", event_id=key, result_json='{"ok":true}')
+        self.assertEqual(agent.receive()["kind"], "error")
+        for kind, fields in [("ack", {}), ("result", {"result_json": '{"ok":true}'}),
+                             ("result", {"result_json": '{"ok":true}'})]:
+            agent.send(kind, event_id=key, **fields)
+            self.assertEqual(agent.receive(), {"kind": "accepted", "event_id": key})
+        agent.send("failed", event_id=key, retryable=False, error_message="late")
+        self.assertEqual(agent.receive()["kind"], "error")
+        AgentSocket(self, status=401)
+        agent.send("heartbeat")
+        self.assertEqual(agent.receive()["kind"], "heartbeat")
+        second = AgentSocket(self, token)
+        new_key = second.receive()["event_id"]
+        self.assertNotEqual(key, new_key)
+        self.assertEqual(agent.receive(), 4409)
+        second.send("ack", event_id=key)
+        self.assertEqual(second.receive()["kind"], "error")
+        second.send("ack", event_id=new_key)
+        self.assertEqual(second.receive()["kind"], "accepted")
+        second.send("failed", event_id=new_key, retryable=False, error_message="unavailable")
+        self.assertEqual(second.receive(), {"kind": "accepted", "event_id": new_key})
 
     def test_json_access_log_goes_to_stderr(self):
         self.start_server(app_env="local", LOG_FORMAT="json", LOG_CHANNEL="stderr", RUST_LOG="info")

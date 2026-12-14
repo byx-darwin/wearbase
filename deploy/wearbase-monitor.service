@@ -1,0 +1,36 @@
+[Unit]
+Description=WearBase independent health monitor and incident reporter
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=wearbase-monitor
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=monitor-token:/etc/wearbase-monitor/monitor-token
+Environment=WEARBASE_MONITOR_UNIT=wearbase.service
+# Set WEARBASE_MONITOR_HOST in monitor.env when the service validates Host.
+Environment=WEARBASE_MONITOR_PORT=8080
+Environment=WEARBASE_MONITOR_REDIS_PORT=6379
+Environment=WEARBASE_MONITOR_POSTGRES_PORT=5432
+EnvironmentFile=-/etc/wearbase-monitor/monitor.env
+ExecStart=/usr/bin/python3 -I -B /srv/wearbase/apps/monitor/wearbase_monitor.py
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

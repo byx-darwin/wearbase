@@ -38,7 +38,7 @@ pub(crate) fn build_client() -> anyhow::Result<Client> {
 }
 
 /// Uses the platform trust store and an explicit AWS-LC crypto provider.
-pub(super) fn build_tls_config() -> anyhow::Result<ClientConfig> {
+pub(crate) fn build_tls_config() -> anyhow::Result<ClientConfig> {
     Ok(
         ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()?

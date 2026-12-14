@@ -16,6 +16,16 @@ use crate::{
 
 /// Registers the admin API routes under the `/api` prefix.
 pub fn register(routes: &mut Router) {
+    routes.post(
+        "/v1/monitor/ingest",
+        crate::http::handlers::monitor::monitor,
+    );
+    routes.get(
+        "/v1/agent/notifications",
+        crate::http::handlers::agent::notifications,
+    );
+    routes.get("/v1/agent/stream", crate::http::handlers::agent::stream);
+    routes.get("/v1/agent/metrics", crate::http::handlers::agent::metrics);
     routes.post("/admin/v1/AuthService/StartLogin", start_login);
     routes.post(
         "/admin/v1/AuthService/CompleteEnterpriseLogin",
@@ -49,7 +59,7 @@ pub fn register(routes: &mut Router) {
         "/admin/v1/SecurityService/SetStepUpPolicy",
         set_step_up_policy,
     );
-    routes.post("/admin/v1/AuditService/ListEvents", list_audit_events);
+    register_audit(routes);
     routes.post(
         "/admin/v1/RateLimitService/ListRules",
         list_rate_limit_rules,
@@ -99,6 +109,22 @@ pub fn register(routes: &mut Router) {
             );
         }
     }
+}
+
+fn register_audit(routes: &mut Router) {
+    routes.post("/admin/v1/AuditService/ListEvents", list_audit_events);
+    routes.post(
+        "/admin/v1/AuditService/ListIncidents",
+        crate::http::handlers::api::list_incidents,
+    );
+    routes.post(
+        "/admin/v1/AuditService/GetIncident",
+        crate::http::handlers::api::get_incident,
+    );
+    routes.post(
+        "/admin/v1/AuditService/ReviewIncident",
+        crate::http::handlers::api::review_incident,
+    );
 }
 
 fn register_iam(routes: &mut Router) {

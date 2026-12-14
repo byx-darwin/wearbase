@@ -229,6 +229,55 @@ export interface ListEventsResponse {
   nextBeforeEventId: string | undefined;
 }
 
+export interface ListIncidentsRequest {
+  status: string | undefined;
+  beforeId: string | undefined;
+}
+
+export interface ListIncidentsResponse {
+  items: IncidentSummary[];
+  nextBeforeId: string | undefined;
+}
+
+export interface GetIncidentRequest {
+  id: string;
+}
+
+export interface IncidentDetail {
+  incident: IncidentSummary;
+  diagnosis: string | undefined;
+  patch: string | undefined;
+  baseCommit: string | undefined;
+  patchSha256: string | undefined;
+  reviewerId: string | undefined;
+  reviewNote: string | undefined;
+  report: string | undefined;
+  mrTitle: string | undefined;
+  mrBody: string | undefined;
+}
+
+export interface ReviewIncidentRequest {
+  id: string;
+  expectedRevision: string;
+  patchSha256: string;
+  decision: string;
+  reviewNote: string | undefined;
+  code: string;
+}
+
+export interface IncidentSummary {
+  id: string;
+  category: string;
+  summary: string;
+  requestId: string | undefined;
+  version: string;
+  occurrences: string;
+  createdAt: string;
+  updatedAt: string;
+  status: string;
+  revision: string;
+}
+
 export interface ListRateLimitRulesRequest {
 }
 
@@ -270,7 +319,10 @@ export const ADMIN_ENDPOINTS = [
   "AccessService/ListDepartments",
   "AccessService/Review",
   "AccessService/SaveDepartment",
+  "AuditService/GetIncident",
   "AuditService/ListEvents",
+  "AuditService/ListIncidents",
+  "AuditService/ReviewIncident",
   "AuthService/BeginTotpBinding",
   "AuthService/BeginTotpReplacement",
   "AuthService/CompleteEnterpriseLogin",

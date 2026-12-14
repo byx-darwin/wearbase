@@ -5,8 +5,9 @@ use laravel::{Application, console::Console};
 use tokio::net::TcpListener;
 use volo::net::DefaultIncoming;
 use volo_http::server::Server;
+use wearbase_server::volo_adapter;
 
-use crate::{bounded_file, volo_adapter};
+use crate::bounded_file;
 
 /// Serve the Laravel application through Volo-HTTP.
 #[derive(clap::Parser)]

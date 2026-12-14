@@ -25,8 +25,7 @@ pub mod service;
 pub mod short_term;
 pub mod sql_store;
 pub mod store;
-#[cfg(test)]
-mod volo_adapter;
+pub mod volo_adapter;
 
 pub use http::handlers::{api, pb_http};
 pub use integrations::outbound_http;

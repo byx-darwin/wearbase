@@ -35,20 +35,33 @@ pub fn configure(env: Env) -> Result<ApplicationBuilder> {
     configure_with_runtime(env, enterprise_verifier, Arc::new(SystemClock))
 }
 
+const DEFAULTS: [(&str, &str); 5] = [
+    ("APP_NAME", "wearbase"),
+    ("CACHE_STORE", "memory"),
+    ("QUEUE_CONNECTION", "redis"),
+    ("DB_CONNECTION", "postgres"),
+    ("SESSION_DRIVER", "redis"),
+];
+
 pub(crate) fn configure_with_runtime(
     env: Env,
     verifier_for: impl FnOnce(&Env, &AppConfig) -> Arc<dyn IdentityVerifier>,
     clock: Arc<dyn Clock>,
 ) -> Result<ApplicationBuilder> {
-    let defaults = [
-        ("APP_NAME", "wearbase"),
-        ("CACHE_STORE", "memory"),
-        ("QUEUE_CONNECTION", "redis"),
-        ("DB_CONNECTION", "postgres"),
-        ("SESSION_DRIVER", "redis"),
-    ];
-
     let app_config = config::from_env(&env)?;
+    let mut gateway = crate::service::agent::Gateway::from_env(&env)?;
+    let mut metrics = crate::integrations::traceway::Traceway::from_env(&env)?;
+    if env.get::<bool>("WEARBASE_OPS_ENABLED").unwrap_or_default() {
+        gateway.enable_ops(&env, app_config.persistent_store)?;
+        metrics.recorder.capture = Some(crate::service::dispatch::Capture::default());
+    }
+    let probes = metrics
+        .recorder
+        .dependency_config(&env, app_config.persistent_store)?;
+    let redis_probe =
+        crate::integrations::traceway::RedisProbe::configured(&env, probes.is_some())?;
+    let capture = metrics.recorder.capture.clone();
+    gateway.reader = metrics.reader;
     let persistent_store = app_config.persistent_store;
     let integrations = Arc::new(IntegrationRuntime::from_env(&env)?);
     // Short-term authentication state (login states, proofs, challenges) is
@@ -63,12 +76,24 @@ pub(crate) fn configure_with_runtime(
 
     Ok(Application::configure()
         .with_envs(
-            defaults
+            DEFAULTS
                 .into_iter()
                 .filter(|(key, _)| env.get::<String>(key).is_none()),
         )
         .replace_env(env)
-        .with_config(deployment::configure)
+        .with_config(move |cfg, env| {
+            deployment::configure(cfg, env);
+            if let Some(identity) = &redis_probe {
+                cfg.set(identity.clone());
+            }
+            if let Some(recorder) = &probes {
+                cfg.set(recorder.clone());
+            }
+            if let Some(capture) = &capture {
+                cfg.set(capture.clone());
+            }
+        })
+        .with_logging(move |layers, _| metrics.recorder.install(layers))
         .with_migrations(migrations())
         .with_migrations(queue_migrations())
         .with_schedule(move |schedule, _| {
@@ -119,6 +144,7 @@ pub(crate) fn configure_with_runtime(
             );
             state.integrations = Arc::clone(&integrations);
             app.instance(state);
+            app.instance(gateway.clone());
         })
         .with_middleware(|middleware, _| {
             middleware.prepend(crate::http::errors::RenderApiErrors);
@@ -131,7 +157,24 @@ pub(crate) fn configure_with_runtime(
 
 /// Builds the listener router with the protocol error boundary and request IDs.
 pub fn router(app: Application) -> axum::Router {
-    crate::http::errors::wrap(app.into_router())
+    let catalog = crate::integrations::traceway::Catalog::from_app(&app);
+    let router = app.clone().into_router().layer(axum::Extension(catalog));
+    let capture = app.config().get::<crate::service::dispatch::Capture>();
+    if let Some(events) = capture {
+        events.start(app.clone());
+    }
+    if let Some(recorder) = app
+        .config()
+        .get::<crate::integrations::traceway::Recorder>()
+    {
+        recorder.start_probes(&app);
+    }
+    let router = if capture.is_some() {
+        router.layer(axum::Extension(app))
+    } else {
+        router
+    };
+    crate::http::errors::wrap(router)
 }
 
 fn enterprise_verifier(env: &Env, config: &AppConfig) -> Arc<dyn IdentityVerifier> {

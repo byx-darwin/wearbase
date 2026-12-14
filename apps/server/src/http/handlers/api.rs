@@ -987,6 +987,55 @@ pub(crate) async fn dispatch_integration(
     }
 }
 
+pub(crate) async fn list_incidents(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let result = async {
+        let session = resolve_session(&app, &request).await?;
+        let principal = service::resolve_principal(&app, &session).await?;
+        service::ops_admin::list(&app, &principal, &session.token, &parse_body(&request)?).await
+    }
+    .await;
+    match result {
+        Ok(response) => match response.next_before_id {
+            Some(id) => success(json!({"items": response.items, "nextBeforeId": id})),
+            None => success(json!({"items": response.items})),
+        },
+        Err(err) => error(err),
+    }
+    .with_header("cache-control", "no-store")
+}
+
+pub(crate) async fn get_incident(app: Inject<AppState>, request: Request) -> Response {
+    if let Some(response) = check_rate_limit(&app, &request).await {
+        return response;
+    }
+    let result = async {
+        let session = resolve_session(&app, &request).await?;
+        let principal = service::resolve_principal(&app, &session).await?;
+        service::ops_admin::get(&app, &principal, &session.token, &parse_body(&request)?).await
+    }
+    .await;
+    match result {
+        Ok(response) => success(json!(response)),
+        Err(err) => error(err),
+    }
+    .with_header("cache-control", "no-store")
+}
+
+pub(crate) async fn review_incident(app: Inject<AppState>, request: Request) -> Response {
+    audited_write(
+        &app,
+        &request,
+        crate::domain::audit::SensitiveOperation::ReviewIncident,
+        service::ops_admin::review,
+        |response| json!(response),
+    )
+    .await
+    .with_header("cache-control", "no-store")
+}
+
 pub(crate) async fn list_audit_events(app: Inject<AppState>, request: Request) -> Response {
     if let Some(response) = check_rate_limit(&app, &request).await {
         return response;

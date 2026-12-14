@@ -109,7 +109,14 @@ pub(crate) async fn dispatch_pb(
             response
         }
     };
-    let response = if replacement || method.starts_with("ProfileService/") {
+    let response = if replacement
+        || method.starts_with("ProfileService/")
+        || matches!(
+            method,
+            "AuditService/ListIncidents"
+                | "AuditService/GetIncident"
+                | "AuditService/ReviewIncident"
+        ) {
         response.with_header("cache-control", "no-store")
     } else {
         response

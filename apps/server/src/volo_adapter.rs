@@ -20,7 +20,9 @@ use volo_http::{
     body::Body as VoloBody, context::ServerContext, request::Request, response::Response,
 };
 
-pub(crate) struct LaravelService(pub(crate) Router);
+/// Volo listener service forwarding into the application router.
+#[derive(Debug)]
+pub struct LaravelService(pub Router);
 
 impl Service<ServerContext, Request> for LaravelService {
     type Response = Response;
@@ -35,6 +37,20 @@ impl Service<ServerContext, Request> for LaravelService {
             request.extensions_mut().insert(ConnectInfo(peer));
         }
 
+        if request.uri().path().starts_with("/api/v1/monitor/") {
+            crate::http::handlers::monitor::prepare(&mut request);
+        }
+        let request = if matches!(
+            request.uri().path(),
+            "/api/v1/agent/notifications" | "/api/v1/agent/stream" | "/api/v1/agent/metrics"
+        ) {
+            let (mut parts, body) = request.into_parts();
+            crate::http::handlers::agent::prepare(context, &mut parts).await;
+            Request::from_parts(parts, body)
+        } else {
+            request.headers_mut().remove("x-agent-token");
+            request
+        };
         let response = self.0.clone().oneshot(request.map(AxumBody::new)).await?;
         Ok(response.map(|body| VoloBody::from_body(SyncBody(Mutex::new(body)))))
     }

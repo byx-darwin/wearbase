@@ -6,13 +6,16 @@
 //! envelope.
 
 pub mod access;
+pub(crate) mod agent;
 pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod departments;
+pub(crate) mod dispatch;
 pub(crate) mod guards;
 pub mod iam;
 pub(crate) mod integration;
 pub(crate) mod menu_rules;
+pub(crate) mod ops_admin;
 pub(crate) mod profile_email;
 pub(crate) mod quota;
 pub mod security;

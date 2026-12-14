@@ -68,6 +68,25 @@ update-submodule: ## Update git submodules recursively
 check-agent-sync: ## Verify the Claude import and local agent guide links
 	@python3 scripts/check_agent_sync.py
 
+test-agent-stream: ## Replay the Agent WebSocket against a fresh loopback server
+	@python3 -B apps/server/tests/agent_socket.py
+
+test-monitor: ## Exercise the monitor and mock notification receiver
+	@python3 -B -m unittest discover -s apps/monitor -p 'test_*.py'
+
+test-dsh-agent: ## Exercise the DSH plugin with the offline host fixture
+	@npm --prefix apps/dsh-agent test
+
+test-agent-live: ## Requires an explicit candidate, disposable local PG/Redis and Docker
+	@python3 -B apps/server/tests/agent_ops.py
+	@python3 -B apps/server/tests/monitor_live.py
+	@python3 -B apps/server/tests/dsh_live.py
+
+test-traceway-live: ## Exercise real OTLP, Postgres and Redis via disposable local Traceway
+	@python3 -B apps/server/tests/traceway_live.py
+
+.PHONY: test-agent-stream test-agent-live test-monitor test-dsh-agent test-traceway-live
+
 test-guards: ## Test agent instructions and process isolation without external services
 	@python3 -B scripts/test_agent_checks.py
 	@python3 -B apps/server/tests/test_replay_safety.py

@@ -1,0 +1,16 @@
+- insert:
+    - id: wearbase-agent
+      name: '@wearbase/dsh-agent'
+      disabled: true
+    - id: wearbase-metrics-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      disabled: true
+      config:
+        id: wearbase-metrics
+        name: WearBase 只读指标
+        description: 查询应用 API 及全服务的 Traceway 聚合数据
+        plugins:
+          - name: '@wearbase/dsh-agent/reader'
+    - id: wearbase-wecom
+      name: '@wearbase/dsh-agent/wecom'
+      disabled: true

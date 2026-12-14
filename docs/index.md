@@ -1,5 +1,15 @@
 # Documentation Index
 
+## 应用与依赖监控
+
+- [本地联调验收记录](agent-acceptance.md) — 实测数字、运行入口与外部验证边界。
+
+- [通道配置和回放](agent-stream.md) · [dsh-agent 插件](../apps/dsh-agent/README.md) · [独立监控与企业微信](../apps/monitor/README.md)
+
+- [本地 AI Agent 完整设计](../specs/local-ai-agent-design.md) — 组件、数据流、故障恢复、人工审批与 MR 准备。
+
+- [本地 Agent 查询 Traceway 方案](../specs/agent-traceway-metrics-design.md) — 小程序、App、设备和其他业务接口的查询示例、时序图、计算口径与评审结论。
+
 ## Getting Started
 
 - [CLI Patterns](./cli-patterns.md) — argument parsing, error handling, output, and conventions for CLI tools.
@@ -22,6 +32,7 @@
 - [AGENTS.md](../AGENTS.md) — shared task entry points, authorization boundaries, and delivery rules.
 - [Rust agent guide](./agents/rust.md) — Laravel Rust skills, server boundaries, and coding conventions.
 - [Astryx development](./agents/frontend.md) — management platform, shared navigation, and permission checks.
+- [本地 Agent 通道](./agent-stream.md) — Volo WebSocket 鉴权、DSH 独立探活、企微通知与诊断回执。
 - [API contracts](./agents/api-contract.md) — JSON, Protobuf, and client generation.
 - [客户端鉴权规划](./agents/authentication.md) — 管理 Web 现行会话方案、小程序与 App 令牌、第三方签名、防重放和业务幂等验收。
 - [Database acceptance](./agents/database.md) — isolated PostgreSQL, Redis, and upgrade verification.

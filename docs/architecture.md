@@ -5,6 +5,8 @@ WearBase 在同一工作区维护 Laravel Rust + Volo-HTTP 服务端、后台 We
 | 位置 | 职责 |
 | --- | --- |
 | [apps/server](../apps/server) | Laravel 应用、Volo-HTTP 进程、后台 API 和 Rust 测试 |
+| [apps/dsh-agent](../apps/dsh-agent/README.md) | 本机 DSH 独立探活与企微通知、指标工具、诊断与批准后的离线验证 |
+| [apps/monitor](../apps/monitor/README.md) | 服务器独立探测、磁盘暂存与故障补报 |
 | [apps/web](../apps/web) | 后台 Web，使用同源 HTTP/JSON 访问服务端 |
 | [proto/wearbase/admin/v1](../proto/wearbase/admin/v1) | 登录、准入和 IAM 的共享消息及服务定义 |
 | [database/migrations](../database/migrations) | WearBase 业务表和初始数据迁移 |
@@ -28,6 +30,10 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 ```
 
 [console.rs](../apps/server/src/console.rs) 实现 `serve` 的监听和启动。[volo_adapter.rs](../apps/server/src/volo_adapter.rs) 处理连接信息、HTTP body 和流式响应与 Laravel 的适配。运维路由由路由组入口注册，健康检查、流式演示和 Laravel 会话演示的处理函数在 [operations.rs](../apps/server/src/http/handlers/operations.rs)。
+
+[本地 Agent 通道](agent-stream.md)使用同一个 Volo-HTTP 监听器。[适配器](../apps/server/src/volo_adapter.rs)仅对精确路径提取一次性升级句柄。[Laravel 处理函数](../apps/server/src/http/handlers/agent.rs)通过机器鉴权后才会返回 101。连接建立后只使用 JSON 文本帧，不经过管理 v1 RPC。
+
+[指标模块](../apps/server/src/integrations/traceway.rs)根据 Laravel 请求完成事件记录 HTTP 数据，并可独立采样 PG 和 Redis。[事件派发](../apps/server/src/service/dispatch.rs)在 PostgreSQL 管理租约和回执。[审批事务](../apps/server/src/sql_store/ops_admin.rs)复核权限和补丁。服务器监控以独立身份经回环接口补报，不能执行管理操作。故障记录与 Traceway 采集并行。通知订阅和诊断任务使用独立的 WebSocket 与凭据。只有本机 DSH 访问企业微信群机器人。完整时序见[设计](../specs/local-ai-agent-design.md)。
 
 ## 服务端模板基线与协议兼容
 

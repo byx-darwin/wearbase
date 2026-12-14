@@ -31,6 +31,7 @@ PYTHON
     python3 apps/server/tests/pb_api.py "$binary"
 ```
 
+- 本地 Agent 改动运行 `make test-agent-stream`，按[通道契约](../agent-stream.md)检查拒绝握手、回执重放和连接替换。插件和独立监控分别运行 `make test-dsh-agent`、`make test-monitor`。核实隔离 PostgreSQL、Redis、Docker 和候选路径后按同一文档运行 `make test-agent-live` 和 `make test-traceway-live`。
 - 启动与会话选 `smoke.py`，文件边界选 `bounded_file.py`，存储与通知选 `integrations_api.py`，传入同一候选路径。
 - 接口或中间件变更覆盖成功、拒绝和边界输入。核对 JSON 数字码及 `{code,msg,data?}`、PB 的 `google.rpc.Status` 首个详情 `wearbase.admin.v1.BusinessError`、HTTP 状态及适用的 `Allow`、`Retry-After`。涉及审计时比对 `X-Request-Id`。限流改动验证双协议共享额度、窗口到期和任一层拒绝时另一层不扣减。
 - 迁移、并发、企业登录和 Redis 按[数据库验收](database.md)执行维护库预检、候选校验、升级测试与分渠道回放。空库结果和旧数据升级结果分开报告。

@@ -1,0 +1,231 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { WebSocketServer } from 'ws'
+import { createNotifier, sendWeCom } from '../src/notifier.js'
+
+const frame = {
+  kind: 'notification',
+  id: randomBytes(16).toString('hex'),
+  revision: 7,
+  category: 'postgres.probe_failed',
+  status: 'awaiting_review',
+  occurrences: 2,
+}
+const ack = { kind: 'notification_ack', id: frame.id, revision: 7 }
+const token = randomBytes(32).toString('hex')
+async function fixture(t) {
+  const stateDir = await mkdtemp(join(tmpdir(), 'wb-notify-'))
+  const ws = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(ws, 'listening')
+  const config = {
+    url: 'ws://127.0.0.1:' + ws.address().port + '/api/v1/agent/notifications',
+    host: 'site.example',
+    allowInsecure: true,
+    stateDir,
+    healthUrl: 'https://site.example/health',
+  }
+  const resolve = async (ref) => (ref === 'WEARBASE_NOTIFY_TOKEN' ? token : 'mock')
+  const notifiers = []
+  t.after(async () => {
+    await Promise.all(notifiers.map((n) => n.stop()))
+    for (const s of ws.clients) s.terminate()
+    ws.close()
+    await rm(stateDir, { recursive: true, force: true })
+  })
+  const start = async (deps) => {
+    const notifier = createNotifier(config, {
+      resolve,
+      probe: async () => true,
+      backoffMs: 10,
+      spacingMs: 0,
+      ...deps,
+    })
+    notifiers.push(notifier)
+    const opened = once(ws, 'connection')
+    notifier.start()
+    const [socket, req] = await opened
+    assert.equal(req.headers.host, config.host)
+    assert.ok(req.headers['x-agent-token'] === token)
+    return { notifier, socket }
+  }
+  return { ws, config, start }
+}
+async function exchange(s, obj) {
+  const next = once(s, 'message')
+  s.send(JSON.stringify(obj))
+  return JSON.parse((await next)[0])
+}
+
+test('通知经本机发送成功后确认，重启去重，修订号隔离，心跳独立', { timeout: 5000 }, async (t) => {
+  const { start, config } = await fixture(t)
+  const messages = []
+  let release
+  const hold = new Promise((r) => (release = r))
+  const deliver = async (hook, text) => {
+    assert.equal(hook, 'mock')
+    messages.push(text)
+    await hold
+  }
+  const { socket, notifier } = await start({ deliver })
+  socket.send(JSON.stringify(frame))
+  const heartbeat = { kind: 'heartbeat' }
+  assert.deepEqual(await exchange(socket, heartbeat), heartbeat)
+  const receipt = once(socket, 'message')
+  release()
+  assert.deepEqual(JSON.parse((await receipt)[0]), ack)
+  assert.match(messages[0], /PostgreSQL.*等待审批/)
+  await notifier.stop()
+  const { socket: again } = await start({ deliver })
+  assert.deepEqual(await exchange(again, frame), ack)
+  assert.equal(messages.length, 1)
+  assert.deepEqual(await exchange(again, { ...frame, revision: 8 }), { ...ack, revision: 8 })
+  assert.equal(messages.length, 2)
+  assert.equal(JSON.parse(await readFile(join(config.stateDir, frame.id + '.json'), 'utf8')), 8)
+  const closed = once(again, 'close')
+  again.send(JSON.stringify({ ...frame, revision: 9, summary: 'private' }))
+  await closed
+  assert.equal(messages.length, 2)
+})
+
+test('企微失败不确认，重连重试，4409 后不抢占', { timeout: 5000 }, async (t) => {
+  const { ws, start } = await fixture(t)
+  let calls = 0
+  const { socket } = await start({
+    deliver: async () => {
+      if (++calls === 1) throw Error('errcode')
+    },
+  })
+  const retry = once(ws, 'connection')
+  socket.on('message', () => assert.fail('premature receipt'))
+  socket.send(JSON.stringify(frame))
+  const [resumed] = await retry
+  assert.deepEqual(await exchange(resumed, frame), ack)
+  assert.equal(calls, 2)
+  resumed.close(4409)
+  await once(resumed, 'close')
+  await sleep(90)
+  assert.equal(ws.clients.size, 0)
+})
+
+test('连续三次失败才本机报站点不可达，发送失败跨重启补发和恢复', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const samples = [false, false, true, false, false, false]
+  let attempts = 0
+  const { notifier } = await start({
+    probeMs: 15,
+    probe: async () => samples.shift() ?? false,
+    deliver: async () => {
+      attempts++
+      throw Error('offline')
+    },
+  })
+  while (!attempts) await sleep(10)
+  assert.equal(samples.length, 0)
+  await notifier.stop()
+  const messages = []
+  await start({ probeMs: 15, probe: async () => true, deliver: async (_, text) => messages.push(text) })
+  while (messages.length < 2) await sleep(10)
+  await sleep(70)
+  assert.equal(messages.length, 2)
+  assert.match(messages[0], /本机.*不可达/)
+  assert.match(messages[1], /本机.*恢复/)
+})
+
+test('拒绝非回环明文、不受信任的机器人地址及非 HTTPS 探活', async (t) => {
+  const { config } = await fixture(t)
+  for (const override of [
+    { url: 'ws://site.example/api/v1/agent/notifications' },
+    { url: config.url + '?x' },
+    { host: 'other\r\nHost:' },
+    { healthUrl: 'http://site.example/health' },
+  ]) {
+    assert.throws(() => createNotifier({ ...config, ...override }, {}))
+  }
+  await assert.rejects(sendWeCom('https://example.invalid/', 'x'), /invalid_webhook/)
+})
+
+test('Cordis 独立插件只用通知凭据，探活与企微返回内容都必须匹配', { timeout: 5000 }, async (t) => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const plugin = await import('../src/notifier.js')
+  const { EventEmitter } = await import('node:events')
+  const { default: https } = await import('node:https')
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { ws, config } = await fixture(t)
+  const host = new Context()
+  const hook = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=' + randomBytes(16).toString('hex')
+  const refs = []
+  host.provide('credentials', {
+    async resolve(ref) {
+      refs.push(ref)
+      return { value: ref === 'WEARBASE_NOTIFY_TOKEN' ? token : hook }
+    },
+  })
+  let accepted = false
+  const calls = []
+  const mock = t.mock.method(https, 'request', (url, opts, cb) => {
+    const req = new EventEmitter()
+    req.end = (body) => {
+      calls.push([new URL(url).host, opts.method])
+      const res = new EventEmitter()
+      res.statusCode = 200
+      res.complete = true
+      res.setEncoding = () => {}
+      cb(res)
+      res.emit('data', body ? JSON.stringify({ errcode: accepted ? 0 : 40001 }) : 'ok')
+      res.emit('end')
+    }
+    return req
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  })
+  await assert.rejects(sendWeCom(hook, 'test'), /webhook_rejected/)
+  accepted = true
+  const opened = once(ws, 'connection')
+  const service = await host.plugin(plugin, config)
+  try {
+    const [socket] = await opened
+    assert.deepEqual(await exchange(socket, frame), ack)
+    assert.deepEqual(refs, ['WEARBASE_NOTIFY_TOKEN', 'WEARBASE_WECOM_WEBHOOK'])
+    assert.equal(host.get('wearbaseNotifier').status().health, 'ok')
+    assert.equal(host.get('wearbaseNotifier').status().socket, 'connected')
+    assert.deepEqual(calls, [
+      ['qyapi.weixin.qq.com', 'POST'],
+      ['site.example', 'GET'],
+      ['qyapi.weixin.qq.com', 'POST'],
+    ])
+  } finally {
+    await service.dispose()
+  }
+})
+
+test('Kit 发布使用稳定的事件版本键，不读取 Webhook，失败时不确认', { timeout: 5000 }, async (t) => {
+  const { start, ws } = await fixture(t)
+  const keys = [],
+    refs = []
+  const { socket } = await start({
+    resolve: async (ref) => {
+      refs.push(ref)
+      return token
+    },
+    publish: async (text, key) => {
+      assert.match(text, /PostgreSQL/)
+      keys.push(key)
+      if (keys.length === 1) throw Error('unconfirmed')
+    },
+  })
+  const retry = once(ws, 'connection')
+  socket.send(JSON.stringify(frame))
+  const [next] = await retry
+  assert.deepEqual(await exchange(next, frame), ack)
+  assert.deepEqual(keys, Array(2).fill('incident:' + frame.id + ':7'))
+  assert.deepEqual([...new Set(refs)], ['WEARBASE_NOTIFY_TOKEN'])
+})

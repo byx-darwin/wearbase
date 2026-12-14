@@ -73,6 +73,9 @@ async fn integration_routes_require_authentication_in_both_transports() -> anyho
     let directory = tempfile::tempdir()?;
     let application = app::configure(feishu_env(&directory, "fixture-tenant"))?.try_create()?;
     for method in [
+        "AuditService/ListIncidents",
+        "AuditService/GetIncident",
+        "AuditService/ReviewIncident",
         "StorageService/GetProviderConfig",
         "StorageService/PutTestObject",
         "StorageService/GetResult",

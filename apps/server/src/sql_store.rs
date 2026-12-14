@@ -15,6 +15,7 @@ mod audit;
 mod departments;
 mod integration;
 mod menu_rules;
+mod ops_admin;
 mod profile_email;
 mod quota;
 mod replacement;

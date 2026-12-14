@@ -187,6 +187,7 @@ async fn dispatch_audited(
     }
     let outcome = match operation {
         SensitiveOperation::AssignRole => apply_audited!(service::iam::assign_role_with_audit),
+        SensitiveOperation::ReviewIncident => apply_audited!(service::ops_admin::review),
         SensitiveOperation::UpdateUser => apply_audited!(service::user_directory::update),
         SensitiveOperation::SaveDepartment => apply_audited!(service::departments::save),
         SensitiveOperation::SaveMenuRule => apply_audited!(service::menu_rules::save),
@@ -524,6 +525,20 @@ async fn dispatch_inner(
             let request: v1::SetRateLimitRuleRequest = decode(body)?;
             let response =
                 service::quota::set_rule(state, &principal, &session.token, &request).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "AuditService/ListIncidents" => {
+            let session = resolve_session(state, metadata, now).await?;
+            let principal = principal_for(state, &session).await?;
+            let response =
+                service::ops_admin::list(state, &principal, &session.token, &decode(body)?).await?;
+            Ok(PbOutcome::ok(&response, request_id))
+        }
+        "AuditService/GetIncident" => {
+            let session = resolve_session(state, metadata, now).await?;
+            let principal = principal_for(state, &session).await?;
+            let response =
+                service::ops_admin::get(state, &principal, &session.token, &decode(body)?).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AuditService/ListEvents" => {

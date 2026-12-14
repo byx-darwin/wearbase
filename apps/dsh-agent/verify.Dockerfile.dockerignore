@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/core/Cargo.toml
+!crates/server-support/Cargo.toml
+!apps/server/Cargo.toml
+!apps/web/package.json
+!apps/web/package-lock.json

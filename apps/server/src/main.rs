@@ -9,7 +9,6 @@ mod bounded_file;
 mod console;
 mod logging;
 pub mod order_logging;
-mod volo_adapter;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},

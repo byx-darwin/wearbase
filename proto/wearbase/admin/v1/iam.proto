@@ -251,6 +251,60 @@ message AssignRoleResponse {
 
 service AuditService {
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+  rpc ListIncidents(ListIncidentsRequest) returns (ListIncidentsResponse);
+  rpc GetIncident(GetIncidentRequest) returns (IncidentDetail);
+  rpc ReviewIncident(ReviewIncidentRequest) returns (IncidentSummary);
+}
+
+message ListIncidentsRequest {
+  optional string status = 1;
+  // Exclusive cursor from the previous page. Each page holds up to 20 incidents.
+  optional string before_id = 2;
+}
+
+message ListIncidentsResponse {
+  repeated IncidentSummary items = 1;
+  optional string next_before_id = 2;
+}
+
+message GetIncidentRequest {
+  string id = 1;
+}
+
+message IncidentSummary {
+  string id = 1;
+  string category = 2;
+  string summary = 3;
+  optional string request_id = 4;
+  string version = 5;
+  int64 occurrences = 6;
+  string created_at = 7;
+  string updated_at = 8;
+  string status = 9;
+  int64 revision = 10;
+}
+
+message IncidentDetail {
+  IncidentSummary incident = 1;
+  optional string diagnosis = 2;
+  optional string patch = 3;
+  optional string base_commit = 4;
+  optional string patch_sha256 = 5;
+  optional string reviewer_id = 6;
+  optional string review_note = 7;
+  optional string report = 8;
+  optional string mr_title = 9;
+  optional string mr_body = 10;
+}
+
+message ReviewIncidentRequest {
+  string id = 1;
+  int64 expected_revision = 2;
+  string patch_sha256 = 3;
+  // Explicit "approve" or "reject", never default a missing decision.
+  string decision = 4;
+  optional string review_note = 5;
+  string code = 6;
 }
 
 enum AuditMethod {
@@ -266,6 +320,7 @@ enum AuditMethod {
   AUDIT_METHOD_CONFIRM_PROFILE_EMAIL = 8;
   AUDIT_METHOD_SAVE_SMS_SCENE = 10;
   AUDIT_METHOD_SAVE_MENU_RULE = 11;
+  AUDIT_METHOD_REVIEW_INCIDENT = 12;
 }
 
 enum AuditOutcome {

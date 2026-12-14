@@ -61,6 +61,10 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 
 配置片段把 `/api/` 与 `/pb/` 转发到本机 Rust 服务，其余页面由 Web 提供。`/login/callback` 直接返回后台入口，并关闭该路径的 Nginx 访问日志，避免把企业授权回调参数写入访问日志。变更安装路径或本地监听端口时，同步修改片段中的 `root` 或 `proxy_pass`。验证 `nginx -t` 通过后，由环境管理员重新加载配置。
 
+## 可选的本地 Agent
+
+按[接入说明](agent-stream.md)设置专用机器凭据摘要与 TCP 对端白名单。在 Nginx 的 `/api/v1/agent/stream` 精确匹配块中配置 Agent 出口网段。默认只放行回环地址。使用多实例时将通道路由到单一实例。启用前先用 `make test-agent-stream` 在本地回放。
+
 ## 测试环境验收
 
 1. 通过 HTTPS 直接打开 `/login` 和 `/login/callback`，确认浏览器加载 Web 页面。访问 `/api/version`，核对返回的服务端版本与发布包一致。
@@ -114,3 +118,5 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 模板变量写作 `{{name}}`。变量名以英文字母或下划线开头，后续可用英文字母、数字和下划线，最长 48 字符。HTML 正文只允许在普通文本节点插入变量，例如 `<p>{{name}}</p>`。标签、属性、注释和脚本、样式、标题等特殊文本区使用静态内容。
 
 PostgreSQL 测试部署应运行 Laravel 的 `schedule:work` 或每分钟执行 `schedule:run`。存储结果和通知结果默认各保留 90 天，可分别设置 `STORAGE_RESULT_RETENTION_DAYS` 和 `NOTIFICATION_RESULT_RETENTION_DAYS`，取值为 1 至 365。调度任务每天清理过期结果，也可单独执行 `./wearbase-server integration-results:prune`。对象数据的清理由测试 Bucket 的前缀生命周期规则处理。
+
+需要诊断与审批时，先迁移事件表并核对 SQL、Redis、应用版本和机器身份。按[通道配置](agent-stream.md)区分指标读取、写入和依赖采集，依赖采集只启用一个实例。另按[独立监控](../apps/monitor/README.md)部署服务器探测服务。按[通知插件说明](../apps/dsh-agent/README.md#本机企微通知)在本机 DSH 单独启动通知订阅和 HTTPS 探活。服务器不持有群 Webhook。切换旧环境先排空监控投递队列，核对历史去重记录和待通知修订，再停用旧投递进程。后台审批和插件离线验证通过后，推送、建 MR、上线及开通真实通知仍需单独授权。

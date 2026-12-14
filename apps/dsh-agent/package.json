@@ -1,0 +1,61 @@
+{
+  "name": "@wearbase/dsh-agent",
+  "private": true,
+  "version": "0.1.4",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./tools": "./src/tools.js",
+    "./notifier": "./src/notifier.js",
+    "./reader": "./src/reader.js",
+    "./wecom": "./src/wecom.js"
+  },
+  "files": [
+    "src",
+    "patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./patch.yml"
+    },
+    "agentKit": {
+      "entries": [
+        "./src/agent-kit-entry.js"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "replay": "node test/replay.js",
+    "test:docker": "node --test test/docker.integration.js",
+    "check": "prettier --check src test && npm test"
+  },
+  "dependencies": {
+    "ws": "8.23.2"
+  },
+  "peerDependencies": {
+    "@baoyx/dsh-agent-kit": "^0.2.0 || ^0.3.0",
+    "@deepseek-ai/dsh-tools": "0.1.7-alpha.2 || 0.1.7-rc.2 || 0.3.0-rc.1 || 0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.4"
+  },
+  "devDependencies": {
+    "@baoyx/dsh-agent-kit": "0.2.0",
+    "@deepseek-ai/cordis": "4.0.4",
+    "@deepseek-ai/dsh-tools": "0.1.7-alpha.2",
+    "@deepseek-ai/schemastery": "~3.18.4",
+    "prettier": "3.6.2"
+  },
+  "overrides": {
+    "@baoyx/dsh-agent-kit": {
+      "@deepseek-ai/dsh-atomic-write": "0.1.7-alpha.2"
+    }
+  },
+  "prettier": {
+    "semi": false,
+    "singleQuote": true,
+    "printWidth": 110
+  }
+}

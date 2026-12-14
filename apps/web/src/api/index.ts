@@ -14,6 +14,7 @@ import type {
   VerifyTotpReplacementIdentityResponse,
 } from "../generated";
 import type {
+  IncidentDetail, IncidentSummary, ListIncidentsRequest, ListIncidentsResponse, ReviewIncidentRequest,
   DepartmentItem, ListDepartmentsResponse, ListAccessApplicationsRequest,
   ListAccessApplicationsResponse, SaveDepartmentRequest, UserItem, UpdateUserRequest,
 } from "../generated";
@@ -95,13 +96,24 @@ function isDepartment(value: unknown): value is DepartmentItem {
       (typeof value.memberCount === "number" && Number.isInteger(value.memberCount) && value.memberCount >= 0));
 }
 
+function isIncident(value: unknown): value is IncidentSummary {
+  return isObject(value) && typeof value.id === "string" && /^[0-9a-f]{32}$/.test(value.id) &&
+    isNonEmptyString(value.category) && isNonEmptyString(value.summary) &&
+    (value.requestId === undefined || typeof value.requestId === "string") &&
+    isNonEmptyString(value.version) && isAuditId(value.occurrences) && isAuditId(value.revision) &&
+    typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt)) &&
+    typeof value.updatedAt === "string" && Number.isFinite(Date.parse(value.updatedAt)) &&
+    typeof value.status === "string" && ["pending", "diagnosing", "diagnosed", "awaiting_review", "approved",
+      "validating", "prepared", "rejected", "failed"].includes(value.status);
+}
+
 function isAuditEvent(value: unknown): boolean {
   if (!isObject(value)) return false;
   const { eventId, requestId, actorUserId, method, occurredAt, outcome, businessCode } = value;
   return isAuditId(eventId) && typeof requestId === "string" &&
     /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
     (actorUserId === undefined || typeof actorUserId === "string") &&
-    (method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
+    (method === "AUDIT_METHOD_REVIEW_INCIDENT" || method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
       method === "AUDIT_METHOD_SET_STEP_UP_POLICY" || method === "AUDIT_METHOD_SET_STORAGE_CONFIG" ||
       method === "AUDIT_METHOD_SAVE_DEPARTMENT" || method === "AUDIT_METHOD_SAVE_MENU_RULE" ||
       method === "AUDIT_METHOD_SAVE_SMS_SCENE" || method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG" ||
@@ -645,6 +657,42 @@ export const api = {
       body: params,
       manual: true,
       validate: assertSetRolePermissionsResponse,
+    });
+  },
+
+  listIncidents(params: ListIncidentsRequest, options: ManualOptions = {}): Promise<ListIncidentsResponse> {
+    return request<ListIncidentsResponse>("/AuditService/ListIncidents", {
+      body: params, manual: options.manual,
+      validate(data) {
+        if (!isObject(data) || !Array.isArray(data.items) || data.items.length > 20 || !data.items.every(isIncident) ||
+          (data.nextBeforeId !== undefined && (!data.items.length || data.nextBeforeId !== data.items[data.items.length - 1]?.id))) {
+          throw invalidResponse();
+        }
+      },
+    });
+  },
+
+  getIncident(id: string, options: ManualOptions = {}): Promise<IncidentDetail> {
+    return request<IncidentDetail>("/AuditService/GetIncident", {
+      body: { id }, manual: options.manual,
+      validate(data) {
+        if (!isObject(data) || !isIncident(data.incident) || data.incident.id !== id ||
+            !["diagnosis", "patch", "baseCommit", "patchSha256", "reviewerId", "reviewNote", "report", "mrTitle", "mrBody"]
+              .every((key) => data[key] === undefined || typeof data[key] === "string")) throw invalidResponse();
+        if (data.incident.status === "awaiting_review" && (!isNonEmptyString(data.patch) ||
+            !isNonEmptyString(data.baseCommit) || typeof data.patchSha256 !== "string" ||
+            !/^[a-f0-9]{64}$/.test(data.patchSha256))) throw invalidResponse();
+      },
+    });
+  },
+
+  reviewIncident(body: ReviewIncidentRequest): Promise<IncidentSummary> {
+    return request<IncidentSummary>("/AuditService/ReviewIncident", {
+      body, manual: true,
+      validate(data) {
+        if (!isIncident(data) || data.id !== body.id || data.status !== (body.decision === "approve" ? "approved" : "rejected") ||
+            BigInt(data.revision) !== BigInt(body.expectedRevision) + 1n) throw invalidResponse();
+      },
     });
   },
 

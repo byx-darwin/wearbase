@@ -1811,6 +1811,124 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual((restored["inherited"], restored["maxRequests"], restored["revision"]), (True, 1000, "3"))
         self.assertEqual(invoke(0)[1].status, 200)
 
+    def _seed_incidents(self):
+        incident_id = "a" * 32
+        patch = "diff --git a/example.rs b/example.rs"
+        digest = hashlib.sha256(patch.encode()).hexdigest()
+        run_psql(self.database.dsn, f"""
+            TRUNCATE wearbase_incidents;
+            INSERT INTO wearbase_incidents (id, category, summary, version, created_at, updated_at,
+                status, diagnosis, patch, base_commit, patch_sha256, revision, attempts, notify_pending)
+            SELECT repeat(letter, 32), 'panic', 'worker', 'release', 1, 2, 'awaiting_review',
+                   'example', {sql_literal(patch)}, repeat('c', 40), '{digest}', 3, 2, false
+            FROM (VALUES ('a'), ('b')) AS inputs(letter);
+            INSERT INTO wearbase_incidents (id, category, summary, version, created_at, updated_at, status)
+            SELECT md5(n::text), 'http', 'route', 'release', 3, 3, 'diagnosed' FROM generate_series(1, 21) n;
+        """)
+        return incident_id, digest
+
+    def test_should_review_only_the_inspected_incident_and_record_audit(self):
+        incident_id, digest = self._seed_incidents()
+        headers, secret = self._bind_step_up_admin()
+        base = "/api/admin/v1/AuditService/"
+        pb = "/pb/admin/v1/AuditService/"
+        response, raw = http_request("POST", base + "ListIncidents", {"status": "diagnosed"}, headers)
+        self.assertEqual(response.status, 200)
+        page = envelope(raw)["data"]
+        self.assertEqual(len(page["items"]), 20)
+        self.assertNotIn("patch", page["items"][0])
+        response, raw = pb_request(pb + "ListIncidents", tag_bytes(1, b"diagnosed")
+                                   + tag_bytes(2, page["nextBeforeId"].encode()), headers)
+        self.assertEqual(response.status, 200)
+        last = parse(first_bytes(parse(raw), 1))
+        self.assertNotIn(first_str(last, 1), {item["id"] for item in page["items"]})
+        self.assertEqual(first_str(last, 9), "diagnosed")
+        response, raw = pb_request(pb + "GetIncident", tag_bytes(1, incident_id.encode()), headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        self.assertEqual(first_str(parse(raw), 5), digest)
+        self.assertEqual(first_varint(parse(first_bytes(parse(raw), 1)), 10), 3)
+        code = totp_code(secret, time.time())
+        request = {"id": incident_id, "expectedRevision": "3", "decision": "approve",
+                   "patchSha256": digest, "code": code, "reviewNote": "reviewed"}
+        review = base + "ReviewIncident"
+        self.assertEqual(http_request("POST", review, request, {**headers, "X-CSRF-Token": ""})[0].status, 401)
+        self.assertEqual(http_request("POST", review, {**request, "expectedRevision": "2"}, headers)[0].status, 409)
+        self.assertEqual(http_request("POST", review, {**request, "patchSha256": "0" * 64}, headers)[0].status, 409)
+        self.assertEqual(http_request("POST", review, {**request, "decision": ""}, headers)[0].status, 400)
+        response, raw = http_request("POST", review, request, headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(envelope(raw)["data"]["revision"], "4")
+        request_id = response.getheader("X-Request-Id")
+        _, raw = http_request("POST", base + "ListEvents", {"requestId": request_id}, headers)
+        audited = envelope(raw)["data"]["items"][0]
+        self.assertEqual((audited["method"], audited["actorUserId"], audited["businessCode"]),
+                         ("AUDIT_METHOD_REVIEW_INCIDENT", "admin", 200))
+        response, raw = http_request("POST", base + "GetIncident", {"id": incident_id}, headers)
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        detail = envelope(raw)["data"]
+        self.assertEqual((detail["reviewerId"], detail["reviewNote"], detail["incident"]["status"]),
+                         ("admin", "reviewed", "approved"))
+        self.assertEqual(fetch(self.database.dsn, "SELECT attempts || ':' || notify_pending::text "
+                               f"FROM wearbase_incidents WHERE id = '{incident_id}'"), "0:true")
+        self.assertEqual(http_request("POST", review, request, headers)[0].status, 409)
+        _, raw = http_request("POST", review, {**request, "id": "b" * 32}, headers)
+        self.assertEqual(envelope(raw)["code"], 40104)
+
+    def test_should_enforce_incident_rpc_scope_and_serialize_opposing_reviews(self):
+        incident_id, digest = self._seed_incidents()
+        headers, secret = self._bind_step_up_admin()
+        base = "/api/admin/v1/AuditService/"
+        run_psql(self.database.dsn, """
+            UPDATE user_roles SET role_id = 'viewer' WHERE user_id = 'admin';
+            INSERT INTO role_permissions (role_id, permission_code) VALUES
+                ('viewer', 'audit:read'), ('viewer', 'role:permission:write');
+            UPDATE roles SET allowed_rpcs = '["AuditService/ListIncidents"]' WHERE id = 'viewer';
+        """)
+        self.assertEqual(http_request("POST", base + "ListIncidents", {}, headers)[0].status, 200)
+        self.assertEqual(http_request("POST", base + "GetIncident", {"id": incident_id}, headers)[0].status, 403)
+        self.assertEqual(pb_request("/pb/admin/v1/AuditService/ReviewIncident", b"", headers)[0].status, 403)
+        run_psql(self.database.dsn, "UPDATE roles SET allowed_rpcs = NULL WHERE id = 'viewer'")
+        code = totp_code(secret, time.time())
+        request = {"id": incident_id, "expectedRevision": "3", "decision": "approve",
+                   "patchSha256": digest, "code": code}
+        payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
+                           tag_bytes(4, b"reject"), tag_bytes(6, code.encode())])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            approval = pool.submit(http_request, "POST", base + "ReviewIncident", request, headers)
+            rejection = pool.submit(pb_request, "/pb/admin/v1/AuditService/ReviewIncident", payload, headers)
+        statuses = (approval.result()[0].status, rejection.result()[0].status)
+        self.assertEqual(sorted(statuses), [200, 409])
+        expected = "approved" if statuses[0] == 200 else "rejected"
+        self.assertEqual(fetch(self.database.dsn,
+            f"SELECT status || ':' || revision FROM wearbase_incidents WHERE id = '{incident_id}'"), expected + ":4")
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_audit_events "
+            "WHERE method = 'AUDIT_METHOD_REVIEW_INCIDENT' AND business_code = 200"), "1")
+
+    def test_should_reject_incident_via_pb_only_after_authorization_and_atomic_audit(self):
+        incident_id, digest = self._seed_incidents()
+        headers, secret = self._bind_step_up_admin()
+        review = "/pb/admin/v1/AuditService/ReviewIncident"
+        payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
+                           tag_bytes(4, b"reject"), tag_bytes(6, totp_code(secret, time.time()).encode())])
+        run_psql(self.database.dsn, "DELETE FROM role_permissions WHERE permission_code = 'role:permission:write'")
+        self.assertEqual(pb_request(review, payload, headers)[0].status, 403)
+        run_psql(self.database.dsn, """
+            INSERT INTO role_permissions (role_id, permission_code) VALUES ('admin', 'role:permission:write');
+            ALTER TABLE admin_audit_events ADD CONSTRAINT fail_incident_audit
+                CHECK (method <> 'AUDIT_METHOD_REVIEW_INCIDENT' OR business_code <> 200);
+        """)
+        try:
+            self.assertEqual(pb_request(review, payload, headers)[0].status, 503)
+            self.assertEqual(fetch(self.database.dsn,
+                f"SELECT status FROM wearbase_incidents WHERE id = '{incident_id}'"), "awaiting_review")
+        finally:
+            run_psql(self.database.dsn, "ALTER TABLE admin_audit_events DROP CONSTRAINT fail_incident_audit")
+        response, raw = pb_request(review, payload, headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(first_str(parse(raw), 9), "rejected")
+        self.assertEqual(pb_request(review, payload, headers)[0].status, 409)
+
     def test_should_share_menu_rule_updates_and_audit_across_transports(self):
         path = "/admin/users"
         json_rpc = "/api/admin/v1/IamService/SaveMenuRule"

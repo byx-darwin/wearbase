@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { Eye } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
@@ -14,6 +15,7 @@ import { ListState } from "../components/ListState";
 import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { ForbiddenPage } from "./errors/ForbiddenPage";
+import { IncidentEvents } from "./IncidentEvents";
 import { OperationDrawer } from "./integrations/OperationDrawer";
 import "./integrations/operations.css";
 
@@ -26,6 +28,7 @@ export const methodLabels: Record<AuditMethod, string> = {
   AUDIT_METHOD_SAVE_SMS_SCENE: "保存短信验证码场景",
   AUDIT_METHOD_SET_NOTIFICATION_CONFIG: "保存通知渠道配置",
   AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT: "更换登录验证器",
+  AUDIT_METHOD_REVIEW_INCIDENT: "审批事件补丁",
   AUDIT_METHOD_UPDATE_USER: "变更用户资料",
   AUDIT_METHOD_SAVE_DEPARTMENT: "保存组织部门",
   AUDIT_METHOD_SAVE_MENU_RULE: "保存菜单规则",
@@ -103,6 +106,22 @@ function AuditDetail({ item, onClose }: { item: AuditEventItem; onClose: () => v
 }
 
 export function AuditEvents() {
+  const [params] = useSearchParams();
+  const incidents = params.get("tab") === "incidents";
+  return (
+    <>
+      <PageHeader title="审计记录" />
+      <RateLimitAlert />
+      <nav className="wearbase-operations-tabs" aria-label="审计视图">
+        <Link to="." aria-current={incidents ? undefined : "page"}>操作记录</Link>
+        <Link to="?tab=incidents" aria-current={incidents ? "page" : undefined}>故障事件</Link>
+      </nav>
+      {incidents ? <IncidentEvents /> : <AuditHistory />}
+    </>
+  );
+}
+
+function AuditHistory() {
   const queryClient = useQueryClient();
   const { blocked } = useRateLimit();
   const [draft, setDraft] = useState(emptyFilters);
@@ -154,8 +173,6 @@ export function AuditEvents() {
 
   return (
     <>
-      <PageHeader title="审计记录" />
-      <RateLimitAlert />
       <form className="card audit-filter" aria-label="筛选审计记录" onSubmit={search}>
         <div className="card__body">
           {validation ? <Alert kind="error">{validation}</Alert> : null}
