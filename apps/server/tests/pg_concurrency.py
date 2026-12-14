@@ -30,6 +30,7 @@ then the HTTP/PB parity scenarios against the same candidate binary:
 Environment:
     WEARBASE_TEST_PG_ADMIN_URL  admin connection to an empty maintenance DB
     WEARBASE_BINARY            candidate binary (or pass it as argv[1])
+    WEARBASE_PREVIOUS_BINARY   optional older server for the migration upgrade test
     PSQL                       psql executable (default: psql)
     WEARBASE_TEST_DINGTALK_FLOW Run DingTalk's Volo/JSON/PB fixture flow when set to 1
     WEARBASE_TEST_FEISHU_FLOW   Run Feishu's Volo/JSON/PB fixture flow when set to 1
@@ -63,15 +64,13 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 
 from admin_api import totp_code
+from replay_env import local_redis, process_environment
 
-BINARY_REQUESTED = bool(
-    os.environ.get("WEARBASE_BINARY")
-    or (len(sys.argv) > 1 and not sys.argv[1].startswith("-"))
-)
-BINARY = Path(
-    os.environ.get("WEARBASE_BINARY")
-    or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else "")
-).resolve()
+ARG_BINARY = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ""
+ENV_BINARY = os.environ.get("WEARBASE_BINARY", "")
+BINARY_REQUESTED = bool(ARG_BINARY or ENV_BINARY)
+BINARY = Path(ARG_BINARY or ENV_BINARY).resolve()
+PREVIOUS = os.environ.get("WEARBASE_PREVIOUS_BINARY", "")
 ADMIN_URL = os.environ.get("WEARBASE_TEST_PG_ADMIN_URL", "")
 LEGACY_DATABASE_URL = os.environ.get("DATABASE_URL", "")
 PSQL = os.environ.get("PSQL", "psql")
@@ -195,10 +194,7 @@ def psql_argv(url):
 
 def psql_environment(url):
     parts = _split(url)
-    environment = {**os.environ}
-    for key in ("PGPASSWORD", "PGHOST", "PGPORT", "PGUSER", "PGDATABASE",
-                "PGHOSTADDR", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE"):
-        environment.pop(key, None)
+    environment = process_environment()
     if parts.password:
         environment["PGPASSWORD"] = unquote(parts.password)
     return environment
@@ -396,22 +392,8 @@ class IsolatedDatabase:
 
 def clean_environment(**overrides):
     """Builds a subprocess environment without ambient database credentials."""
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("GIT_CONFIG_", "GIT_"))
-    }
-    for key in (
-        "DATABASE_URL",
-        "WEARBASE_TEST_PG_ADMIN_URL",
-        "WEARBASE_BINARY",
-        "PGPASSWORD",
-        "PGHOST",
-        "PGPORT",
-        "PGUSER",
-        "PGDATABASE",
-    ):
-        environment.pop(key, None)
+    environment = process_environment()
+    environment["PSQL"] = PSQL
     environment.update({key: str(value) for key, value in overrides.items()})
     return environment
 
@@ -422,6 +404,7 @@ def server_environment(dsn):
         APP_KEY="base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
         SERVER_ADDR="127.0.0.1:0",
         DATABASE_URL=dsn,
+        REDIS_URL=local_redis(),
         STORE_DRIVER="sql",
         SESSION_DRIVER="memory",
         CACHE_STORE="memory",
@@ -434,10 +417,10 @@ def server_environment(dsn):
     )
 
 
-def migrate(database):
+def migrate(database, binary=BINARY):
     database.verify_target()
     result = subprocess.run(
-        [str(BINARY), "migrate", "--force"],
+        [str(binary), "migrate", "--force"],
         env=server_environment(database.dsn),
         text=True,
         capture_output=True,
@@ -910,6 +893,40 @@ class IsolationGuardTest(unittest.TestCase):
 # ── Isolated real-PostgreSQL acceptance ─────────────────────────────────────
 
 
+@unittest.skipUnless(PREVIOUS, "set WEARBASE_PREVIOUS_BINARY to exercise a real schema upgrade")
+class PgUpgradeTest(unittest.TestCase):
+    def test_should_preserve_existing_accounts_grants_and_applications(self):
+        database = IsolatedDatabase.create(ADMIN_URL)
+        self.addCleanup(database.drop)
+        migrate(database, Path(PREVIOUS).resolve())
+        run_psql(database.dsn, """
+            INSERT INTO users (id, subject, display_name, status, revision)
+                VALUES ('upgrade-user', 'upgrade-member', 'Member', 'ACTIVE', 7);
+            INSERT INTO roles (id, name, revision) VALUES ('upgrade-role', 'Member role', 4);
+            INSERT INTO role_permissions (role_id, permission_code) VALUES ('upgrade-role', 'user:read');
+            INSERT INTO user_roles (user_id, role_id) VALUES ('upgrade-user', 'upgrade-role');
+            INSERT INTO access_applications (id, subject, display_name, status, revision)
+                VALUES ('upgrade-request', 'upgrade-applicant', 'Applicant', 'PENDING', 3);
+        """)
+        snapshot = """
+            SELECT u.subject, u.display_name, u.status, u.revision, r.id, r.name, r.revision, rp.permission_code
+            FROM users u JOIN user_roles ur ON ur.user_id = u.id
+            JOIN roles r ON r.id = ur.role_id JOIN role_permissions rp ON rp.role_id = r.id
+            WHERE u.id = 'upgrade-user' ORDER BY r.id, rp.permission_code;
+            SELECT subject, display_name, status, revision FROM access_applications WHERE id = 'upgrade-request';
+        """
+        before = fetch(database.dsn, snapshot)
+        self.assertEqual(len(before.splitlines()), 2)
+        applied = "SELECT count(*) FROM migrations;"
+        initial_count = int(fetch(database.dsn, applied))
+        migrate(database)
+        self.assertGreater(int(fetch(database.dsn, applied)), initial_count, "baseline has no pending migrations")
+        self.assertEqual(fetch(database.dsn, snapshot), before)
+        self.assertEqual(fetch(database.dsn, """
+            SELECT grantable_role_ids IS NULL AND allowed_rpcs IS NULL FROM roles WHERE id = 'upgrade-role';
+        """), "t")
+
+
 class PgBootstrapTest(unittest.TestCase):
     def setUp(self):
         self.database = IsolatedDatabase.create(ADMIN_URL)
@@ -1025,9 +1042,10 @@ class PgBootstrapTest(unittest.TestCase):
             "0\n0",
         )
 
-        self.run_admission_fixture(
-            "DINGTALK", "test_should_run_dingtalk_admission_from_bootstrap_to_logout_over_http_and_pb"
-        )
+        with self.subTest(admission="DINGTALK"):
+            self.run_admission_fixture(
+                "DINGTALK", "test_should_run_dingtalk_admission_from_bootstrap_to_logout_over_http_and_pb"
+            )
 
     def test_should_bind_only_the_configured_feishu_first_admin(self):
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
@@ -1066,9 +1084,10 @@ class PgBootstrapTest(unittest.TestCase):
                   "SELECT count(*) FROM admin_sessions;"),
             "0\n0",
         )
-        self.run_admission_fixture(
-            "FEISHU", "test_should_run_feishu_admission_and_returning_totp_over_http_and_pb"
-        )
+        with self.subTest(admission="FEISHU"):
+            self.run_admission_fixture(
+                "FEISHU", "test_should_run_feishu_admission_and_returning_totp_over_http_and_pb"
+            )
 
     def test_should_replay_wecom_admission_and_session(self):
         if os.environ.get("WEARBASE_TEST_WECOM_FLOW") != "1":
@@ -1080,10 +1099,11 @@ class PgBootstrapTest(unittest.TestCase):
         )
 
     def run_admission_fixture(self, provider, test):
-        if os.environ.get(f"WEARBASE_TEST_{provider}_FLOW") != "1":
-            return
+        flag = f"WEARBASE_TEST_{provider}_FLOW"
+        if os.environ.get(flag) != "1":
+            self.skipTest(f"enable the {provider} fixture with {flag}=1")
         self.database.verify_target()
-        redis = os.environ.get("REDIS_URL", "")
+        redis = local_redis()
         self.assertIn(urlsplit(redis).hostname, ("127.0.0.1", "localhost"),
                       f"{provider} fixtures require an isolated local Redis URL")
         env = clean_environment(**{
@@ -1091,11 +1111,13 @@ class PgBootstrapTest(unittest.TestCase):
             f"WEARBASE_{provider}_TEST_REDIS_URL": redis,
             f"WEARBASE_{provider}_TEST_RUN_ID": self.database.run_id,
         })
-        subprocess.run(
+        result = subprocess.run(
             ["cargo", "test", "--offline", "--locked", "-p", "wearbase-server", "--lib",
              test, "--", "--ignored"],
             cwd=Path(__file__).resolve().parents[3], env=env, check=True, timeout=180,
+            stdout=subprocess.PIPE, text=True,
         )
+        self.assertIn("1 passed; 0 failed", result.stdout, f"{provider} library fixture did not run")
 
     def test_should_allow_only_one_concurrent_first_admin(self):
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -2704,7 +2726,21 @@ def _refuse_or_skip_missing_admin(force=False):
     return 0
 
 
+def binary_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def main():
+    if ARG_BINARY and ENV_BINARY and BINARY != Path(ENV_BINARY).resolve():
+        print("refusing: candidate argument conflicts with WEARBASE_BINARY", file=sys.stderr)
+        return 2
+    if PREVIOUS and BINARY_REQUESTED and Path(PREVIOUS).resolve() == BINARY:
+        print("refusing: previous binary must differ from candidate", file=sys.stderr)
+        return 2
     if "--preflight-only" in sys.argv:
         if not ADMIN_URL:
             return _refuse_or_skip_missing_admin(force=True)
@@ -2727,9 +2763,25 @@ def main():
             file=sys.stderr,
         )
         return 2
+    try:
+        local_redis()
+        candidate_hash = binary_digest(BINARY)
+        print(f"candidate {BINARY} sha256={candidate_hash}", flush=True)
+        if PREVIOUS:
+            previous = Path(PREVIOUS).resolve()
+            if not previous.is_file() or not os.access(previous, os.X_OK):
+                raise ValueError("previous binary is missing or not executable")
+            previous_hash = binary_digest(previous)
+            if previous_hash == candidate_hash:
+                raise ValueError("previous binary has the same content as candidate")
+            print(f"previous {previous} sha256={previous_hash}", flush=True)
+    except (OSError, ValueError) as error:
+        print(f"refusing: {error}", file=sys.stderr)
+        return 2
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
     suite.addTests(loader.loadTestsFromTestCase(IsolationGuardTest))
+    suite.addTests(loader.loadTestsFromTestCase(PgUpgradeTest))
     suite.addTests(loader.loadTestsFromTestCase(PgBootstrapTest))
     suite.addTests(loader.loadTestsFromTestCase(PgAcceptanceTest))
     result = unittest.TextTestRunner(verbosity=2).run(suite)

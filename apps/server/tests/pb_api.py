@@ -15,7 +15,6 @@ import base64
 import hashlib
 import hmac
 import http.client
-import os
 import struct
 import subprocess
 import sys
@@ -24,6 +23,8 @@ import time
 import unittest
 from http.cookies import SimpleCookie
 from pathlib import Path
+
+from replay_env import memory_environment
 
 
 BINARY = Path(sys.argv.pop(1)).resolve()
@@ -129,19 +130,7 @@ class PbApiTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         log = Path(self.directory.name) / "server.log"
         stderr_path = Path(self.directory.name) / "stderr.log"
-        environment = {
-            **os.environ,
-            "APP_ENV": "testing",
-            "SERVER_ADDR": "127.0.0.1:0",
-            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
-            "SESSION_DRIVER": "memory",
-            "CACHE_STORE": "memory",
-            "QUEUE_CONNECTION": "sync",
-            "SESSION_SECURE_COOKIE": "false",
-            "PUBLIC_ORIGIN": "https://admin.example.test",
-            "ENTERPRISE_PROVIDER": "mock",
-            "RATE_LIMIT": str(rate_limit),
-        }
+        environment = memory_environment(RATE_LIMIT=str(rate_limit))
         with log.open("wb") as output, stderr_path.open("wb") as errors:
             self.server = subprocess.Popen(
                 [BINARY, "serve", "--port", "0"],

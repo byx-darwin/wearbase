@@ -1,12 +1,14 @@
-# Astryx 管理后台对接
+# WearBase 管理平台与 Astryx
+
+Astryx 是 WearBase 管理平台的界面与交互基础。日常开发从[平台入口](../apps/web/src/main.tsx)和[业务页面](../apps/web/src/pages)开始。涉及样式、布局或操作流程时，对照 [Astryx 原版实现](../apps/web/astryx/src)，将改动落实到接入 WearBase 服务端的页面。
 
 模板基准为 2026-12-11 交接快照，SHA-256 为 `80c7c648b5a835959db37e55f81de343db27c1f94908d3b78aeb71e2784d28c3`。WearBase 基准为 `dev` 的 `24a3fe97`。本轮按确认移除了应用工作区、应用能力维护、按应用分配角色权限和应用级限额的交付要求。
 
 ## 启动与路由
 
-真实入口位于 [apps/web](../apps/web)。开发时 Vite 将同源 `/api` 转发至 `WEARBASE_ADMIN_API_TARGET`，默认 `http://127.0.0.1:8080`。服务端 `PUBLIC_ORIGIN` 应匹配浏览器地址。生产构建通过同源 `/api/admin/v1` 使用服务端会话 Cookie 和 CSRF 凭据。工作区由 `/admin` 进入，企业回调使用 `/login/callback`。此前的存储、短信、限流深链接可继续打开对应页面及标签。
+从仓库根目录运行 `npm --prefix apps/web run dev` 启动管理平台。开发时 Vite 将同源 `/api` 转发至 `WEARBASE_ADMIN_API_TARGET`，默认 `http://127.0.0.1:8080`。服务端 `PUBLIC_ORIGIN` 应匹配浏览器地址。生产构建通过同源 `/api/admin/v1` 使用服务端会话 Cookie 和 CSRF 凭据。工作区由 `/admin` 进入，企业回调使用 `/login/callback`。此前的存储、短信、限流深链接可继续打开对应页面及标签。
 
-[独立演示](../apps/web/astryx/README.md) 保留原始模板的 MSW、演示账号和浏览器存储。使用独立来源运行 `npm run dev:demo`，或从同一目录执行 `npm run test:demo`。真实入口和发布产物均不注册演示 Worker。
+[原版页面的离线环境](../apps/web/astryx/README.md)使用 MSW、测试账号和浏览器存储。从仓库根目录运行 `npm --prefix apps/web run dev:demo` 预览，或运行 `npm --prefix apps/web run test:demo` 回归。管理平台开发和预览端口为 `5173`、`4173`，原版为 `5174`、`4174`。均采用严格端口。管理平台的开发入口和发布产物均不注册 MSW Worker。若浏览器曾在相同来源运行旧版离线页面，使用干净的浏览器上下文，并检查无 Worker 和 `/api/mock/` 请求。
 
 ## 功能与接口对照
 
@@ -31,11 +33,7 @@
 
 ## 验收范围
 
-模板回归使用原始源码和离线演示数据。WearBase 联调使用本地 Volo-HTTP、真实 Cookie 和 CSRF、隔离 PostgreSQL 和 Redis，以及受控的企业身份和云通道夹具。 `apps/web/astryx/tests-live/workspace.spec.ts` 通过本地真实接口验证工作台、部门、审批和用户管理。在运行中的隔离测试环境使用 `WEARBASE_LIVE_TEST_URL` 指定前端的本地地址，从 `apps/web/astryx` 运行：
-
-```sh
-npm exec playwright test -- --config playwright.wearbase.config.ts
-```
+管理平台 Vitest 使用 MSW 模拟接口，原版 Playwright 使用离线数据。[管理平台浏览器联调](../apps/web/astryx/tests-live/workspace.spec.ts)通过本地 Volo-HTTP、Cookie 和 CSRF 验证工作台、部门、审批和用户管理。按[验证清单](agents/verification.md)启动套件，分别记录使用的身份夹具、存储驱动和实际覆盖的接口。数据库验收另用隔离的 PostgreSQL 和 Redis。
 
 受控夹具用于复验企业身份协议和交互。实际扫码与回调白名单、真实 OSS/COS 读写、阿里云和腾讯云真机收件、正式 SMTP 投递仍需要各自的受控环境验收。
 

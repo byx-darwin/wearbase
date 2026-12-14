@@ -1,5 +1,7 @@
 # GitHub issue tracker
 
+Before opening an issue or posting a comment, route suspected vulnerabilities and leaked credentials through the [private reporting policy](../../SECURITY.md). Authorization to post an ordinary ticket does not authorize disclosure.
+
 WearBase specifications and tickets live in [byx-darwin/wearbase Issues](https://github.com/byx-darwin/wearbase/issues). Run `rgf` from the WearBase checkout and verify `origin` points at that repository before writing to the tracker.
 
 - Find related work with `rgf issue list --state open` and read a candidate with `rgf issue view <number>` and `rgf issue comments <number>`.

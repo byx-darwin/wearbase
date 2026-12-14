@@ -6,15 +6,15 @@ Only the latest release is actively supported with security patches.
 
 ## Reporting a Vulnerability
 
-**Do not open a public issue.** Instead, report vulnerabilities privately:
+**Keep suspected vulnerabilities and exposed credentials private.** Exclude sensitive details from public issues, PRs, comments, logs and screenshots.
 
-1. Email the maintainers directly (do not use public channels).
+1. Prepare a redacted report for the maintainers. Agents must obtain explicit authorization before sending it by private email. If no verified private contact is available, ask the user for the destination.
 2. Allow up to 7 days for an initial response.
 3. We will coordinate disclosure after a fix is released.
 
 ## Security Expectations
 
-This repository is a Rust workspace template. Users are responsible for following the security guidelines in `CLAUDE.md`, including:
+Follow the shared [WearBase guidelines](AGENTS.md) and the [Rust security rules](docs/agents/rust.md).
 
 - Never committing `.env` files or secrets.
 - Running `cargo audit` and `cargo deny check` on dependency changes.

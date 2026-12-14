@@ -13,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+from replay_env import local_redis, process_environment
+
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 HAS_SESSION = "redis" != "off"
@@ -27,9 +29,12 @@ class ServerSmokeTest(unittest.TestCase):
             (Path(self.directory.name) / ".env").write_text(dotenv, encoding="utf-8")
         log = Path(self.directory.name) / "server.log"
         environment = {
-            **os.environ, "APP_ENV": app_env, "SERVER_ADDR": address, **settings
+            **process_environment(), "APP_ENV": app_env, "SERVER_ADDR": address, **settings
         }
-        environment.pop("APP_URL", None)
+        if redis := local_redis():
+            environment["REDIS_URL"] = redis
+        else:
+            environment["SESSION_DRIVER"] = "memory"
         if HAS_SESSION:
             key = base64.b64encode(os.urandom(32)).decode("ascii")
             environment["APP_KEY"] = f"base64:{key}"
@@ -98,8 +103,7 @@ class ServerSmokeTest(unittest.TestCase):
         for setting in ("LOG_CHANNEL=stderr,daily", "LOG_DAILY_CUSTOM=old-policy"):
             with self.subTest(setting=setting), tempfile.TemporaryDirectory() as root:
                 (Path(root) / ".env").write_text(setting + "\n", encoding="utf-8")
-                env = {key: value for key, value in os.environ.items()
-                       if key != "LOG_CHANNEL" and not key.startswith("LOG_DAILY_")}
+                env = process_environment()
                 result = subprocess.run([BINARY, "route:list"], cwd=root, env=env,
                                         capture_output=True, text=True, timeout=8)
                 self.assertNotEqual(result.returncode, 0)

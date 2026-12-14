@@ -142,6 +142,33 @@ jobs:
             sudo apt-get install --no-install-recommends -y postgresql-client
           fi
 
+      - name: Build the pre-upgrade server for migration changes
+        if: github.event_name == 'pull_request' && hashFiles('apps/server/tests/pg_concurrency.py') != ''
+        env:
+          BASE_REV: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git diff --quiet "$BASE_REV" HEAD -- database/migrations apps/server/database/queue-migrations; then
+            exit 0
+          fi
+          # A template-only base has no WearBase accounts to seed. Use the
+          # preceding schema on the source branch for the first promotion.
+          has_schema() {
+            git ls-tree -r --name-only "$1" -- database/migrations | grep -E '[.]rs$' >/dev/null
+          }
+          if ! has_schema "$BASE_REV"; then
+            BASE_REV=$(git log -2 --first-parent --format=%H "$PR_HEAD" -- database/migrations | sed -n '2p')
+            if [[ -z "$BASE_REV" ]] || ! has_schema "$BASE_REV"; then
+              echo "No prior business schema. Only fresh database checks apply."
+              exit 0
+            fi
+          fi
+          echo "Upgrade baseline: $BASE_REV"
+          previous=$(mktemp -d "$RUNNER_TEMP/wearbase-previous.XXXXXXXX")
+          git archive "$BASE_REV" | tar -x -C "$previous"
+          (cd "$previous" && cargo build --locked -p wearbase-server --target-dir "$previous/target")
+          echo "WEARBASE_PREVIOUS_BINARY=$previous/target/debug/wearbase-server" >> "$GITHUB_ENV"
+
       - name: Exercise the WearBase server over HTTP and Protobuf
         if: hashFiles('apps/server/tests/pg_concurrency.py') != ''
         working-directory: ${{ steps.project.outputs.directory }}
@@ -153,6 +180,7 @@ jobs:
           WEARBASE_TEST_PG_ADMIN_URL: postgresql://postgres:wearbase-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
           make check-agent-sync
+          make test-guards
           for suite in smoke bounded_file admin_api pb_api integrations_api pg_concurrency; do
             python3 "apps/server/tests/$suite.py" target/debug/wearbase-server
           done

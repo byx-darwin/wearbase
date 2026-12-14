@@ -32,7 +32,7 @@ audit: ## Run security audit (deps + supply chain)
 	@cargo audit
 	@cargo vet check 2>/dev/null || echo "cargo-vet not configured; run 'cargo vet init' to set up"
 
-ci: lint test audit ## Run lint, tests, and dependency audit
+ci: check-agent-sync test-guards lint test audit ## Run lint, tests, and dependency audit
 
 install-tools: ## Install development toolchain
 	@pip install pre-commit 2>/dev/null || echo "Install pre-commit manually"
@@ -41,7 +41,6 @@ install-tools: ## Install development toolchain
 	@cargo install cargo-nextest --locked 2>/dev/null || true
 	@cargo install cargo-vet --locked 2>/dev/null || true
 	@cargo install typos-cli 2>/dev/null || true
-	@cargo install cargo-release --locked 2>/dev/null || true
 	@which gitleaks >/dev/null 2>&1 || echo "Install gitleaks: https://github.com/gitleaks/gitleaks#installing"
 	@pre-commit install
 	@echo "Run 'pre-commit run --all-files' to verify."
@@ -63,29 +62,16 @@ coverage: ## Generate test coverage report
 docs: ## Generate and open API documentation
 	@cargo doc --no-deps --open
 
-release-dry-run: ## Preview release without executing
-	@cargo release --dry-run
-
 update-submodule: ## Update git submodules recursively
 	@git submodule update --init --recursive --remote
 
-check-agent-sync: ## Verify shared agent instructions and the Claude import
-	@test -s AGENTS.md || { \
-		echo "AGENTS.md must contain the shared project instructions." >&2; \
-		exit 1; \
-	}
-	@test -f CLAUDE.md && grep -Fxq '@AGENTS.md' CLAUDE.md || { \
-		echo "CLAUDE.md must import the shared guide with @AGENTS.md." >&2; \
-		exit 1; \
-	}
+check-agent-sync: ## Verify the Claude import and local agent guide links
+	@python3 scripts/check_agent_sync.py
 
-release: ## Tag and publish a release
-	@cargo release tag --execute
-	@git cliff -o CHANGELOG.md
-	@git commit -a -n -m "chore: update CHANGELOG.md" || true
-	@git push origin main
-	@cargo release push --execute
+test-guards: ## Test agent instructions and process isolation without external services
+	@python3 -B scripts/test_agent_checks.py
+	@python3 -B apps/server/tests/test_replay_safety.py
 
 .PHONY: help build check run test test-watch fmt clippy lint audit ci install-tools install \
-        watch bench coverage docs release-dry-run \
-        update-submodule check-agent-sync release
+        watch bench coverage docs test-guards \
+        update-submodule check-agent-sync

@@ -11,7 +11,6 @@ import hashlib
 import hmac
 import http.client
 import json
-import os
 from http.cookies import SimpleCookie
 from pathlib import Path
 import struct
@@ -20,6 +19,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from replay_env import memory_environment
 
 
 def totp_code(secret_b32, now):
@@ -39,19 +40,7 @@ class AdminApiTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         log = Path(self.directory.name) / "server.log"
         stderr_path = Path(self.directory.name) / "stderr.log"
-        environment = {
-            **os.environ,
-            "APP_ENV": "testing",
-            "SERVER_ADDR": "127.0.0.1:0",
-            "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
-            "SESSION_DRIVER": "memory",
-            "CACHE_STORE": "memory",
-            "QUEUE_CONNECTION": "sync",
-            "SESSION_SECURE_COOKIE": "false",
-            "PUBLIC_ORIGIN": "https://admin.example.test",
-            "ENTERPRISE_PROVIDER": "mock",
-            **overrides,
-        }
+        environment = memory_environment(**overrides)
         self.stderr_path = stderr_path
         with log.open("wb") as output, stderr_path.open("wb") as errors:
             self.server = subprocess.Popen(
