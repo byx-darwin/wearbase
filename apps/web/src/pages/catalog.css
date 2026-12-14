@@ -1,0 +1,12 @@
+.wb-catalog__table :is(th[scope="row"], td) code { overflow-wrap: anywhere; }
+.wb-catalog__table th[scope="row"] { color: var(--text); }
+.wb-catalog__details { margin: 0; }
+.wb-catalog__details dt { color: var(--muted); font-weight: 600; margin-block: 1rem 0.25rem; }
+.wb-catalog__details dt:first-child { margin-block-start: 0; }
+.wb-catalog__details dd { margin: 0; overflow-wrap: anywhere; }
+.wb-catalog__details ul { padding-inline-start: 1.3rem; }
+.wb-catalog__details li + li { margin-block-start: 0.3rem; }
+
+@media (max-width: 700px) {
+  .wb-catalog__table th[scope="row"] { display: block; padding: 0.6rem 0.8rem; border-block-end: 0; }
+}

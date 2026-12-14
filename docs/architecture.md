@@ -1,124 +1,99 @@
-# Architecture
+# WearBase 架构
 
-This document describes the workspace layout of `wearbase` and the rationale behind it.
+WearBase 在同一工作区维护 Laravel Rust + Volo-HTTP 服务端、后台 Web 和两端共用的 Protobuf 契约。
 
-## Workspace Layout
+| 位置 | 职责 |
+| --- | --- |
+| [apps/server](../apps/server) | Laravel 应用、Volo-HTTP 进程、后台 API 和 Rust 测试 |
+| [apps/web](../apps/web) | 后台 Web，使用同源 HTTP/JSON 访问服务端 |
+| [proto/wearbase/admin/v1](../proto/wearbase/admin/v1) | 登录、准入和 IAM 的共享消息及服务定义 |
+| [database/migrations](../database/migrations) | WearBase 业务表和初始数据迁移 |
+| [crates/core](../crates/core) | 工作区共享的 Rust 代码 |
 
-```
-wearbase/
-├── apps/
-│   └── cli/          # Binary crate — CLI entry point
-├── crates/
-│   └── core/         # Library crate — public API, domain types
-├── docs/             # Project documentation
-├── specs/            # Feature specifications
-├── Cargo.toml        # Workspace manifest
-├── Makefile          # Automation targets
-└── CLAUDE.md         # Agent guide
-```
+## 启动和请求路径
 
-## Crate Roles
+[main.rs](../apps/server/src/main.rs) 读取进程环境、装配进程日志并运行 Laravel 命令。生产进程和进程内 HTTP 测试共用 [app::configure](../apps/server/src/app.rs)，它注册业务及队列迁移，装配 AppState，并交给 [routes/mod.rs](../apps/server/src/routes/mod.rs) 注册路由组。[config.rs](../apps/server/src/config.rs) 解析 WearBase 运行配置，[deployment.rs](../apps/server/src/deployment.rs) 提供部署版本。
 
-### `crates/` — Libraries
+```text
+main.rs → app::configure
+             └─ Laravel Application（配置、迁移、AppState、路由组）
 
-Library crates hold the public API, domain types, business logic, and core abstractions. They are:
-
-- **Reusable**: other tools and libraries can depend on them.
-- **Testable**: unit tests and doc tests cover the logic without needing a binary.
-- **Versioned**: each library crate has its own semver, changelog entry, and API stability guarantees.
-
-The main library crate is `crates/core`. It exposes:
-
-- Domain types (with `Debug`, `Serialize`/`Deserialize`, conversion traits).
-- `thiserror`-based error enums.
-- Pure functions and async workflows for core operations.
-
-### `apps/` — Binaries
-
-Binary crates are thin entry points. They:
-
-- Parse CLI arguments via `clap`.
-- Load and merge configuration.
-- Set up logging and signal handlers.
-- Wire libraries together and call into `crates/core`.
-- Handle process exit codes.
-
-Binaries should contain minimal logic. If a function is complex enough to unit-test, it belongs in a library crate.
-
-## Dependency Flow
-
-```
-apps/cli  ──depends on──>  crates/core
+Volo-HTTP → volo_adapter.rs → Laravel 路由
+                                 ├─ /api/admin/v1 → JSON handler ─────────────┐
+                                 └─ /pb/admin/v1  → PB handler → PB dispatch ┤
+                                                                             ↓
+                                                        service/ → domain/ 和 store.rs
+                                                                          ├─ sql_store.rs → PostgreSQL
+                                                                          └─ short_term.rs → Redis
 ```
 
-The dependency arrow is one-way: binaries depend on libraries, never the reverse. `crates/core` must not depend on any `apps/` crate. This enforces:
+[console.rs](../apps/server/src/console.rs) 实现 `serve` 的监听和启动。[volo_adapter.rs](../apps/server/src/volo_adapter.rs) 处理连接信息、HTTP body 和流式响应与 Laravel 的适配。运维路由由路由组入口注册，健康检查、流式演示和 Laravel 会话演示的处理函数在 [operations.rs](../apps/server/src/http/handlers/operations.rs)。
 
-- **Compile-time isolation**: changing a binary does not recompile libraries.
-- **API boundaries**: the library has no knowledge of CLI flags, config file paths, or logging backends.
-- **Testability**: library tests are fast and deterministic; they do not need a CLI harness.
+## 服务端模板基线与协议兼容
 
-## When to Add a New Crate vs a New Module
+服务端传输层集成自 rust-lib-template 的 `57b38579c589690bc21d887c73f61d47d2e6a6a2`。模板的 PB 编解码和双层配额接口由 [server-support](../crates/server-support/src/lib.rs) 提供。WearBase 继续解析业务规则并执行原有的 Redis 原子计数，跨实例的 Redis 窗口以纪元对齐，本地内存窗口从首次使用起算。 [模板提交](https://github.com/byx-darwin/rust-lib-template/commit/57b38579c589690bc21d887c73f61d47d2e6a6a2)
 
-| Situation                                      | Action                                    |
-|------------------------------------------------|-------------------------------------------|
-| New domain type or pure logic                  | Add a `pub mod` to `crates/core`.         |
-| Functionality reused by multiple binaries      | New library crate under `crates/`.        |
-| New binary (CLI, daemon, migration tool)       | New crate under `apps/`.                  |
-| Private implementation detail                  | `mod` (non-`pub`) in the relevant crate.  |
-| Third-party integration (e.g., database)       | New library crate if it pulls in many deps; otherwise a module in `core` behind a feature flag. |
+[HTTP 错误边界](../apps/server/src/http/errors.rs) 在 Laravel 路由器之前为 `/api` 和 `/pb` 生成服务端请求 ID。该 ID 贯穿内核、`X-Request-Id` 响应头和敏感操作审计。框架错误按路径输出 WearBase 原有 JSON `{code,msg,data?}` 或 `google.rpc.Status`，PB 第一项详情仍是 `wearbase.admin.v1.BusinessError`。例如未知路由和错误方法使用业务码 `40401`，HTTP 分别保留 `404` 和 `405`。请求体超过 Laravel 接口上限时，HTTP 保留 `413`，业务码为 `40001`，字段原因为 `body/too_large`。响应保留 `Allow`、`Retry-After` 等协议头。
 
-### Crate splitting guidelines
+## 修改入口
 
-Split to a new library crate when:
+| 要改的内容 | 从这里开始 | 对应验证 |
+| --- | --- | --- |
+| 应用装配、路由组、启动参数 | [app.rs](../apps/server/src/app.rs)、[routes/mod.rs](../apps/server/src/routes/mod.rs)、[console.rs](../apps/server/src/console.rs) | [application_routes.rs](../apps/server/tests/application_routes.rs)、[smoke.py](../apps/server/tests/smoke.py) |
+| JSON 接口、HTTP 状态、浏览器 Cookie | [routes/api.rs](../apps/server/src/routes/api.rs)、[http/handlers/api.rs](../apps/server/src/http/handlers/api.rs)、[Web API 客户端](../apps/web/src/api/client.ts) | [admin_api.py](../apps/server/tests/admin_api.py) |
+| 二进制 Protobuf 接口、错误和元数据 | [routes/pb.rs](../apps/server/src/routes/pb.rs)、[http/handlers/pb_http.rs](../apps/server/src/http/handlers/pb_http.rs)、[pb_transport.rs](../apps/server/src/pb_transport.rs) | [pb_api.py](../apps/server/tests/pb_api.py)、[pb_replay.rs](../apps/server/tests/pb_replay.rs) |
+| 企业登录、准入审批、权限、TOTP | [service](../apps/server/src/service) 下的 `auth.rs`、`access.rs`、`iam.rs`、`security.rs` 和 [domain](../apps/server/src/domain) | [access_flow.rs](../apps/server/tests/access_flow.rs)、对应的 HTTP/PB 测试 |
+| 持久化、事务和短期认证状态 | [store.rs](../apps/server/src/store.rs)、[sql_store.rs](../apps/server/src/sql_store.rs)、[short_term.rs](../apps/server/src/short_term.rs)、[业务迁移](../database/migrations) | [pg_concurrency.py](../apps/server/tests/pg_concurrency.py)、相关 Rust 测试 |
+| 请求或响应字段、共享服务定义 | [Proto 源文件](../proto/wearbase/admin/v1)、[Rust 生成配置](../apps/server/build.rs)、[Web 生成命令](../apps/web/package.json) | 两端契约、生成漂移及调用测试 |
 
-1. The module has significantly different dependencies (e.g., `crates/db` with `sqlx`).
-2. The module has an independent release cadence.
-3. Multiple binaries need it but `core` does not.
-4. The compilation unit is large enough to benefit from parallel builds.
+- JSON 路由交给 Laravel 的 `api` 组添加 `/api` 前缀。Protobuf 声明完整的 `/pb` 路径，并通过自身的传输检查进入服务层。`/session` 属于 Laravel 的 `web` 组，演示框架会话。WearBase 后台登录和会话由后台处理函数及共享认证服务负责。
+- 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
+- 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
 
-Keep modules together when:
+角色分配和角色权限变更默认要求 TOTP，差异预览由原有的业务确认配置管理。拥有 `security:policy:manage` 的会话可通过 `SecurityService.ListStepUpPolicies` 和 `SetStepUpPolicy` 读取和保存每项策略，默认有效期为 120 秒，可设为 30 至 600 秒。数据库迁移向内置管理员角色授予此权限并推进角色版本。内置管理员保留此权限，以便在分配策略管理角色后仍可管理策略。
 
-1. They share the same dependency graph.
-2. They evolve together and share types.
-3. The API surface is small and the crate-count overhead is not justified.
+`SecurityService.VerifyStepUp` 校验已绑定的验证器，签发绑定会话、目标、变更内容、目标版本和策略版本的单次票据。两项 IAM 写入在同一个事务中复查当前权限和策略，并消费所需的票据及差异确认凭据。更新策略会使该操作的旧票据失效。登录和逐笔验证共用 TOTP 的已使用时间步。
 
-## Workspace Cargo.toml
+角色权限配置支持同时保存「可授予角色」。只有当前持有内置管理员角色的会话可修改委派范围，原有权限的检查继续生效。旧角色默认按权限子集判断。配置了明确范围的账号只能授予范围内的角色，多角色的明确范围取并集。明确范围为空时不允许委派。角色分配和带角色的入职审批在同一事务复核权限与委派范围。角色权限预览和逐笔 TOTP 凭据绑定所提交的完整范围，修改通过既有的角色权限审计记录。
 
-The root `Cargo.toml` is a workspace manifest:
+角色编辑也可限定「接口授权」，目标须是已注册的受保护 RPC。旧角色继承现有权限判断。多个角色的明确接口范围取并集，明确范围为空时禁止调用受范围控制的接口。后台从同一次 PostgreSQL 请求规则查询读取有效会话、接口授权和限流配置，JSON 与 Protobuf 共用判定。接口授权和原有业务权限必须同时通过。
 
-```toml
-[workspace]
-members = ["crates/*", "apps/*"]
-resolver = "3"
+内置管理员负责设置接口范围。更改范围或向成员新增带接口范围的角色时，服务端在提交变更的事务内注销受影响成员的会话，成员重新登录后按新范围使用后台。内置管理员的会话保留。登录、退出、会话恢复、个人安全、逐笔校验、公开申请证明和菜单加载仍走原有入口。
 
-[workspace.package]
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-repository = "https://github.com/byx-darwin/rust-lib-template"
+## 个人安全
 
-[workspace.lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
-missing_debug_implementations = "warn"
+登录后的「个人详情」复用已配置企业身份提供方重新核验。服务端把 OAuth 状态绑定到当前会话及独立的浏览器 Cookie。更换登录验证器需要同一会话的企业身份核验、原设备动态码及新设备动态码。服务端一次性消费重验挑战和原码的时间步。新设备确认后，服务端在同一事务替换密钥、撤销该用户尚未消费的逐笔验证凭据，并写入审计。原设备立即无法用于后续登录。验证器更换不影响已登录会话。
+
+`ProfileService` 供登录用户读取、绑定及更改本人的已验证邮箱。邮箱验证沿用已配置的 SMTP 收件范围，挑战绑定当前会话与收件地址，有效期 5 分钟，最多尝试 5 次。每个账号间隔至少 60 秒且每小时最多发送 5 次，所有会话共用额度。PostgreSQL 用应用密钥加密保存已绑定邮箱、待确认地址及验证码，确认时同事务消费挑战和写入审计。邮箱是个人联系方式。
+
+## 敏感操作审计
+
+角色分配、角色权限变更及策略保存使用服务端生成的 `X-Request-Id`。操作成功与审计记录在同一个 PostgreSQL 事务中提交。通过限流检查后的业务拒绝会记录请求 ID、已验证的操作者、操作、时间和业务码，首次差异预览属于确认流程。提交失效确认凭据时，即使接口返回新预览，仍记录本次拒绝。记录只存这些元数据。
+
+`AuditService.ListEvents` 供具备 `audit:read` 的会话查询，支持关联 ID、操作者 ID、操作、结果、RFC 3339 时间范围以及游标分页。时间范围包括开始、不包括结束。迁移授予内置管理员审计读取权限并递增角色版本，授权其他角色需要操作者本身拥有审计权限。
+
+审计默认保留 90 天。可通过 `AUDIT_RETENTION_DAYS` 配置 1 至 365 天。查询按保留期过滤，PostgreSQL 模式的 Laravel 调度器每日运行 `audit:prune` 删除过期记录。部署可由现有调度进程运行 `schedule:run` 或 `schedule:work`，也可用服务器二进制执行 `audit:prune`。升级时先运行数据库迁移。
+
+## 接口和个人限流
+
+拥有 `rate-limit:manage` 的运营管理员可在「限流配置」查看、保存或恢复接口额度。服务端按已注册的 RPC 名称识别接口。JSON 和 Protobuf 共用计数，JSON 的 `GET /api/admin/v1/session` 对应 `AuthService/GetSession`。已登录、未登录和鉴权失败的请求都计入实际调用的接口。
+
+旧配置 `RATE_LIMIT` 和 `RATE_WINDOW_SECONDS` 作为每个接口的部署默认值，未设置时为每 60 秒 100 次。升级前核对取值，`RATE_LIMIT` 接受 0 至 4,294,967,295，`RATE_WINDOW_SECONDS` 接受 1 至 4,294,967,295。无效配置会使启动报错。迁移后，每个接口独立计算。管理员可覆盖为每窗口 1 至 1,000,000 次，窗口为 1 至 3,600 秒。规则写入 PostgreSQL 并校验版本。迁移授予内置管理员管理限流的权限，并推进其角色版本。已有客户端提交角色修改时可以省略这项新增权限，服务端会为内置管理员保留。更新或恢复默认后，该接口从新规则版本的窗口重新计数。
+
+多实例部署须共用 PostgreSQL、Redis、`RATE_LIMIT_NAMESPACE` 及相同的部署默认值。Redis 以自身时钟对齐固定窗口，在同一次原子操作中检查和增加计数。升级时先应用数据库迁移，再统一更新同一部署的服务实例。默认每个用户无个人额度。运营管理员可在「限流配置 → 个人额度」按用户 ID 查询、设置或移除个人额度。个人和接口规则共用 `RateLimitService.GetRule`、`SetRule`，每次选择一个目标。规则配置存入 `admin_personal_limits`，移除后保留版本。个人额度只按未过期且存在的服务端会话关联用户计算，同一用户的多个会话共用跨接口计数。携带会话 Cookie 且被浏览器 Fetch Metadata 明确标为跨源的请求只计接口额度，并在进入会话业务前被拒绝。没有该元数据的旧客户端继续按原会话规则处理。
+
+Redis 在同一次脚本中读取两个窗口，通过两层检查才扣减。任一层不足时不扣减另一层。JSON 和 Protobuf 超限均返回 `42901`、`Retry-After` 和作用域 `ENDPOINT`、`PERSONAL` 或 `BOTH`。两层都超限时返回较长的剩余等待时间。Web 按作用域显示提示，个人等待状态随当前失败请求保留。
+
+## 本地验证
+
+从工作区根目录执行。
+
+```sh
+make fmt
+cargo test --locked --workspace --all-features
+cargo build --locked -p wearbase-server
+python3 apps/server/tests/admin_api.py target/debug/wearbase-server
+python3 apps/server/tests/pb_api.py target/debug/wearbase-server
 ```
 
-All crates inherit `[workspace.package]` and `[workspace.lints]` via:
-
-```toml
-[package]
-name = "core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[lints]
-workspace = true
-```
-
-## Compile Time Strategy
-
-- Library crates compile in parallel.
-- A binary change only re-links the final binary; library crates remain cached.
-- CI pipelines can build and test libraries before building binaries.
-- Feature flags in library crates allow consumers to pull in only what they need.
+JSON/PB 进程测试使用内存驱动和模拟身份。检查真实 Redis 会话时给 `smoke.py` 提供隔离的测试 `REDIS_URL`。使用 PostgreSQL 验证迁移及并发时先读 [pg_concurrency.py](../apps/server/tests/pg_concurrency.py) 的环境和隔离约定。

@@ -1,71 +1,23 @@
 # Release Process
 
-This document describes the release workflow for `wearbase`.
+Each WearBase release includes Linux server archives and a matching admin Web archive. The [deployment guide](./deployment.md) describes how to run the pair behind one HTTPS origin.
 
 ## Prerequisites
 
-- Push access to the main repository.
-- `cargo-release` and `git-cliff` installed (run `make install-tools`).
-- `GITHUB_TOKEN` set for GitHub API access (changelog generation, release uploads).
+- Permission to push release tags to the project repository.
+- `git-cliff` for checking release notes locally.
 
 ## Release Checklist
 
-1. **Ensure the branch is clean and up to date**
+1. **Confirm the approved release commit.** Verify that its tree contains the server and Web changes and that the commit has passed the PR checks.
 
-   ```bash
-   git checkout main
-   git pull --rebase origin main
-   git status  # should be clean
-   ```
+2. **Verify the candidate.** Follow the [verification checklist](agents/verification.md) for Rust, Web, protocol compatibility, isolated data upgrades and supply-chain checks. Record any missing evidence. Check the release notes with `git cliff --unreleased --preview`.
 
-2. **Run the full CI gate locally**
+3. **Confirm the exact target.** Review version and changelog changes before tagging. Confirm the approved commit SHA, a new `v*` tag, and permission to push that tag. Stop on an existing tag or a mismatch. Keep unrelated local changes out of the release.
 
-   ```bash
-   make build
-   make test
-   make lint
-   cargo audit
-   cargo deny check
-   ```
+4. **Publish only the approved tag.** Create the tag at the approved SHA, verify its peeled commit, and push only that tag. Verify the remote tag and the [release workflow](../.github/workflows/build.yml) for the same commit. No branch push or automatic commit is required.
 
-3. **Check that changelog is current**
-
-   ```bash
-   git cliff --unreleased --preview
-   ```
-
-   Verify all merged changes are represented and well-phrased.
-
-4. **Bump version and update changelog**
-
-   Use `cargo-release` to handle version bump, tag, and push:
-
-   ```bash
-   make release
-   ```
-
-   This runs `cargo release patch` (or `minor`/`major` as appropriate), which:
-   - Bumps the version in `Cargo.toml` files.
-   - Updates inter-crate dependency versions.
-   - Commits the version bump.
-   - Creates a signed tag.
-   - Pushes the commit and tag.
-
-5. **Verify CI release build**
-
-   The CI pipeline triggers on tags matching `v*`. Verify the build passes and binaries are attached to the GitHub Release.
-
-6. **Publish to crates.io (if applicable)**
-
-   ```bash
-   cargo publish -p core
-   ```
-
-   Wait for `core` to be available before publishing dependent crates.
-
-7. **Update Homebrew formula (if applicable)**
-
-   See [Homebrew](#homebrew) below.
+5. **Verify artifacts.** Confirm the release contains `wearbase-server-<version>-<target>.tar.gz`, `wearbase-web-<version>.tar.gz`, and `checksums.sha256`. Check both archives. The Web archive contains `dist/`, the Nginx routing fragment and the deployment guide. Test the matching archives only in the authorized environment.
 
 ## Conventional Commits
 
@@ -94,146 +46,3 @@ docs: add CLI patterns guide
 chore(deps): bump clap to 4.5
 feat!: drop support for legacy TOML format
 ```
-
-## git-cliff Configuration
-
-`git-cliff` generates the changelog from conventional commit history. Minimal `cliff.toml`:
-
-
-```toml
-[changelog]
-header = "# Changelog\n"
-body = """
-{% for group, commits in commits | group_by(attribute="group") %}
-## {{ group | upper_first }}
-{% for commit in commits %}
-- {{ commit.message | upper_first }}
-{%- endfor %}
-{% endfor %}
-"""
-trim = true
-
-[git]
-conventional_commits = true
-filter_unconventional = true
-split_commits = false
-commit_parsers = [
-    { message = "^feat", group = "Features" },
-    { message = "^fix", group = "Bug Fixes" },
-    { message = "^docs", group = "Documentation" },
-    { message = "^perf", group = "Performance" },
-    { message = "^refactor", group = "Refactor" },
-    { message = "^style", group = "Styling" },
-    { message = "^test", group = "Testing" },
-    { message = "^chore", group = "Chores" },
-    { message = "^revert", group = "Reverts" },
-]
-```
-
-
-Generate a preview:
-
-```bash
-git cliff --unreleased --preview
-```
-
-## cargo-release Workflow
-
-`cargo-release` is configured in `release.toml` at the workspace root:
-
-
-```toml
-# release.toml
-consolidate-commits = true
-pre-release-commit-message = "chore: release {{ version }}"
-tag-message = "{{ version }}"
-tag-name = "v{{ version }}"
-push = true
-sign-commit = true
-sign-tag = true
-```
-
-
-Release commands:
-
-```bash
-# Patch release (0.1.0 -> 0.1.1)
-cargo release patch --execute
-
-# Minor release (0.1.1 -> 0.2.0)
-cargo release minor --execute
-
-# Major release (0.2.0 -> 1.0.0)
-cargo release major --execute
-
-# Dry run (no changes)
-cargo release patch
-```
-
-## Homebrew Formula
-
-### Option 1: Manual formula
-
-After a GitHub Release with attached binaries, update the Homebrew formula:
-
-```ruby
-# Formula/wearbase.rb
-class Wearbase < Formula
-  desc "Short description of wearbase"
-  homepage "https://github.com/byx-darwin/wearbase"
-  url "https://github.com/byx-darwin/wearbase/releases/download/v0.1.0/wearbase-aarch64-apple-darwin.tar.gz"
-  sha256 "<sha256>"
-  version "0.1.0"
-  license "MIT"
-
-  def install
-    bin.install "wearbase"
-  end
-
-  test do
-    system "#{bin}/wearbase --version"
-  end
-end
-```
-
-### Option 2: cargo-dist
-
-Use `cargo-dist` for automated release building and Homebrew formula generation. Configure `dist.toml`:
-
-```toml
-# dist.toml
-[dist]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
-installers = ["homebrew"]
-tap = "byx-darwin/homebrew-tap"
-```
-
-Then release with:
-
-```bash
-cargo dist build
-cargo dist plan
-```
-
-## cargo-binstall Metadata
-
-Add `[package.metadata.binstall]` to `apps/cli/Cargo.toml` so users can install with `cargo binstall`:
-
-```toml
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
-bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-```
-
-Users can then install via:
-
-```bash
-cargo binstall wearbase
-```
-
-## Post-Release
-
-- Verify the GitHub Release has correct binaries and changelog.
-- Announce on relevant channels.
-- Update downstream projects that depend on the library crates.

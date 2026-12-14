@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+from replay_env import process_environment
+
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 
@@ -22,14 +24,13 @@ class BoundedFiles(unittest.TestCase):
         self.root = Path(sandbox.name)
         self.logs = self.root / "storage/logs/bounded/default"
         self.env = {
-            **{k: v for k, v in os.environ.items() if not k.startswith(("LOG_", "APP_LOG_", "OTEL_"))},
+            **process_environment(),
             "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode(),
             "SERVER_ADDR": "127.0.0.1:0",
             "APP_ENV": "production",
             "RUST_LOG": "warn",
             "OTEL_SDK_DISABLED": "true",
         }
-        self.env.pop("APP_URL", None)
         (self.root / ".env").write_text(
             "APP_LOG_BOUNDED_FILE=true\nAPP_LOG_FILE_LEVEL=debug\n"
             "APP_LOG_FILE_MAX_BYTES=4096\nAPP_LOG_FILE_TOTAL_BYTES=8192\n"

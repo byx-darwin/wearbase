@@ -1,0 +1,44 @@
+.personal-profile { max-width: 800px; }
+.profile-heading {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 13px;
+  padding: 20px 22px; border-bottom: 1px solid var(--line);
+}
+.profile-heading .avatar { flex: 0 0 43px; width: 43px; height: 43px; font-size: 19px; }
+.profile-identity { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.profile-heading h2 { font-size: 20px; }
+.profile-heading p { margin-top: 3px; }
+.profile-facts {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 19px 24px; padding: 20px 22px 24px;
+}
+.profile-facts dt { color: var(--muted); font-size: 13px; }
+.profile-facts dd { margin-top: 4px; overflow-wrap: anywhere; }
+@media (max-width: 530px) {
+  .profile-heading, .profile-facts { padding-inline: 15px; }
+  .profile-facts { gap: 14px 12px; }
+}
+
+.profile-sections { display: grid; gap: 16px; }
+.profile-email { padding: 20px 22px; }
+.profile-email-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.profile-email-heading h2 { font-size: 17px; }
+.profile-email-heading p { margin-top: 5px; overflow-wrap: anywhere; }
+.profile-email-heading .action { flex: none; }
+.profile-email-form { display: grid; gap: 13px; max-width: 420px; margin-top: 16px; }
+.profile-email-form .actions { justify-content: flex-start; flex-wrap: wrap; }
+.profile-demo-code { font-size: 13px; color: var(--muted); }
+.profile-demo-code code { color: var(--ink); font-weight: 650; }
+@media (max-width: 530px) {
+  .profile-email { padding-inline: 15px; }
+}
+
+.profile-device { padding: 20px 22px; }
+.profile-device-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.profile-device-heading h2 { font-size: 17px; }
+.profile-device-heading p, .profile-device-notice { margin-top: 5px; }
+.profile-device-heading :is(.text-button, .action) { flex: none; }
+.profile-device-form { display: grid; min-width: 0; gap: 13px; max-width: 420px; margin-top: 16px; }
+.profile-device-form .actions { justify-content: flex-start; }
+@media (max-width: 530px) {
+  .profile-device { padding-inline: 15px; }
+}

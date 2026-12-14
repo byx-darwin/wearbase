@@ -1,0 +1,39 @@
+.wb-login {
+  --text: #172923;
+  --muted: #4f6359;
+  --border: #dce5de;
+  --primary: #145d4f;
+  --primary-hover: #104b40;
+  --focus: var(--primary);
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 32px 16px;
+  background: radial-gradient(ellipse at top left, #e1eee6, transparent 65%), #f5f7f5;
+  color: var(--text);
+  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+.wb-login__card {
+  width: min(100%, 440px);
+  padding: clamp(24px, 5vw, 38px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+}
+.wb-login__brand, .wb-login__note { display: flex; align-items: center; gap: 10px; }
+.wb-login__brand { margin-block-end: 30px; color: var(--primary); }
+.wb-login__brand-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: #123a32;
+  color: white;
+}
+.wb-login__card h1 { font-size: 27px; font-weight: 700; }
+.wb-login__description { margin-block: 6px 24px; color: var(--muted); }
+.wb-login__actions { display: grid; gap: 12px; }
+.wb-login__actions > .btn { min-height: 42px; border-radius: 8px; }
+.wb-login__links { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 24px; margin-block: 16px; }
+.wb-login__note { justify-content: center; gap: 5px; color: var(--muted); font-size: 12px; }

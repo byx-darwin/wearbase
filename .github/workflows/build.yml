@@ -4,11 +4,13 @@ on:
   push:
     branches:
       - main
+      - dev
     tags:
       - v*
   pull_request:
     branches:
       - main
+      - dev
   workflow_dispatch:
 
 permissions:
@@ -23,8 +25,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-latest, macos-15, windows-latest]
+        platform: [ubuntu-latest]
     runs-on: ${{ matrix.platform }}
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_PASSWORD: wearbase-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,16 +134,56 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         run: cargo test --locked --workspace --all-features
 
-      - name: Exercise Windows file rotation and hard-link protection
-        if: runner.os == 'Windows' && hashFiles('cargo-generate.toml') != ''
-        shell: bash
+      - name: Ensure the PostgreSQL client is available
+        if: hashFiles('apps/server/tests/pg_concurrency.py') != ''
         run: |
-          source_dir=$(mktemp -d)
-          git archive HEAD | tar -xf - -C "$source_dir"
-          cargo +stable generate --path "$source_dir" --destination "$RUNNER_TEMP" --name template-storage-ci --vcs none --no-workspace --silent --define 'project_kind=server' --define 'description=Windows storage tests'
-          cd "$RUNNER_TEMP/template-storage-ci"
-          cargo generate-lockfile
-          cargo test --locked -p template-storage-ci-server bounded_file::
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y postgresql-client
+          fi
+
+      - name: Build the pre-upgrade server for migration changes
+        if: github.event_name == 'pull_request' && hashFiles('apps/server/tests/pg_concurrency.py') != ''
+        env:
+          BASE_REV: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git diff --quiet "$BASE_REV" HEAD -- database/migrations apps/server/database/queue-migrations; then
+            exit 0
+          fi
+          # A template-only base has no WearBase accounts to seed. Use the
+          # preceding schema on the source branch for the first promotion.
+          has_schema() {
+            git ls-tree -r --name-only "$1" -- database/migrations | grep -E '[.]rs$' >/dev/null
+          }
+          if ! has_schema "$BASE_REV"; then
+            BASE_REV=$(git log -2 --first-parent --format=%H "$PR_HEAD" -- database/migrations | sed -n '2p')
+            if [[ -z "$BASE_REV" ]] || ! has_schema "$BASE_REV"; then
+              echo "No prior business schema. Only fresh database checks apply."
+              exit 0
+            fi
+          fi
+          echo "Upgrade baseline: $BASE_REV"
+          previous=$(mktemp -d "$RUNNER_TEMP/wearbase-previous.XXXXXXXX")
+          git archive "$BASE_REV" | tar -x -C "$previous"
+          (cd "$previous" && cargo build --locked -p wearbase-server --target-dir "$previous/target")
+          echo "WEARBASE_PREVIOUS_BINARY=$previous/target/debug/wearbase-server" >> "$GITHUB_ENV"
+
+      - name: Exercise the WearBase server over HTTP and Protobuf
+        if: hashFiles('apps/server/tests/pg_concurrency.py') != ''
+        working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+          WEARBASE_TEST_DINGTALK_FLOW: '1'
+          WEARBASE_TEST_FEISHU_FLOW: '1'
+          WEARBASE_TEST_WECOM_FLOW: '1'
+          WEARBASE_TEST_PG_ADMIN_URL: postgresql://postgres:wearbase-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+        run: |
+          make check-agent-sync
+          make test-guards
+          for suite in smoke bounded_file admin_api pb_api integrations_api pg_concurrency; do
+            python3 "apps/server/tests/$suite.py" target/debug/wearbase-server
+          done
 
       - name: Set up Python for generated project checks
         if: runner.os == 'Linux' && hashFiles('cargo-generate.toml') != ''
@@ -178,6 +241,42 @@ jobs:
             )
           done
 
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Verify and build the admin web app
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Package the admin web app
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'ci' }}
+        run: |
+          version=${RELEASE_TAG#v}
+          mkdir -p artifacts
+          tar --exclude='dist/mockServiceWorker.js' -czf "artifacts/wearbase-web-$version.tar.gz" \
+            -C apps/web dist -C "$GITHUB_WORKSPACE" deploy/nginx-wearbase.conf docs/deployment.md
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: wearbase-web
+          path: artifacts/wearbase-web-*.tar.gz
+          if-no-files-found: error
+
   # ── MSRV check ─────────────────────────────────────────────
   msrv:
     runs-on: ubuntu-latest
@@ -234,35 +333,15 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
             cross: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
             cross: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
-            ext: ""
-            archive: tar.gz
             cross: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            ext: ""
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            ext: ""
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            ext: ".exe"
-            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -314,8 +393,6 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          EXE_EXT: ${{ matrix.ext }}
-          ARCHIVE_FORMAT: ${{ matrix.archive }}
         run: |
           BINARY_TARGETS=$(cargo metadata --locked --no-deps --format-version 1 | jq -ej '
             [.packages[].targets[] | select(.kind == ["bin"]) | .name]
@@ -323,19 +400,11 @@ jobs:
             | if length > 0 then join(" ") else error("Expected at least one binary target") end
           ')
           read -r -a BIN_NAMES <<< "$BINARY_TARGETS"
-          BIN_FILES=()
-          for name in "${BIN_NAMES[@]}"; do
-            BIN_FILES+=("$name$EXE_EXT")
-          done
           RELEASE_DIR="target/$TARGET/release"
-          ARCHIVE_NAME="${BIN_NAMES[0]}-${GITHUB_REF_NAME#v}-$TARGET.$ARCHIVE_FORMAT"
+          ARCHIVE_NAME="${BIN_NAMES[0]}-${GITHUB_REF_NAME#v}-$TARGET.tar.gz"
           cd "$RELEASE_DIR"
 
-          if [[ "$ARCHIVE_FORMAT" == tar.gz ]]; then
-            tar czf "$ARCHIVE_NAME" "${BIN_FILES[@]}"
-          else
-            7z a -tzip "$ARCHIVE_NAME" "${BIN_FILES[@]}"
-          fi
+          tar czf "$ARCHIVE_NAME" "${BIN_NAMES[@]}"
 
           sha256sum -- "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256"
           printf 'archive=%s/%s\n' "$RELEASE_DIR" "$ARCHIVE_NAME" >> "$GITHUB_OUTPUT"
@@ -350,7 +419,7 @@ jobs:
 
   # ── GitHub Release ─────────────────────────────────────────
   release:
-    needs: build-binaries
+    needs: [build-binaries, build-web]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
@@ -372,7 +441,7 @@ jobs:
       - name: Generate checksums file
         working-directory: artifacts
         run: |
-          sha256sum -- *.tar.gz *.zip > checksums.sha256
+          sha256sum -- *.tar.gz > checksums.sha256
 
       - name: Generate changelog
         uses: orhun/git-cliff-action@v4

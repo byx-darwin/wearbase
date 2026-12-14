@@ -1,0 +1,155 @@
+.integration-workspace {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  container: integration / inline-size;
+}
+
+.integration-list { min-width: 0; }
+.integration-table { width: 100%; min-width: 525px; border-collapse: collapse; }
+.integration-table th { border-block-start: 0; }
+.integration-table td { padding-block: 8px; overflow-wrap: anywhere; }
+.integration-table tr:last-child td { border-bottom: 0; }
+.integration-table .integration-row-actions { width: 1%; white-space: nowrap; }
+.integration-row-actions button + button { margin-inline-start: 4px; }
+
+.integration-tabs .tab {
+  padding-inline: 3px;
+  text-decoration: none;
+}
+
+.integration-tabs .tab:hover, .integration-tabs .tab[aria-current="page"] {
+  color: var(--accent);
+}
+
+.integration-tabs .tab[aria-current="page"] {
+  border-bottom-color: var(--accent);
+}
+
+.integration-sandbox {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  min-width: 0;
+  padding: 20px;
+}
+
+.integration-sandbox h2 {
+  font-size: 17px;
+  scroll-margin-block-start: 16px;
+}
+
+.integration-jump-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding-inline: 6px;
+  font-weight: 650;
+  text-underline-offset: 3px;
+}
+
+.integration-form {
+  display: grid;
+  gap: 12px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
+}
+
+.integration-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.integration-form :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font: inherit;
+  font-weight: 400;
+}
+
+.integration-form :is(input, select, textarea):disabled {
+  background: var(--subtle);
+  opacity: 1;
+}
+
+.integration-form :is(input, textarea)::placeholder {
+  color: var(--muted);
+}
+
+.integration-hint {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.integration-test-grid {
+  display: grid;
+  align-items: start;
+  gap: 16px 24px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.integration-output {
+  margin: 0;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+  background: var(--subtle);
+  padding: 10px 12px;
+  white-space: pre-wrap;
+}
+
+.integration-result {
+  display: grid;
+  gap: 12px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--line);
+}
+
+.integration-code {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.integration-code strong {
+  color: var(--ink);
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .08em;
+}
+
+@container integration (min-width: 42rem) {
+  .integration-test-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .integration-result {
+    padding-block-start: 0;
+    padding-inline-start: 24px;
+    border-block-start: 0;
+    border-inline-start: 1px solid var(--line);
+  }
+}
+
+@container integration (max-width: 30rem) {
+  .integration-sandbox {
+    padding: 16px;
+  }
+
+  .integration-form :is(input, select, textarea),
+  .integration-sandbox button.action {
+    min-height: 44px;
+  }
+}

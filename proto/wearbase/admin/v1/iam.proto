@@ -1,0 +1,360 @@
+// WearBase admin v0.1 — IAM contract (users, roles, permissions).
+//
+// Single source of truth for the `wearbase.admin.v1` IAM surface. The backend
+// derives its Rust types from this IDL; the Web frontend derives its client
+// from the same file. HTTP uses ProtoJSON (lowerCamelCase), PB uses the
+// snake_case field names below.
+
+syntax = "proto3";
+
+package wearbase.admin.v1;
+
+import "wearbase/admin/v1/integrations.proto";
+
+service IamService {
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+  rpc ListRoles(ListRolesRequest) returns (ListRolesResponse);
+  rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
+  rpc ListApiResources(ListApiResourcesRequest) returns (ListApiResourcesResponse);
+  rpc ListMenuRules(ListMenuRulesRequest) returns (ListMenuRulesResponse);
+  rpc SaveMenuRule(SaveMenuRuleRequest) returns (MenuRuleItem);
+  rpc SetRolePermissions(SetRolePermissionsRequest)
+      returns (SetRolePermissionsResponse);
+  rpc UpdateUser(UpdateUserRequest) returns (UserItem);
+  rpc AssignRole(AssignRoleRequest) returns (AssignRoleResponse);
+}
+
+service SecurityService {
+  rpc VerifyStepUp(VerifyStepUpRequest) returns (VerifyStepUpResponse);
+  rpc ListStepUpPolicies(ListStepUpPoliciesRequest) returns (ListStepUpPoliciesResponse);
+  rpc SetStepUpPolicy(SetStepUpPolicyRequest) returns (StepUpPolicyItem);
+}
+
+enum StepUpOperation {
+  STEP_UP_OPERATION_UNSPECIFIED = 0;
+  ASSIGN_ROLE = 1;
+  SET_ROLE_PERMISSIONS = 2;
+  SET_OSS_CONFIG = 3;
+  SET_COS_CONFIG = 4;
+  SET_AWS_SMS_CONFIG = 5;
+  SET_AMAZON_SES_CONFIG = 6;
+  SET_ALIYUN_SMS_CONFIG = 7;
+  SET_TENCENT_SMS_CONFIG = 8;
+  SET_SMTP_CONFIG = 9;
+}
+
+message ListStepUpPoliciesRequest {}
+
+message ListStepUpPoliciesResponse {
+  repeated StepUpPolicyItem items = 1;
+}
+
+message StepUpPolicyItem {
+  StepUpOperation operation = 1;
+  bool required = 2;
+  int32 ttl_seconds = 3;
+  int64 revision = 4;
+}
+
+message SetStepUpPolicyRequest {
+  StepUpOperation operation = 1;
+  // Presence is required to distinguish disabling from an omitted field.
+  optional bool required = 2;
+  int32 ttl_seconds = 3;
+  int64 expected_revision = 4;
+}
+
+message RoleAssignmentOperation {
+  string user_id = 1;
+  string role_id = 2;
+  int64 expected_revision = 3;
+}
+
+message RolePermissionsOperation {
+  string role_id = 1;
+  repeated string permissions = 2;
+  int64 expected_revision = 3;
+  optional RoleGrantScope grant_scope = 4;
+  optional RoleRpcScope rpc_scope = 5;
+}
+
+message VerifyStepUpRequest {
+  string code = 1;
+  // Supply exactly one operation.
+  optional RoleAssignmentOperation assign_role = 2;
+  optional RolePermissionsOperation set_role_permissions = 3;
+  optional IntegrationConfigChange integration_config = 4;
+}
+
+message VerifyStepUpResponse {
+  string step_up_token = 1;
+  string expires_at = 2;
+}
+
+message UserItem {
+  string user_id = 1;
+  string display_name = 2;
+  string status = 3;
+  repeated string role_ids = 4;
+  // Monotonic revision for optimistic concurrency on role assignment.
+  int64 revision = 5;
+  optional string department_id = 6;
+  optional string last_login_at = 7;
+}
+
+message UpdateUserRequest {
+  string user_id = 1;
+  string display_name = 2;
+  optional string department_id = 3;
+  bool clear_department = 4;
+  optional string status = 5;
+  int64 expected_revision = 6;
+}
+
+message ListUsersRequest {
+  // Optional page size; default and upper bound are server policy.
+  int32 page_size = 1;
+  // Optional opaque cursor. An empty token requests the first page.
+  string page_token = 2;
+}
+
+message ListUsersResponse {
+  // Always present; empty when the page has no items.
+  repeated UserItem items = 1;
+  // Empty string on the last page.
+  string next_page_token = 2;
+}
+
+// An explicit empty list delegates no roles. Inherited uses legacy scope.
+message RoleGrantScope {
+  repeated string role_ids = 1;
+  bool inherited = 2;
+}
+
+// A present empty scope denies all eligible RPCs.
+message RoleRpcScope {
+  repeated string rpc_names = 1;
+  bool inherited = 2;
+}
+
+message RoleItem {
+  string role_id = 1;
+  string name = 2;
+  repeated string permissions = 3;
+  int64 revision = 4;
+  optional RoleGrantScope grant_scope = 5;
+  optional bool can_edit_grant_scope = 6;
+  optional RoleRpcScope rpc_scope = 7;
+}
+
+message ListRolesRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListRolesResponse {
+  repeated RoleItem items = 1;
+  string next_page_token = 2;
+}
+
+message PermissionItem {
+  string code = 1;
+  string name = 2;
+}
+
+message ListPermissionsRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListPermissionsResponse {
+  repeated PermissionItem items = 1;
+  string next_page_token = 2;
+}
+
+// Read-only view of the registered admin RPCs. Requires permission:read.
+message ListApiResourcesRequest {}
+
+message ApiResourceItem {
+  string rpc = 1;
+  string json_method = 2;
+  string json_path = 3;
+  // Protobuf uses POST.
+  string protobuf_path = 4;
+  optional bool role_scoped = 5;
+}
+
+message ListApiResourcesResponse {
+  repeated ApiResourceItem items = 1;
+}
+
+message ListMenuRulesRequest {}
+
+message ListMenuRulesResponse {
+  // Only customized or previously customized registered entries are returned.
+  repeated MenuRuleItem items = 1;
+}
+
+message MenuRuleItem {
+  string path = 1;
+  optional string title = 2;
+  optional int32 sort_order = 3;
+  optional bool hidden = 4;
+  int64 revision = 5;
+}
+
+message SaveMenuRuleRequest {
+  // The path identifies an existing registered menu and cannot be changed.
+  string path = 1;
+  optional string title = 2;
+  optional int32 sort_order = 3;
+  optional bool hidden = 4;
+  // Omitted override fields restore the corresponding built-in appearance.
+  optional int64 expected_revision = 5;
+}
+
+message SetRolePermissionsRequest {
+  string role_id = 1;
+  // Complete replacement set. An empty set must be confirmed explicitly.
+  repeated string permissions = 2;
+  int64 expected_revision = 3;
+  // Optional confirmation token when the change requires confirmation.
+  optional string confirmation_token = 4;
+  optional string step_up_token = 5;
+  // Omit to preserve the existing delegation policy.
+  optional RoleGrantScope grant_scope = 6;
+  optional RoleRpcScope rpc_scope = 7;
+}
+
+message SetRolePermissionsResponse {
+  int64 revision = 1;
+  repeated string permissions = 2;
+  optional RoleGrantScope grant_scope = 3;
+  optional RoleRpcScope rpc_scope = 4;
+}
+
+message AssignRoleRequest {
+  string user_id = 1;
+  // Role to add; existing roles are preserved.
+  string role_id = 2;
+  int64 expected_revision = 3;
+  // Optional confirmation token when the change requires confirmation.
+  optional string confirmation_token = 4;
+  // One-time authorization for this exact operation and session.
+  optional string step_up_token = 5;
+}
+
+message AssignRoleResponse {
+  int64 revision = 1;
+  repeated string role_ids = 2;
+}
+
+service AuditService {
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+}
+
+enum AuditMethod {
+  AUDIT_METHOD_UNSPECIFIED = 0;
+  AUDIT_METHOD_ASSIGN_ROLE = 1;
+  AUDIT_METHOD_SET_ROLE_PERMISSIONS = 2;
+  AUDIT_METHOD_SET_STEP_UP_POLICY = 3;
+  AUDIT_METHOD_SET_STORAGE_CONFIG = 4;
+  AUDIT_METHOD_SET_NOTIFICATION_CONFIG = 5;
+  AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT = 6;
+  AUDIT_METHOD_SAVE_DEPARTMENT = 7;
+  AUDIT_METHOD_UPDATE_USER = 9;
+  AUDIT_METHOD_CONFIRM_PROFILE_EMAIL = 8;
+  AUDIT_METHOD_SAVE_SMS_SCENE = 10;
+  AUDIT_METHOD_SAVE_MENU_RULE = 11;
+}
+
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  AUDIT_OUTCOME_SUCCEEDED = 1;
+  AUDIT_OUTCOME_REJECTED = 2;
+}
+
+message ListEventsRequest {
+  optional string request_id = 1;
+  optional string actor_user_id = 2;
+  AuditMethod method = 3;
+  AuditOutcome outcome = 4;
+  // RFC 3339 range, inclusive start and exclusive end. Retention always applies.
+  optional string from_time = 5;
+  optional string to_time = 6;
+  int32 page_size = 7;
+  // Exclusive cursor, returned by the previous page.
+  optional int64 before_event_id = 8;
+}
+
+message AuditEventItem {
+  int64 event_id = 1;
+  string request_id = 2;
+  // Empty for an attempt without an authenticated session.
+  optional string actor_user_id = 3;
+  AuditMethod method = 4;
+  string occurred_at = 5;
+  AuditOutcome outcome = 6;
+  int32 business_code = 7;
+}
+
+message ListEventsResponse {
+  repeated AuditEventItem items = 1;
+  optional int64 next_before_event_id = 2;
+}
+
+service RateLimitService {
+  rpc ListRules(ListRateLimitRulesRequest) returns (ListRateLimitRulesResponse);
+  rpc GetRule(GetRateLimitRuleRequest) returns (RateLimitRuleItem);
+  rpc SetRule(SetRateLimitRuleRequest) returns (RateLimitRuleItem);
+  rpc SetDefaultRule(SetDefaultRateLimitRuleRequest) returns (RateLimitDefaultItem);
+}
+
+message ListRateLimitRulesRequest {}
+
+message ListRateLimitRulesResponse {
+  repeated RateLimitRuleItem items = 1;
+  RateLimitDefaultItem default_rule = 2;
+}
+
+message RateLimitDefaultItem {
+  uint32 max_requests = 1;
+  uint32 window_seconds = 2;
+  // Revision zero means the deployment configuration supplies the default.
+  int64 revision = 3;
+}
+
+message SetDefaultRateLimitRuleRequest {
+  uint32 max_requests = 1;
+  uint32 window_seconds = 2;
+  optional int64 expected_revision = 3;
+}
+
+message GetRateLimitRuleRequest {
+  // Set exactly one target. Endpoint is a server-side RPC name.
+  string endpoint = 1;
+  optional string user_id = 2;
+}
+
+message SetRateLimitRuleRequest {
+  string endpoint = 1;
+  uint32 max_requests = 2;
+  uint32 window_seconds = 3;
+  // Revision zero means this target has never been configured.
+  optional int64 expected_revision = 4;
+  // Restore the endpoint default or remove the personal quota.
+  bool reset_to_default = 5;
+  optional string user_id = 6;
+
+}
+
+message RateLimitRuleItem {
+  string endpoint = 1;
+  uint32 max_requests = 2;
+  uint32 window_seconds = 3;
+  int64 revision = 4;
+  bool inherited = 5;
+  // Personal rules return user_id and an empty endpoint. If inherited, they
+  // have no personal quota (both numeric fields are zero).
+  optional string user_id = 6;
+}

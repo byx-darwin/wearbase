@@ -1,4 +1,7 @@
 [default.extend-words]
+encrypter = "encrypter"
+ratatui = "ratatui"
 
 [files]
-extend-exclude = ["CHANGELOG.md", "vendors/"]
+# Check authored code and documentation. MSW generates its service worker.
+extend-exclude = ["CHANGELOG.md", "vendors/", "apps/web/astryx/public/mockServiceWorker.js"]

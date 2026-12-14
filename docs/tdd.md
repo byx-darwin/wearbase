@@ -1,6 +1,6 @@
 # TDD (Test-Driven Development)
 
-This template is designed for TDD. Every code change should follow this cycle:
+Use this cycle for WearBase features and bug fixes.
 
 ```
 RED → GREEN → REFACTOR
@@ -16,7 +16,7 @@ RED → GREEN → REFACTOR
 
 | Command | Purpose |
 |---|---|
-| `make test` | Run all tests once |
+| `make test` | Run Rust tests and doctests once |
 | `make test-watch` | Watch for file changes and re-run tests automatically |
 | `make coverage` | Generate test coverage report |
 
@@ -63,7 +63,7 @@ proptest! {
 
 ## CI Integration
 
-Tests run on every push and PR. Property-based tests sample 256 cases by default and complete in under 1 second.
+The [build workflow](../.github/workflows/build.yml) defines which branches, tags, and pull requests trigger tests. Check the run for the exact commit under review.
 
 ## TDD Workflow
 
@@ -81,11 +81,4 @@ make test-watch
 
 ## For AI Agents
 
-When implementing features, agents should:
-
-1. Write tests first that describe the expected behavior
-2. Run `make test` to confirm tests fail (RED)
-3. Implement the minimal code to pass tests
-4. Run `make test` to confirm tests pass (GREEN)
-5. Run `make lint` to verify code quality
-6. Refactor if needed while keeping tests green
+Start with [AGENTS.md](../AGENTS.md). Choose a failing test at the affected layer, rerun it after the fix, then use the [verification checklist](./agents/verification.md) for the full scope of the change.

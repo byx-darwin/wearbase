@@ -1,0 +1,6 @@
+.authenticator-enrollment { display: grid; gap: 14px; min-width: 0; }
+.authenticator-enrollment img { max-width: 100%; height: auto; justify-self: center; }
+.authenticator-enrollment code {
+  overflow-wrap: anywhere; text-align: center; border: 1px solid var(--line);
+  background: var(--canvas); padding: 8px; border-radius: 6px; user-select: all;
+}
