@@ -420,12 +420,21 @@ describe("Integration operations", () => {
     fireEvent.change(target, { target: { value: "13800000000" } });
     fireEvent.click(send);
     expect(await screen.findByRole("alert")).toHaveTextContent("该手机号未加入部署白名单");
-    expect(fetch).toHaveBeenLastCalledWith("/api/admin/v1/NotificationService/SendTest", expect.objectContaining({
-      body: JSON.stringify({ provider: "ALIYUN_SMS", templateId: "demo", variables: {}, target: "+8613800000000" }),
-    }));
+    const first = JSON.parse(fetch.mock.lastCall![1]!.body as string);
+    expect(first).toEqual({ provider: "ALIYUN_SMS", templateId: "demo", variables: {}, target: "+8613800000000",
+      idempotencyKey: expect.stringMatching(/^[a-f0-9]{32}$/) });
     fireEvent.change(target, { target: { value: "+8613900000000" } });
+    fetch.mockRejectedValueOnce(new TypeError("offline"));
+    fireEvent.click(send);
+    expect(await screen.findByRole("status")).toHaveTextContent("短信发送结果待确认");
+    const lost = JSON.parse(fetch.mock.lastCall![1]!.body as string);
+    expect(lost.idempotencyKey).not.toBe(first.idempotencyKey);
     fireEvent.click(send);
     expect(await screen.findByText("待确认")).toBeInTheDocument();
+    expect(JSON.parse(fetch.mock.lastCall![1]!.body as string)).toEqual(lost);
+    fireEvent.click(send);
+    expect(await screen.findByText("待确认")).toBeInTheDocument();
+    expect(JSON.parse(fetch.mock.lastCall![1]!.body as string)).toEqual(lost);
     expect(screen.getByText("中国大陆测试号码 ***")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "记录 ID" })).toHaveValue(recordId);
     fireEvent.click(screen.getByRole("button", { name: "查询结果" }));
@@ -590,9 +599,10 @@ describe("Integration operations", () => {
     expect(await form.findByText("SMTP 已受理")).toBeInTheDocument();
     expect(form.getByText("收件箱投递状态未知")).toBeInTheDocument();
     expect(form.queryByText("失败原因")).not.toBeInTheDocument();
-    expect(fetch).toHaveBeenLastCalledWith("/api/admin/v1/NotificationService/SendTest", expect.objectContaining({
-      body: JSON.stringify({ provider: "SMTP", templateId: "welcome", variables: {}, target: "success@SMTP.example.test" }),
-    }));
+    expect(JSON.parse(fetch.mock.lastCall![1]!.body as string)).toEqual({
+      provider: "SMTP", templateId: "welcome", variables: {}, target: "success@SMTP.example.test",
+      idempotencyKey: expect.stringMatching(/^[a-f0-9]{32}$/),
+    });
     expect(screen.getByRole("textbox", { name: "记录 ID" })).toHaveValue(acceptedRecordId);
     const lookup = within(screen.getByRole("form", { name: "按记录 ID 查询" }));
     fireEvent.click(lookup.getByRole("button", { name: "查询结果" }));
@@ -602,6 +612,11 @@ describe("Integration operations", () => {
     expect(await form.findByText("提供方拒绝请求")).toBeInTheDocument();
     sendTo("ambiguous@smtp.example.test");
     expect(await form.findByRole("status")).toHaveTextContent("邮件发送结果待确认");
+    const uncertain = JSON.parse(fetch.mock.lastCall![1]!.body as string);
+    expect(uncertain.idempotencyKey).toMatch(/^[a-f0-9]{32}$/);
+    fireEvent.click(send);
+    expect(await form.findByRole("status")).toHaveTextContent("邮件发送结果待确认");
+    expect(JSON.parse(fetch.mock.lastCall![1]!.body as string)).toEqual(uncertain);
     fireEvent.click(form.getByRole("button", { name: "填入记录 ID" }));
     expect(screen.getByRole("textbox", { name: "记录 ID" })).toHaveValue(pendingRecordId);
     fireEvent.click(lookup.getByRole("button", { name: "查询结果" }));

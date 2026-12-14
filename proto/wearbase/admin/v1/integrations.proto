@@ -269,4 +269,7 @@ message SendTestNotificationRequest {
   string template_id = 2;
   string target = 3;
   map<string, string> variables = 4;
+  // Reuse the same 128-bit lowercase hex key for retries of one send.
+  // Absent on legacy clients, which use a short content deduplication window.
+  optional string idempotency_key = 5;
 }

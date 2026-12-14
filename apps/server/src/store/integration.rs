@@ -11,7 +11,7 @@ use crate::{
     domain::{
         ApiError, BusinessCode,
         integration::{
-            ChannelConfig, IntegrationChange, IntegrationFamily, ResultStatus, TestResult,
+            ChannelConfig, IntegrationChange, IntegrationFamily, ResultStatus, TestResult, send,
         },
         step_up::StepUpTarget,
     },
@@ -189,7 +189,7 @@ impl Store {
         revision: i64,
         auth: &WriteAuth<'_>,
         clock: &dyn Clock,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Option<TestResult>, ApiError> {
         match self {
             Self::Memory(store) => {
                 let mut state = store.lock().await;
@@ -202,11 +202,28 @@ impl Store {
                 {
                     return Err(ApiError::new(BusinessCode::RevisionConflict));
                 }
+                if let Some(binding) = &record.send {
+                    let cutoff = record.occurred_at.saturating_sub(send::LEGACY_SECONDS);
+                    if let Some((existing, prior)) = state
+                        .integrations
+                        .results
+                        .values()
+                        .filter_map(|item| Some((item, item.send.as_ref()?)))
+                        .filter(|(item, prior)| match &binding.key {
+                            Some(key) => prior.key.as_ref() == Some(key),
+                            None => item.occurred_at > cutoff && prior.digest == binding.digest,
+                        })
+                        .max_by_key(|(item, _)| item.occurred_at)
+                    {
+                        binding.check(prior)?;
+                        return Ok(Some(existing.clone()));
+                    }
+                }
                 state
                     .integrations
                     .results
                     .insert(record.id.clone(), record.clone());
-                Ok(())
+                Ok(None)
             }
             Self::Sql(store) => {
                 store

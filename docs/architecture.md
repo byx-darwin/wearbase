@@ -74,6 +74,24 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 
 审计默认保留 90 天。可通过 `AUDIT_RETENTION_DAYS` 配置 1 至 365 天。查询按保留期过滤，PostgreSQL 模式的 Laravel 调度器每日运行 `audit:prune` 删除过期记录。部署可由现有调度进程运行 `schedule:run` 或 `schedule:work`，也可用服务器二进制执行 `audit:prune`。升级时先运行数据库迁移。
 
+## 敏感写入防重放
+
+| 操作 | 重复提交时的处理 |
+| --- | --- |
+| 申请审批 | 事务内检查待审批状态和 `expectedRevision`。已审批的申请再次提交返回 HTTP 409、业务码 `40902`，客户端重新查询。 |
+| 角色分配、权限修改 | 提交时重查权限和版本，按策略一次性消费差异确认和逐笔验证凭据。旧版本不能覆盖新授权。 |
+| 验证码 | 登录挑战和 TOTP 时间步防止复用。短信场景测试和个人邮箱验证码在发出前登记重发间隔。 |
+| 通知试发 | `NotificationService/SendTest` 在调用外部通道前登记 `PENDING`，重试返回同一记录的当前脱敏状态。 |
+
+### 通知试发契约
+
+[SendTestNotificationRequest](../proto/wearbase/admin/v1/integrations.proto) 可携带 `idempotencyKey`（PB 字段 5），使用 16 个随机字节编码成 32 位小写十六进制。每次新操作生成一个键，同一操作重试沿用原键。每次请求仍执行限流、会话、来源、CSRF、接口权限、业务权限和目标白名单校验。
+
+- [请求绑定](../apps/server/src/domain/integration/send.rs)按操作者和 RPC 隔离键。通道、模板 ID、规范化目标和排序后的变量共同参与服务端加密摘要。JSON 和 PB 共用绑定。键格式错误或同键提交不同内容时返回 `40001`，字段 `idempotencyKey` 的原因分别为 `invalid`、`reused`。
+- [PostgreSQL](../apps/server/src/sql_store/integration.rs) 在同一事务里复核操作者和配置、查重并插入记录，唯一索引防止同键重复登记。[内存模式](../apps/server/src/store/integration.rs) 仅在单进程生命周期内有效。旧客户端省略键时，同一操作者在 60 秒内发送相同内容会取回原记录，包括由新客户端创建的记录。
+- [管理页面](../apps/web/src/pages/integrations/NotificationTest.tsx) 在当前表单保留未决操作的键。网络失败或 `PENDING` 时，用相同内容手动重试可取回记录。关闭页面或更换发送内容后不保证沿用原键。若已有记录 ID，优先通过 `NotificationService/GetResult` 查询。进程在登记后中断也可能留下待确认记录，禁止自动补发。
+- 绑定随通知记录清理。到期但尚未清理的键返回 `40001` 和 `expired`。清理后无法识别历史重试。幂等键用于防止同一操作重复提交，无法阻止有权限的调用方使用新键发起另一次操作。
+
 ## 接口和个人限流
 
 拥有 `rate-limit:manage` 的运营管理员可在「限流配置」查看、保存或恢复接口额度。服务端按已注册的 RPC 名称识别接口。JSON 和 Protobuf 共用计数，JSON 的 `GET /api/admin/v1/session` 对应 `AuthService/GetSession`。已登录、未登录和鉴权失败的请求都计入实际调用的接口。

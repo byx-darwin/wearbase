@@ -69,6 +69,8 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 
 ## v0.3 存储与通知测试环境
 
+启用[通知试发幂等](architecture.md#通知试发契约)前，先执行[数据库迁移](../database/migrations/2026_01_24_000000_bind_notification_retries.rs)，再升级全部服务实例，最后发布 Web。各实例需共用 PostgreSQL 和同一持久化 `APP_KEY`。升级期间暂停试发，旧实例和迁移前的历史记录未登记幂等键。轮换密钥前核对待确认记录，密钥变化会改变内容摘要。
+
 在隔离测试部署中设置 `APP_ENV=staging`、`STORE_DRIVER=sql`，并先运行数据库迁移。使用部署环境管理连接时，在 `WEARBASE_INTEGRATION_PROFILES` 的 JSON 数组登记测试资源的非密钥配置。每项的 `credentialRef` 以小写字母或数字开头，其余字符可用小写字母、数字和下划线，最长 48 字符。后台选择配置时使用这个引用。
 
 | `provider` | 该项需要的字段 |

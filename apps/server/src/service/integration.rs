@@ -281,6 +281,7 @@ fn new_result(
     config: &ChannelConfig,
 ) -> Result<TestResult, ApiError> {
     Ok(TestResult {
+        send: None,
         id: random_hex(16)?,
         provider,
         operation: operation.to_owned(),
@@ -546,6 +547,43 @@ pub(crate) async fn preview_template(
     render_template(&template, &request.variables)
 }
 
+/// Reserve before any external submission. On a retry, only return the
+/// current redacted view, never a cached session or a previous HTTP response.
+async fn reserve_send(
+    state: &AppState,
+    config: &ChannelConfig,
+    auth: &WriteAuth<'_>,
+    request: &v1::SendTestNotificationRequest,
+    target: &str,
+    record: &mut TestResult,
+) -> Result<Option<v1::IntegrationResult>, ApiError> {
+    let key = state
+        .integrations
+        .digest_key()
+        .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
+    record.send = Some(crate::domain::integration::send::Binding::new(
+        key,
+        auth.operator_user_id,
+        request,
+        target,
+    )?);
+    let existing = state
+        .store
+        .start_integration_result(record, config.revision, auth, state.clock.as_ref())
+        .await?;
+    let Some(previous) = existing else {
+        return Ok(None);
+    };
+    if previous.occurred_at
+        < state
+            .integrations
+            .cutoff(IntegrationFamily::Notification, state.now())
+    {
+        return Err(invalid("idempotencyKey", "expired"));
+    }
+    result_view(previous).map(Some)
+}
+
 pub(crate) async fn send_test(
     state: &AppState,
     principal: &Principal,
@@ -574,9 +612,9 @@ pub(crate) async fn send_test(
     }
     let preview = render_template(&template, &request.variables)?;
     if provider == IntegrationProvider::Smtp {
-        email::send(state, profile, &config, &auth, &request.target, &preview).await
+        email::send(state, profile, &config, &auth, request, &preview).await
     } else {
-        send_aws_sandbox(state, profile, &config, &auth, &request.target, &preview).await
+        send_aws_sandbox(state, profile, &config, &auth, request, &preview).await
     }
 }
 
@@ -585,9 +623,10 @@ async fn send_aws_sandbox(
     profile: &crate::integrations::IntegrationProfile,
     config: &ChannelConfig,
     auth: &WriteAuth<'_>,
-    raw_target: &str,
+    request: &v1::SendTestNotificationRequest,
     preview: &v1::NotificationPreview,
 ) -> Result<v1::IntegrationResult, ApiError> {
+    let raw_target = &request.target;
     state
         .integrations
         .validate_target(profile, raw_target)
@@ -603,10 +642,11 @@ async fn send_aws_sandbox(
         _ => "***@simulator.amazonses.com",
     };
     let mut record = new_result(state, provider, "SEND", target.to_owned(), config)?;
-    state
-        .store
-        .start_integration_result(&record, config.revision, auth, state.clock.as_ref())
-        .await?;
+    if let Some(previous) =
+        reserve_send(state, config, auth, request, raw_target, &mut record).await?
+    {
+        return Ok(previous);
+    }
     let preflight = state
         .integrations
         .preflight(profile, raw_target, state.now())

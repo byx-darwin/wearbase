@@ -1,5 +1,6 @@
 //! Test-only providers, their configuration targets, and result records.
 
+pub(crate) mod send;
 pub(crate) mod sms_scene;
 pub(crate) mod sms_test;
 pub(crate) mod topology;
@@ -209,6 +210,7 @@ impl ResultStatus {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TestResult {
+    pub(crate) send: Option<send::Binding>,
     pub(crate) id: String,
     pub(crate) provider: IntegrationProvider,
     pub(crate) operation: String,

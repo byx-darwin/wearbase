@@ -77,10 +77,10 @@ export function ResultSummary({ result }: { result: IntegrationResult }) {
   );
 }
 
-export function IntegrationError({ error, onRecord, smtpSend = false }: {
+export function IntegrationError({ error, onRecord, sendChannel }: {
   error: unknown;
   onRecord?: (id: string) => void;
-  smtpSend?: boolean;
+  sendChannel?: "邮件" | "短信";
 }) {
   if (!error) return null;
   if (!(error instanceof ApiError)) return <Alert kind="error">操作失败，请核对后重试。</Alert>;
@@ -89,24 +89,26 @@ export function IntegrationError({ error, onRecord, smtpSend = false }: {
   const recordId = error.hasApprovedEnvelope() && typeof details?.integrationRecordId === "string" &&
     /^[a-z0-9_.:-]{1,128}$/i.test(details.integrationRecordId) ? details.integrationRecordId : undefined;
   const violations = error.isInvalidField() ? error.fieldErrors() : [];
+  const keyConflict = violations.some((detail) => detail.field === "idempotencyKey");
   const usedByScene = violations.some((detail) => detail.field === "template" && detail.reason === "used_by_sms_scene");
   const smsNotAllowed = violations.some((detail) => detail?.field === "target" && detail.reason === "not_in_sms_test_allowlist");
   const emailNotAllowed = violations.some((detail) => detail?.field === "target" && detail.reason === "not_in_smtp_test_allowlist");
-  const smtpUncertain = smtpSend && error.isUncertainOutcome();
+  const uncertain = sendChannel && error.isUncertainOutcome();
   const fields = violations.flatMap((detail) => {
     if (typeof detail?.field !== "string") return [];
     const label = labelFor(inputNames, detail.field) ?? labelFor(inputNames, detail.field.split(".")[0]);
     return label ? [label] : [];
   });
   const message = error.isNotFound() ? "找不到该记录，记录可能已过期。"
+    : keyConflict ? "本次发送标识已失效或与原请求不符。请核对发送记录，再重新打开测试窗口。"
     : usedByScene ? "该模板已用于验证码场景。请先替换场景中的模板，再修改此模板的验证码变量。"
-    : smtpUncertain ? "邮件发送结果待确认。请核对后再决定是否重试。"
+    : uncertain ? `${sendChannel}发送结果待确认。请先查询记录。在当前窗口以相同内容重试会沿用原发送标识。`
     : smsNotAllowed ? "该手机号未加入部署白名单。"
     : emailNotAllowed ? "该邮箱未加入部署白名单。"
     : fields.length ? `请检查${[...new Set(fields)].join("、")}。` : error.userMessage();
   return (
     <>
-      <Alert kind={smtpUncertain ? "warning" : "error"}>{message}{recordId ? ` 记录 ID 为 ${recordId}。` : null}</Alert>
+      <Alert kind={uncertain ? "warning" : "error"}>{message}{recordId ? ` 记录 ID 为 ${recordId}。` : null}</Alert>
       {onRecord && recordId ? <Button variant="secondary" onClick={() => onRecord(recordId)}>填入记录 ID</Button> : null}
     </>
   );

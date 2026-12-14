@@ -228,4 +228,5 @@ export interface SendTestNotificationRequest {
   templateId: string;
   target: string;
   variables: Record<string, string>;
+  idempotencyKey: string | undefined;
 }

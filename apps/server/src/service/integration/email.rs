@@ -17,10 +17,10 @@ pub(super) async fn send(
     profile: &IntegrationProfile,
     config: &ChannelConfig,
     auth: &WriteAuth<'_>,
-    target: &str,
+    request: &v1::SendTestNotificationRequest,
     preview: &v1::NotificationPreview,
 ) -> Result<v1::IntegrationResult, ApiError> {
-    let target = profile.smtp_target(target)?;
+    let target = profile.smtp_target(&request.target)?;
     let mut record = new_result(
         state,
         profile.provider,
@@ -28,10 +28,11 @@ pub(super) async fn send(
         "测试邮箱 ***".to_owned(),
         config,
     )?;
-    state
-        .store
-        .start_integration_result(&record, config.revision, auth, state.clock.as_ref())
-        .await?;
+    if let Some(previous) =
+        super::reserve_send(state, config, auth, request, &target, &mut record).await?
+    {
+        return Ok(previous);
+    }
     let email = Rendered {
         subject: preview.subject.as_deref(),
         text: preview.text.as_deref(),

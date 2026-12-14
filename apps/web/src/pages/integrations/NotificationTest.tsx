@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Eye, Pencil, Plus, RefreshCw } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../api/errors";
@@ -168,6 +168,9 @@ function TemplateTest({ template, canSend, onRecord }: {
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<NotificationPreview | null>(null);
   const [result, setResult] = useState<IntegrationResult | null>(null);
+  // Keep the operation identity only in this form. Never persist recipients or template values.
+  const attempt = useRef<{ body: string; key: string } | null>(null);
+  const [sendError, setSendError] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const names = template.variables ?? [];
   const valuesReady = names.every((name) => Object.prototype.hasOwnProperty.call(values, name));
@@ -180,6 +183,7 @@ function TemplateTest({ template, canSend, onRecord }: {
   async function previewTemplate() {
     if (!valuesReady || blocked || busy) return;
     setBusy(true);
+    setSendError(false);
     setError(null);
     setPreview(null);
     try {
@@ -198,10 +202,18 @@ function TemplateTest({ template, canSend, onRecord }: {
     setError(null);
     setResult(null);
     try {
-      const reply = await integrationApi.send({ ...request, target: recipient });
+      const input = { ...request, target: recipient };
+      const body = JSON.stringify(input);
+      if (attempt.current?.body !== body) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        attempt.current = { body, key: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("") };
+      }
+      const reply = await integrationApi.send({ ...input, idempotencyKey: attempt.current.key });
+      if (reply.status !== "PENDING") attempt.current = null;
       setResult(reply);
       onRecord?.(reply.recordId);
     } catch (failure) {
+      setSendError(true);
       setError(failure);
     } finally {
       setBusy(false);
@@ -240,7 +252,7 @@ function TemplateTest({ template, canSend, onRecord }: {
           </Button>
         </>
       ) : null}
-      <IntegrationError error={error} onRecord={onRecord} smtpSend={email} />
+      <IntegrationError error={error} onRecord={onRecord} sendChannel={sendError ? (email ? "邮件" : "短信") : undefined} />
       {result ? <ResultSummary result={result} /> : null}
     </form>
   );

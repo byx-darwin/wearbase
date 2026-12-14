@@ -56,10 +56,18 @@ pub(super) async fn send(
         crypt::encrypt_string(number.expose_secret())
             .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
     );
-    state
-        .store
-        .start_integration_result(&record, config.revision, auth, state.clock.as_ref())
-        .await?;
+    if let Some(previous) = super::reserve_send(
+        state,
+        config,
+        auth,
+        request,
+        number.expose_secret(),
+        &mut record,
+    )
+    .await?
+    {
+        return Ok(previous);
+    }
     let submission = SmsSubmission {
         target: number.expose_secret(),
         template_id,

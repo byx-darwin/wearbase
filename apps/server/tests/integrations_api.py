@@ -329,8 +329,12 @@ class IntegrationApiTest(unittest.TestCase):
                 _, result = self.post("NotificationService/GetResult", {"recordId": submitted["recordId"]}, headers)
                 self.assertEqual(result["status"], expected)
                 self.assertNotIn(target, json.dumps(result))
-        _, error = self.post("NotificationService/SendTest", {**request, "target": "ambiguous@smtp.example.test"},
+        uncertain = {**request, "target": "ambiguous@smtp.example.test", "idempotencyKey": "b" * 32}
+        _, error = self.post("NotificationService/SendTest", uncertain,
                              headers, http_status=503, business_code=50301)
+        _, retry = self.post("NotificationService/SendTest", uncertain, headers)
+        self.assertEqual(retry["recordId"], error["integrationRecordId"])
+        self.assertEqual(retry["status"], "PENDING")
         _, ambiguous = self.post("NotificationService/GetResult", {"recordId": error["integrationRecordId"]}, headers)
         self.assertEqual(ambiguous["status"], "PENDING")
 
@@ -354,10 +358,35 @@ class IntegrationApiTest(unittest.TestCase):
                 send = {"provider": provider, "templateId": "verify", "variables": {"code": "123456"}}
                 self.post("NotificationService/SendTest", {**send, "target": "+8613700000000"}, headers,
                           http_status=400, business_code=40001)
-                _, submitted = self.post("NotificationService/SendTest", {**send, "target": "+8613800000000"}, headers)
+                route = "NotificationService/SendTest"
+                key = ("a" if provider == "ALIYUN_SMS" else "b") * 32
+                body = {**send, "target": "+8613800000000", "idempotencyKey": key}
+                _, submitted = self.post(route, body, headers)
                 self.assertEqual(submitted["status"], "PENDING")
+                _, replayed = self.post(route, body, headers)
+                self.assertEqual(replayed["recordId"], submitted["recordId"])
+                _, legacy = self.post(route, {**send, "target": "13800000000"}, headers)
+                self.assertEqual(legacy["recordId"], submitted["recordId"])
+                wire = pb_api.message([
+                    pb_api.tag_varint(1, 5 if provider == "ALIYUN_SMS" else 6),
+                    pb_api.tag_bytes(2, b"verify"), pb_api.tag_bytes(3, b"13800000000"),
+                    pb_api.tag_bytes(4, pb_api.tag_bytes(1, b"code") + pb_api.tag_bytes(2, b"123456")),
+                    pb_api.tag_bytes(5, key.encode()),
+                ])
+                response, raw = pb_api.PbApiTest.request(
+                    self, "POST", "/pb/admin/v1/" + route, wire,
+                    {**headers, "Content-Type": "application/x-protobuf"})
+                self.assertEqual(response.status, 200)
+                self.assertEqual(pb_api.str_fields(pb_api.parse(raw), 1)[0].decode(), submitted["recordId"])
+                for change, reason in (({"variables": {"code": "654321"}}, "reused"),
+                                       ({"idempotencyKey": "bad"}, "invalid")):
+                    _, rejected = self.post(route, {**body, **change}, headers, 400, 40001)
+                    self.assertEqual(rejected["fields"], [{"field": "idempotencyKey", "reason": reason}])
+                self.post(route, body, {**headers, "X-CSRF-Token": "invalid"}, 401, 40101)
                 _, final = self.post("NotificationService/GetResult", {"recordId": submitted["recordId"]}, headers)
                 self.assertEqual(final["status"], "SUCCEEDED")
+                _, again = self.post(route, body, headers)
+                self.assertEqual(again, final)
                 self.assertNotIn("13800000000", json.dumps(final))
 
     def test_should_configure_render_and_verify_both_provider_simulators(self):

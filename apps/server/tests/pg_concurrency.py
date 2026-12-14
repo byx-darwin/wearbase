@@ -1321,6 +1321,12 @@ class PgAcceptanceTest(unittest.TestCase):
         response, raw = http_request("POST", base + "AccessService/Review",
                                      {"applicationId": "dept-app-1", "expectedRevision": "1", "decision": "APPROVE"})
         self.assertEqual(response.status, 200, raw)
+        response, raw = pb_request("/pb/admin/v1/AccessService/Review",
+                                   tag_bytes(1, b"dept-app-1") + tag_varint(2, 1) + tag_varint(5, 1))
+        self.assertEqual(response.status, 409)
+        self.assertEqual(pb_business(raw)["code"], 40902)
+        self.assertEqual(fetch(self.database.dsn,
+            "SELECT revision FROM access_applications WHERE id = 'dept-app-1'"), "2")
         self.assertEqual(fetch(self.database.dsn, "SELECT department_id FROM users WHERE id = 'dept-fixture'"), department_id)
 
         response, raw = pb_request("/pb/admin/v1/AccessService/ListDepartments")
@@ -1399,6 +1405,11 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertNotIn(target, json.dumps(result))
         record = sql_literal(result["recordId"])
         self.assertEqual(fetch(self.database.dsn, f"SELECT status FROM admin_integration_results WHERE id = {record};"), "ACCEPTED")
+        legacy = {"provider": "SMTP", "templateId": "smtp-preview",
+                  "variables": {"name": "WearBase"}, "target": target}
+        self.assertEqual(rpc("SendTest", legacy)["recordId"], result["recordId"])
+        run_psql(self.database.dsn, f"UPDATE admin_integration_results SET occurred_at = occurred_at - 61 WHERE id = {record};")
+        self.assertNotEqual(rpc("SendTest", legacy)["recordId"], result["recordId"])
         response, body = pb_request("/pb/admin/v1/NotificationService/GetResult",
                                     tag_bytes(1, result["recordId"].encode()), address=address)
         self.assertEqual(response.status, 200)
@@ -1408,8 +1419,14 @@ class PgAcceptanceTest(unittest.TestCase):
     def test_should_clear_domestic_sms_number_after_final_receipt(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        process, address = start_server(self.database, directory.name, WEARBASE_INTEGRATION_FIXTURES="true")
+        settings = {"WEARBASE_INTEGRATION_FIXTURES": "true",
+                    "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii")}
+        process, address = start_server(self.database, directory.name, **settings)
         self.addCleanup(self.stop_quota_process, process)
+        second_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(second_dir.cleanup)
+        second, second_address = start_server(self.database, second_dir.name, **settings)
+        self.addCleanup(self.stop_quota_process, second)
 
         def rpc(method, fields, expected=200):
             response, raw = http_request("POST", f"/api/admin/v1/NotificationService/{method}", fields, address=address)
@@ -1429,7 +1446,18 @@ class PgAcceptanceTest(unittest.TestCase):
                 request = {"provider": provider, "templateId": "test", "variables": {"code": "123456"}}
                 blocked = rpc("SendTest", {**request, "target": "+8613700000000"}, 400)
                 self.assertEqual(blocked["code"], 40001)
-                result = rpc("SendTest", {**request, "target": number})["data"]
+                body = {**request, "target": number, "idempotencyKey": secrets.token_hex(16)}
+                def submit(server):
+                    response, raw = http_request("POST", "/api/admin/v1/NotificationService/SendTest",
+                                                 body, address=server)
+                    self.assertEqual(response.status, 200)
+                    return envelope(raw)["data"]
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    result, retry = pool.map(submit, [address, second_address])
+                self.assertEqual(result["recordId"], retry["recordId"])
+                self.assertEqual(fetch(self.database.dsn,
+                    "SELECT count(*) FROM admin_integration_results WHERE operation='SEND' "
+                    f"AND provider={5 if provider == 'ALIYUN_SMS' else 6}"), "1")
                 self.assertEqual(result["status"], "PENDING")
                 self.assertNotIn(number.removeprefix("+86"), json.dumps(result))
                 record = sql_literal(result["recordId"])
@@ -1438,6 +1466,10 @@ class PgAcceptanceTest(unittest.TestCase):
                 self.assertEqual(fetch(self.database.dsn, "SELECT (target LIKE '%" + number.removeprefix("+86") + "%')" + where), "f")
                 resolved = rpc("GetResult", {"recordId": result["recordId"]})["data"]
                 self.assertEqual(resolved["status"], terminal)
+                self.assertEqual(submit(second_address), resolved)
+                changed = {**body, "variables": {"code": "000000"}}
+                self.assertEqual(rpc("SendTest", changed, 400)["data"]["fields"],
+                                 [{"field": "idempotencyKey", "reason": "reused"}])
                 self.assertNotIn(number.removeprefix("+86"), json.dumps(resolved))
                 self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NULL)" + where), "t")
 
@@ -2140,6 +2172,10 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.status, 200, raw)
         self.assertEqual(self._role_state(), "2:role:read,user:read")
         self.assertEqual(self._confirmation_count(preview), 0)
+        response, raw = http_request("POST", mutation, {**confirmed, "stepUpToken": grant}, headers)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(envelope(raw)["code"], 40902)
+        self.assertEqual(self._role_state(), "2:role:read,user:read")
 
         disabled = {"operation": "SET_ROLE_PERMISSIONS", "required": False,
                     "ttlSeconds": 45, "expectedRevision": "2"}

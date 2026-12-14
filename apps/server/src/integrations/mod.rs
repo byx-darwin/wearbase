@@ -56,7 +56,7 @@ pub(crate) struct IntegrationRuntime {
     domestic_sms: Option<Client>,
     staging: bool,
     fixtures: Option<Mutex<FixtureState>>,
-    sms_test_key: Option<SecretString>,
+    digest_key: Option<SecretString>,
     storage_retention: i64,
     notification_retention: i64,
 }
@@ -70,7 +70,7 @@ impl Default for IntegrationRuntime {
             domestic_sms: None,
             staging: false,
             fixtures: None,
-            sms_test_key: None,
+            digest_key: None,
             storage_retention: DEFAULT_RETENTION_DAYS,
             notification_retention: DEFAULT_RETENTION_DAYS,
         }
@@ -354,7 +354,12 @@ fn retention(env: &Env, variable: &str) -> Result<i64> {
 
 impl IntegrationRuntime {
     pub(crate) fn sms_test_key(&self) -> Option<&str> {
-        self.sms_test_key.as_ref().map(ExposeSecret::expose_secret)
+        self.fixtures.as_ref()?;
+        self.digest_key()
+    }
+
+    pub(crate) fn digest_key(&self) -> Option<&str> {
+        self.digest_key.as_ref().map(ExposeSecret::expose_secret)
     }
 
     #[cfg(test)]
@@ -365,6 +370,10 @@ impl IntegrationRuntime {
 
     pub(crate) fn from_env(env: &Env) -> Result<Self> {
         let mut runtime = Self {
+            digest_key: env
+                .get::<String>("APP_KEY")
+                .filter(|key| !key.is_empty())
+                .map(SecretString::from),
             storage_retention: retention(env, "STORAGE_RESULT_RETENTION_DAYS")?,
             notification_retention: retention(env, "NOTIFICATION_RESULT_RETENTION_DAYS")?,
             ..Self::default()
@@ -388,10 +397,6 @@ impl IntegrationRuntime {
                 );
                 runtime.profiles = fixture_profiles();
                 runtime.fixtures = Some(Mutex::new(FixtureState::default()));
-                runtime.sms_test_key = env
-                    .get::<String>("APP_KEY")
-                    .filter(|key| !key.is_empty())
-                    .map(SecretString::from);
                 return Ok(runtime);
             }
             None | Some("false") => {}
