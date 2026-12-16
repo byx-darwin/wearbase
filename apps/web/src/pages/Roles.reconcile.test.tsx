@@ -63,11 +63,20 @@ describe("Roles sensitive write pending reconciliation", () => {
   it("should show the access-denied page when permission to save is withdrawn", async () => {
     vi.spyOn(api, "listPermissions").mockResolvedValue({ items: PERMISSIONS, nextPageToken: "" });
     vi.spyOn(api, "listRoles").mockResolvedValue({ items: [VIEWER_ROLE], nextPageToken: "" });
+    // 撤销写权限后仍保持登录。等本次 403 触发的会话刷新完成，避免迟到的 401 清掉下一用例的会话。
+    server.use(http.get("/api/admin/v1/session", () => HttpResponse.json({
+      code: 200, msg: "ok", data: { ...ADMIN_SESSION, permissions: ["role:read"] },
+    })));
+    const refresh = vi.spyOn(api, "getSession");
     vi.spyOn(api, "setRolePermissions").mockRejectedValue(new ApiError(403, 40302, "permission_denied"));
     renderRoles();
     fireEvent.click((await screen.findAllByRole("button", { name: "编辑权限" }))[0]);
     fireEvent.click(await screen.findByRole("button", { name: "保存" }));
     expect(await screen.findByText("无权访问此页面")).toBeVisible();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(refresh.mock.results[0].value).resolves.toMatchObject({
+      sessionId: ADMIN_SESSION.sessionId, permissions: ["role:read"],
+    });
   });
 
   it("should verify the confirmed permission set before writing it", async () => {
