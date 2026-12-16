@@ -3,7 +3,7 @@ import { MemoryRouter } from "react-router-dom";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { http, HttpResponse } from "msw";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import { ApiError } from "../api/errors";
 import type { PermissionInfo, Role } from "../api/types";
@@ -55,6 +55,13 @@ function renderRoles() {
 }
 
 describe("Roles sensitive write pending reconciliation", () => {
+  beforeEach(() => {
+    // AdminSignIn 只更新 React 会话。前台复核也应返回同一管理员，避免无 Cookie 的默认 401。
+    server.use(http.get("/api/admin/v1/session", () => HttpResponse.json({
+      code: 200, msg: "ok", data: ADMIN_SESSION,
+    })));
+  });
+
   afterEach(() => {
     clearAllPendingWrites();
     vi.restoreAllMocks();
@@ -63,14 +70,14 @@ describe("Roles sensitive write pending reconciliation", () => {
   it("should show the access-denied page when permission to save is withdrawn", async () => {
     vi.spyOn(api, "listPermissions").mockResolvedValue({ items: PERMISSIONS, nextPageToken: "" });
     vi.spyOn(api, "listRoles").mockResolvedValue({ items: [VIEWER_ROLE], nextPageToken: "" });
-    // 撤销写权限后仍保持登录。等本次 403 触发的会话刷新完成，避免迟到的 401 清掉下一用例的会话。
+    vi.spyOn(api, "setRolePermissions").mockRejectedValue(new ApiError(403, 40302, "permission_denied"));
+    renderRoles();
+    fireEvent.click((await screen.findAllByRole("button", { name: "编辑权限" }))[0]);
+    // 进入编辑后再模拟写权限被撤销，保留原登录会话。
     server.use(http.get("/api/admin/v1/session", () => HttpResponse.json({
       code: 200, msg: "ok", data: { ...ADMIN_SESSION, permissions: ["role:read"] },
     })));
     const refresh = vi.spyOn(api, "getSession");
-    vi.spyOn(api, "setRolePermissions").mockRejectedValue(new ApiError(403, 40302, "permission_denied"));
-    renderRoles();
-    fireEvent.click((await screen.findAllByRole("button", { name: "编辑权限" }))[0]);
     fireEvent.click(await screen.findByRole("button", { name: "保存" }));
     expect(await screen.findByText("无权访问此页面")).toBeVisible();
     expect(refresh).toHaveBeenCalledTimes(1);
@@ -95,7 +102,11 @@ describe("Roles sensitive write pending reconciliation", () => {
     const verify = vi.spyOn(api, "verifyStepUp").mockResolvedValue({
       stepUpToken, expiresAt: "2030-01-01T00:02:00Z",
     });
+    const reverify = vi.spyOn(api, "getSession");
     renderRoles();
+    fireEvent.focus(window);
+    await waitFor(() => expect(reverify).toHaveBeenCalled());
+    await expect(reverify.mock.results[0].value).resolves.toMatchObject(ADMIN_SESSION);
     const editors = await screen.findAllByRole("button", { name: "编辑权限" });
     fireEvent.click(editors[0]);
     fireEvent.click(await screen.findByRole("button", { name: "保存" }));
