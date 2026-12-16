@@ -157,12 +157,83 @@ class IncidentTest(unittest.TestCase):
         retry.send("notification_ack", id=key, revision=3)
         self.wait_notifications_drained()
 
-    def wait_notifications_drained(self):
-        deadline = time.monotonic() + 4
+    def wait_notifications_drained(self, timeout=4):
+        deadline = time.monotonic() + timeout
         while pg.fetch(self.db.dsn, "SELECT count(*) FROM wearbase_incidents WHERE notify_pending") != "0":
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.1)
         self.assertEqual(pg.fetch(self.db.dsn, "SELECT count(*) FROM wearbase_incident_notifications"), "0")
+
+    def test_notification_retry_isolated_by_incident(self):
+        first, other = sorted([secrets.token_hex(16), secrets.token_hex(16)])
+        for key, category in [(first, "server.down"), (other, "redis.down")]:
+            self.post("ingest", dict(event_id=key, category=category, summary="private"))
+        pg.run_psql(self.db.dsn, f"""
+            UPDATE wearbase_incidents SET revision=2, status='diagnosing' WHERE id='{first}';
+        """)
+
+        def subscribe():
+            return AgentSocket(self, self.notify, path="/api/v1/agent/notifications",
+                               **{"X-Notification-Version": "2"})
+
+        client = subscribe()
+        self.assertEqual(client.receive()["kind"], "notification_status")
+        frame = client.receive()
+        self.assertEqual((frame["id"], frame["revision"]), (first, 1))
+        client.send("notification_nack", id=first, revision=2)
+        self.assertEqual(client.receive(), 4400)
+        pg.run_psql(self.db.dsn, """
+            UPDATE wearbase_incident_notifications SET queued_at=now()-interval '1 minute';
+        """)
+        client = subscribe()
+        status = client.receive()
+        self.assertEqual(status["pending"], 3)
+        self.assertGreaterEqual(status["oldestSeconds"], 60)
+        self.assertEqual(client.receive(), frame)
+        client.send("notification_nack", id=first, revision=1)
+        status = client.receive()
+        self.assertEqual((status["pending"], status["maxFailures"]), (3, 1))
+        self.assertEqual(client.receive()["id"], other)
+        # Retry state survives a subscriber handover. Revision 2 must stay behind 1.
+        client = subscribe()
+        self.assertEqual(client.receive()["maxFailures"], 1)
+        self.assertEqual(client.receive()["id"], other)
+        pg.run_psql(self.db.dsn, "UPDATE wearbase_incident_notifications SET retry_at=now()")
+        client.send("notification_ack", id=other, revision=1)
+        for revision in [1, 2]:
+            self.assertEqual(client.receive()["pending"], 3 - revision)
+            item = client.receive()
+            self.assertEqual((item["id"], item["revision"]), (first, revision))
+            client.send("notification_ack", id=first, revision=revision)
+        self.assertEqual(client.receive(), dict(kind="notification_status", pending=0,
+                                                oldestSeconds=0, maxFailures=0))
+        self.wait_notifications_drained()
+
+    def test_notification_backoff_requires_v2_and_has_a_ceiling(self):
+        key = secrets.token_hex(16)
+        self.post("ingest", dict(event_id=key, category="server.down", summary="private"))
+        legacy = self.notifications()
+        item = legacy.receive()
+        legacy.send("notification_nack", id=key, revision=1)
+        self.assertEqual(legacy.receive(), 4400)
+        client = AgentSocket(self, self.notify, path="/api/v1/agent/notifications",
+                             **{"X-Notification-Version": "2"})
+        self.assertEqual(client.receive()["maxFailures"], 0)
+        self.assertEqual(client.receive(), item)
+        for failures, seconds in [(1, 5), (2, 10), (3, 20), (4, 40), (5, 80),
+                                  (6, 160), (7, 300), (8, 300)]:
+            client.send("notification_nack", id=key, revision=1)
+            self.assertEqual(client.receive()["maxFailures"], failures)
+            remaining = float(pg.fetch(self.db.dsn, """
+                SELECT extract(epoch FROM retry_at - statement_timestamp())
+                FROM wearbase_incident_notifications
+            """))
+            self.assertLessEqual(remaining, seconds)
+            self.assertGreater(remaining, seconds - 4)
+            if failures < 8:
+                pg.run_psql(self.db.dsn, "UPDATE wearbase_incident_notifications SET retry_at=now()")
+                self.assertEqual(client.receive()["kind"], "notification_status")
+                self.assertEqual(client.receive(), item)
 
     def test_notifications(self):
         path = "/api/v1/agent/notifications"

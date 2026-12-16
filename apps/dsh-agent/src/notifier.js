@@ -42,6 +42,8 @@ const states = {
   failed: '处理失败',
 }
 
+const retryWarning = '\n上次投递结果未确认，本条可能重复。'
+
 function notification(item) {
   const { id, revision, category, status, occurrences } = item
   if (
@@ -50,12 +52,12 @@ function notification(item) {
     typeof id !== 'string' ||
     !/^[a-f0-9]{32}$/.test(id) ||
     typeof category !== 'string' ||
-    !Object.hasOwn(categories, category) ||
     typeof status !== 'string' ||
-    !Object.hasOwn(states, status) ||
     ![revision, occurrences].every((v) => Number.isSafeInteger(v) && v > 0)
   )
     throw Error('invalid_notification')
+  // A newer server may know more labels. Never forward an unrecognized value.
+  if (!Object.hasOwn(categories, category) || !Object.hasOwn(states, status)) return null
   return (
     'WearBase · ' +
     categories[category] +
@@ -167,12 +169,27 @@ export function createNotifier(
     probeMs = 10000,
     backoffMs = 1000,
     spacingMs = 3500,
+    sendTimeoutMs = 25000,
   },
 ) {
   validate(config)
   const { url, host, stateDir, healthUrl } = config
   const healthFile = join(stateDir, 'health.json')
-  const status = { socket: 'idle', health: 'unknown', lastProbe: 0, lastSent: 0 }
+  const status = {
+    socket: 'idle',
+    health: 'unknown',
+    lastProbe: 0,
+    lastSent: 0,
+    consecutiveFailures: 0,
+    probePending: 0,
+    oldestProbeAt: 0,
+    pending: null,
+    oldestSeconds: null,
+    maxFailures: null,
+    queueSampleAt: 0,
+  }
+  let draining,
+    healthUpdates = Promise.resolve()
   const abort = new AbortController()
   const signal = abort.signal
   let ws,
@@ -189,66 +206,125 @@ export function createNotifier(
     const action = queued.then(async () => {
       if (nextSend > Date.now()) await sleep(nextSend - Date.now(), null, { signal })
       signal.throwIfAborted()
-      const hook = publish ? undefined : await resolve('WEARBASE_WECOM_WEBHOOK')
-      signal.throwIfAborted()
-      nextSend = Date.now() + spacingMs
-      if (publish) await publish(text, key)
-      else await deliver(hook, text)
+      // The Kit cannot cancel an already submitted message. Treat a late receipt as uncertain.
+      let timer
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error('delivery_timeout')), sendTimeoutMs)
+      })
+      try {
+        const hook = publish ? undefined : await Promise.race([resolve('WEARBASE_WECOM_WEBHOOK'), timeout])
+        signal.throwIfAborted()
+        nextSend = Date.now() + spacingMs
+        await Promise.race([publish ? publish(text, key) : deliver(hook, text), timeout])
+      } finally {
+        clearTimeout(timer)
+      }
       status.lastSent = Date.now()
+      status.consecutiveFailures = 0
     })
-    queued = action.catch(() => {})
+    queued = action.catch(() => {
+      if (!signal.aborted) status.consecutiveFailures++
+    })
     return action
+  }
+  // Serialize only file mutations. Never wait for the robot while holding this queue.
+  function updateHealth(edit) {
+    const change = healthUpdates.then(async () => {
+      const state = await load(healthFile, { failures: 0, down: false, pending: [] })
+      if (edit(state)) await persist(healthFile, state)
+      status.probePending = state.pending.length
+      status.oldestProbeAt = state.pending[0]?.at ?? 0
+      return state.pending[0]
+    })
+    healthUpdates = change.catch(() => {})
+    return change
+  }
+  async function drainProbe(event) {
+    const retrying = event.attempted
+    if (!retrying)
+      await updateHealth((state) => {
+        state.pending[0].attempted = true
+        return true
+      })
+    await send(
+      'WearBase · 本机探测站点' +
+        (event.down ? '不可达（连续三次失败）' : '已恢复') +
+        '\n' +
+        new Date(event.at).toISOString() +
+        (retrying ? retryWarning : ''),
+      'probe:' + event.at + ':' + Number(event.down),
+    )
+    await updateHealth((state) => {
+      const head = state.pending[0]
+      if (head.at !== event.at || head.down !== event.down) throw Error('invalid_state')
+      state.pending.shift()
+      return true
+    })
   }
   async function health() {
     try {
       const ok = await probe(healthUrl).catch(() => false)
       if (signal.aborted) return
       status.lastProbe = Date.now()
-      const state = await load(healthFile, { failures: 0, down: false, pending: [] })
-      const previous = state.failures
-      state.failures = ok ? 0 : Math.min(3, previous + 1)
-      const down = state.failures === 3
-      status.health = down ? 'down' : ok ? 'ok' : 'suspect'
-      if (down !== state.down) {
-        state.down = down
-        // Retain every transition until the corresponding delivery succeeds.
-        state.pending.push({ down, at: Date.now() })
-      }
-      if (previous !== state.failures) await persist(healthFile, state)
-      if (state.pending.length) {
-        const event = state.pending[0]
-        await send(
-          'WearBase · 本机探测站点' +
-            (event.down ? '不可达（连续三次失败）' : '已恢复') +
-            '\n' +
-            new Date(event.at).toISOString(),
-          'probe:' + event.at + ':' + Number(event.down),
-        )
-        state.pending.shift()
-        await persist(healthFile, state)
+      const event = await updateHealth((state) => {
+        const previous = state.failures
+        state.failures = ok ? 0 : Math.min(3, previous + 1)
+        const down = state.failures === 3
+        status.health = down ? 'down' : ok ? 'ok' : 'suspect'
+        if (down !== state.down) {
+          state.down = down
+          state.pending.push({ down, at: Date.now() })
+          return true
+        }
+        return previous !== state.failures
+      })
+      if (event && !draining && !signal.aborted) {
+        draining = drainProbe(event)
+          .catch(() => {
+            // Keep this transition for the next probe, including across restarts.
+          })
+          .finally(() => {
+            draining = undefined
+          })
       }
     } catch {
-      /* Keep the durable edge for the next probe. */
+      status.health = 'unknown'
     }
     if (!signal.aborted) healthTimer = setTimeout(startProbe, probeMs)
   }
   function startProbe() {
     probing = health()
   }
-  async function handle(socket, item) {
-    const text = notification(item)
+  async function deliverRevision(item, text) {
     const file = join(stateDir, item.id + '.json')
-    const seen = await load(file, 0)
+    const record = await load(file, 0)
+    const seen = Number.isSafeInteger(record) ? record : record?.delivered
     if (!Number.isSafeInteger(seen) || seen < 0) throw Error('invalid_state')
-    if (item.revision > seen) {
-      await send(
-        text + (await resultSuffix(config.diagnosisDir, item)),
-        'incident:' + item.id + ':' + item.revision,
-      )
-      await persist(file, item.revision)
+    if (typeof record === 'object' && (!Number.isSafeInteger(record.attempting) || record.attempting <= seen))
+      throw Error('invalid_state')
+    if (item.revision <= seen) return
+    if (record.attempting && record.attempting !== item.revision) throw Error('out_of_order')
+    const suffix = await resultSuffix(config.diagnosisDir, item)
+    // A crash during publication leaves an uncertain attempt, never a false ACK.
+    if (!record.attempting) await persist(file, { delivered: seen, attempting: item.revision })
+    await send(
+      text + suffix + (record.attempting ? retryWarning : ''),
+      'incident:' + item.id + ':' + item.revision,
+    )
+    await persist(file, item.revision)
+  }
+  async function handle(socket, item, v2) {
+    const text = notification(item)
+    let kind = 'notification_ack'
+    try {
+      if (text === null) throw Error('unsupported_notification')
+      await deliverRevision(item, text)
+    } catch (error) {
+      if (!v2) throw error
+      kind = 'notification_nack'
     }
     if (socket.readyState === WebSocket.OPEN)
-      socket.send(JSON.stringify({ kind: 'notification_ack', id: item.id, revision: item.revision }))
+      socket.send(JSON.stringify({ kind, id: item.id, revision: item.revision }))
     attempt = 0
   }
   function stop(reason = 'stopped') {
@@ -276,8 +352,9 @@ export function createNotifier(
       const token = await resolve('WEARBASE_NOTIFY_TOKEN')
       if (signal.aborted) return
       if (typeof token !== 'string' || !/^[!-~]{32,256}$/.test(token)) return reconnect()
+      let v2 = false
       const socket = (ws = new WebSocket(url, {
-        headers: { 'X-Agent-Token': token, ...(host ? { Host: host } : {}) },
+        headers: { 'X-Agent-Token': token, 'X-Notification-Version': '2', ...(host ? { Host: host } : {}) },
         maxPayload: 16384,
         followRedirects: false,
         perMessageDeflate: false,
@@ -285,6 +362,7 @@ export function createNotifier(
         rejectUnauthorized: true,
       }))
       socket.on('open', () => {
+        Object.assign(status, { pending: null, oldestSeconds: null, maxFailures: null, queueSampleAt: 0 })
         status.socket = 'connected'
         touch(socket)
       })
@@ -297,7 +375,18 @@ export function createNotifier(
           if (msg?.kind === 'heartbeat' && Object.keys(msg).length === 1)
             return socket.send('{"kind":"heartbeat"}')
           if (running) return socket.terminate()
-          running = handle(socket, msg)
+          if (msg?.kind === 'notification_status') {
+            const { pending, oldestSeconds, maxFailures } = msg
+            if (
+              Object.keys(msg).length !== 4 ||
+              ![pending, oldestSeconds, maxFailures].every((v) => Number.isSafeInteger(v) && v >= 0)
+            )
+              return socket.terminate()
+            v2 = true
+            Object.assign(status, { pending, oldestSeconds, maxFailures, queueSampleAt: Date.now() })
+            return
+          }
+          running = handle(socket, msg, v2)
             .catch(() => socket.terminate())
             .finally(() => {
               running = undefined
@@ -343,7 +432,7 @@ export function createNotifier(
     start,
     stop: async () => {
       stop()
-      await Promise.all([running, probing, queued])
+      await Promise.all([running, probing, draining, queued])
     },
     status: () => ({ ...status }),
   }

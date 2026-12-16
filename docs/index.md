@@ -2,6 +2,8 @@
 
 ## 应用与依赖监控
 
+- [通知修复与待验收清单](agent-notification-followup.md) — 事件重试、投递去重、探活、队列状态和真实验收边界。
+
 - [本地联调验收记录](agent-acceptance.md) — 实测数字、运行入口与外部验证边界。
 
 - [通道配置和回放](agent-stream.md) · [dsh-agent 插件](../apps/dsh-agent/README.md) · [独立监控与企业微信](../apps/monitor/README.md)

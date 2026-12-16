@@ -289,7 +289,10 @@ pub(crate) async fn receive(id: &str, raw: &str) -> Result<bool> {
 /// One outstanding revision per notifier. Never send free text or diagnostic data.
 pub(crate) async fn next_notification() -> Result<Option<Value>> {
     let Some(row) = db::query!(
-        "SELECT id,revision,category,status,occurrences FROM wearbase_incident_notifications
+        "SELECT id,revision,category,status,occurrences FROM wearbase_incident_notifications q
+         WHERE retry_at <= statement_timestamp()
+           AND NOT EXISTS (SELECT 1 FROM wearbase_incident_notifications earlier
+                           WHERE earlier.id=q.id AND earlier.revision<q.revision)
          ORDER BY incident_created_at,id,revision LIMIT 1"
     )
     .use_write_connection()
@@ -305,6 +308,40 @@ pub(crate) async fn next_notification() -> Result<Option<Value>> {
         "revision":row.try_get::<i64>("revision").map_err(unavailable)?,
         "occurrences":row.try_get::<i64>("occurrences").map_err(unavailable)?
     })))
+}
+
+pub(crate) async fn notification_status() -> Result<Value> {
+    let row = db::query!(
+        "SELECT count(*) AS pending, COALESCE(max(failures),0) AS failures,
+            GREATEST(0, floor(extract(epoch FROM statement_timestamp()-min(queued_at))))::bigint \
+         AS age
+         FROM wearbase_incident_notifications"
+    )
+    .use_write_connection()
+    .select_one()
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(|| anyhow::anyhow!("missing notification counts"))?;
+    Ok(json!({
+        "kind":"notification_status",
+        "pending":row.try_get::<i64>("pending").map_err(unavailable)?,
+        "oldestSeconds":row.try_get::<i64>("age").map_err(unavailable)?,
+        "maxFailures":row.try_get::<i64>("failures").map_err(unavailable)?
+    }))
+}
+
+pub(crate) async fn defer_notification(id: &str, revision: i64) -> Result<()> {
+    // Delay only this incident. The oldest revision remains its ordering barrier.
+    db::query!(
+        "UPDATE wearbase_incident_notifications SET failures=failures+1,
+            retry_at=statement_timestamp()+interval '1 second' * \
+         LEAST(300,5*power(2,LEAST(failures,6)))
+         WHERE id={id} AND revision={revision}"
+    )
+    .update()
+    .await
+    .map_err(unavailable)?;
+    Ok(())
 }
 
 pub(crate) async fn delivered(id: &str, revision: i64) -> Result<()> {

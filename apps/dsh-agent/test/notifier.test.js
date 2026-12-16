@@ -299,3 +299,135 @@ test('仅在结果通知中追加受控的 AI 判断，拒绝模型原文与错�
     assert.doesNotMatch(sent.at(-1), /private|AI/)
   }
 })
+
+test('企微慢回执不阻塞探活，发送期间恢复也保留并按顺序投递', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const sent = []
+  let release,
+    count = 0
+  const hold = new Promise((r) => {
+    release = r
+  })
+  const { notifier } = await start({
+    probeMs: 10,
+    probe: async () => ++count > 3,
+    publish: async (text) => {
+      sent.push(text)
+      await hold
+    },
+  })
+  try {
+    while (!sent.length) await sleep(10)
+    for (let i = 0; i < 40 && count < 6; i++) await sleep(10)
+    assert.ok(count >= 6)
+    assert.equal(notifier.status().health, 'ok')
+    assert.equal(notifier.status().probePending, 2)
+    assert.equal(sent.length, 1)
+  } finally {
+    release()
+  }
+  while (notifier.status().probePending) await sleep(10)
+  assert.equal(sent.length, 2)
+  assert.match(sent[1], /恢复/)
+})
+
+const backlog = { kind: 'notification_status', pending: 3, oldestSeconds: 60, maxFailures: 2 }
+test('队列状态与失败回执只在协商后启用，失败事件不影响其他事件', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const { notifier, socket } = await start({
+    publish: async (_, key) => {
+      if (key.includes(frame.id)) throw Error('offline')
+    },
+  })
+  socket.send(JSON.stringify(backlog))
+  assert.deepEqual(await exchange(socket, frame), { ...ack, kind: 'notification_nack' })
+  assert.equal(notifier.status().pending, 3)
+  assert.equal(notifier.status().oldestSeconds, 60)
+  assert.equal(notifier.status().maxFailures, 2)
+  assert.equal(notifier.status().consecutiveFailures, 1)
+  const id = randomBytes(16).toString('hex')
+  assert.deepEqual(await exchange(socket, { ...frame, id }), { ...ack, id })
+  assert.equal(notifier.status().consecutiveFailures, 0)
+  const closed = once(socket, 'close')
+  socket.send(JSON.stringify({ ...backlog, pending: -1 }))
+  await closed
+})
+
+test('重启遇到未完成的投递标记，逐条提醒可能重复，收到回执后不再发送', { timeout: 5000 }, async (t) => {
+  const { start, config } = await fixture(t)
+  const file = join(config.stateDir, frame.id + '.json')
+  await writeFile(file, JSON.stringify({ delivered: 6, attempting: 7 }))
+  await writeFile(
+    join(config.stateDir, 'health.json'),
+    JSON.stringify({ failures: 0, down: false, pending: [{ at: 1, down: false, attempted: true }] }),
+  )
+  const sent = new Map()
+  const { socket, notifier } = await start({
+    publish: async (text, key) => {
+      sent.set(key, text)
+    },
+  })
+  assert.deepEqual(await exchange(socket, frame), ack)
+  while (sent.size < 2) await sleep(10)
+  for (const text of sent.values()) assert.match(text, /可能重复/)
+  assert.deepEqual(await exchange(socket, { ...frame, revision: 8 }), { ...ack, revision: 8 })
+  assert.doesNotMatch(sent.get('incident:' + frame.id + ':8'), /可能重复/)
+  await notifier.stop()
+  const { socket: next } = await start({ publish: async () => assert.fail('duplicate') })
+  assert.deepEqual(await exchange(next, { ...frame, revision: 8 }), { ...ack, revision: 8 })
+})
+
+test('调用机器人之前必须已持久化本次投递标记', { timeout: 5000 }, async (t) => {
+  const { start, config } = await fixture(t)
+  let mark
+  const { socket } = await start({
+    publish: async () => {
+      mark = JSON.parse(await readFile(join(config.stateDir, frame.id + '.json'), 'utf8').catch(() => 'null'))
+    },
+  })
+  assert.deepEqual(await exchange(socket, frame), ack)
+  assert.deepEqual(mark, { delivered: 0, attempting: 7 })
+})
+
+test('机器人不返回也会超时，继续投递下一事件并标出不确定的重试', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const sent = []
+  let release
+  const hold = new Promise((r) => {
+    release = r
+  })
+  const { socket } = await start({
+    sendTimeoutMs: 50,
+    publish: async (text) => {
+      sent.push(text)
+      if (sent.length === 1) await hold
+    },
+  })
+  socket.send(JSON.stringify(backlog))
+  try {
+    const reply = await Promise.race([exchange(socket, frame), sleep(300, 'timeout')])
+    assert.deepEqual(reply, { ...ack, kind: 'notification_nack' })
+    const id = randomBytes(16).toString('hex')
+    assert.deepEqual(await exchange(socket, { ...frame, id }), { ...ack, id })
+    assert.deepEqual(await exchange(socket, frame), ack)
+    assert.match(sent[2], /可能重复/)
+  } finally {
+    release()
+  }
+})
+
+test('新事件分类暂不识别时隔离该版，不投递未知内容或阻塞后续事件', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const sent = []
+  const { socket } = await start({ publish: async (text) => sent.push(text) })
+  socket.send(JSON.stringify(backlog))
+  const response = await Promise.race([
+    exchange(socket, { ...frame, category: 'unsupported' }),
+    once(socket, 'close').then(() => null),
+  ])
+  assert.deepEqual(response, { ...ack, kind: 'notification_nack' })
+  assert.equal(sent.length, 0)
+  const id = randomBytes(16).toString('hex')
+  assert.deepEqual(await exchange(socket, { ...frame, id }), { ...ack, id })
+  assert.equal(sent.length, 1)
+})

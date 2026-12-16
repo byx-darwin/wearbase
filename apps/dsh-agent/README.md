@@ -23,9 +23,10 @@ DSH 0.3.0-rc.1 和 0.3.0-rc.2 使用 `@wearbase/dsh-agent/reader`，只依赖宿
 
 - `url` 指向通知专用路径 `/api/v1/agent/notifications`。默认使用 WSS。使用 SSH 隧道时仅在 127.0.0.1 或 ::1 监听，可显式设置 `allowInsecure: true` 使用回环 ws。此时 `host` 可设为健康检查地址的主机名，供服务端验证 Host。
 - `healthUrl` 是受信站点的 HTTPS `/health`。每 10 秒检查一次，要求 HTTP 200 和正文 `ok`。连续三次失败只报一次站点不可达，恢复后再报一次。DNS 或本机网络故障也可能导致检查失败。连接中断不会停止探活，进程退出或电脑休眠则暂停监测。
-- `stateDir` 是本机私有目录，权限 0700。按事件存储已发送的最高修订号，探活队列最多保留 64 条状态变化。切换主机时先停原实例，迁移状态再重连。机器人发送间隔至少 3.5 秒，消息内容只取预定义标签、截短编号、修订与计数或探活时间。
+- `stateDir` 是本机私有目录，权限 0700。按事件保存已确认修订号和在途尝试，探活队列保留所有未成功投递的变化。重启后结果不明的消息会自动补发并提示「可能重复」。切换主机时先停原实例，迁移状态再重连。机器人发送间隔至少 3.5 秒，消息内容只取预定义标签、截短编号、修订与计数或探活时间。
 - 通过本机凭据服务注入 `WEARBASE_NOTIFY_TOKEN` 和 `WEARBASE_WECOM_WEBHOOK`。服务端只保存前者的 SHA-256 摘要。机器人地址须为企业微信官方 HTTPS 机器人发送地址。禁止在服务器上配置群机器人。接入和回执详见[通道契约](../../docs/agent-stream.md#本机通知与探活)。
-- 检查 `ctx.get('wearbaseNotifier').status()` 的 socket、health、lastProbe、lastSent，分别确认连接、探活和最近一次成功发送时间。诊断插件可以单独停用。
+- 检查 `ctx.get('wearbaseNotifier').status()` 或 Kit 的 `ctx.get('wearbaseWecom').status()`。先看 `socket`、`health`、`lastProbe` 和 `lastSent`，再看 `queueSampleAt` 对应的服务端样本。时间戳单位为毫秒，断线时样本可能过期，未收到样本时队列统计为空。
+- `pending` 包括在途和等待重试的修订，`oldestSeconds` 是最老修订等待秒数，`maxFailures` 是当前队列单条修订的最大失败回执数。`consecutiveFailures` 记录本进程连续发送失败次数，任一成功发送后清零。`probePending` 和 `oldestProbeAt` 单列本机探活积压数与最早发生时间，队列为空时后者为 0。
 
 ## 常驻诊断与群摘要
 

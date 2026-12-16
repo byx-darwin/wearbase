@@ -75,13 +75,14 @@ class DshLive(agent_ops.IncidentTest):
         self.assertEqual(result["reviewerId"], "admin")
         for field in ["report", "mrTitle", "mrBody"]:
             self.assertTrue(result[field])
-        self.wait_notifications_drained()
+        self.wait_notifications_drained(timeout=15)
         attempts = [json.loads(line) for line in deliveries.read_text().splitlines()]
         self.assertEqual([(m["key"], m["failed"]) for m in attempts], [
             (f"incident:{key}:{revision}", failed)
             for revision, failed in [(1, False), (2, False), (3, False), (4, True),
                                      (4, False), (5, False), (6, False)]
         ])
+        self.assertEqual([i for i, m in enumerate(attempts) if "可能重复" in m["text"]], [4])
         sent = [m["text"].splitlines()[0] for m in attempts if not m["failed"]]
         self.assertEqual(sent, [f"WearBase · 服务已重启 · {status}" for status in
                                 ["等待诊断", "诊断中", "等待审批", "已批准", "验证中", "已准备变更"]])

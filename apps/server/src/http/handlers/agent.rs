@@ -114,6 +114,10 @@ fn upgrade(gateway: Inject<Gateway>, request: &Request, channel: Channel) -> Res
     let app = request.extension::<laravel::Application>().cloned();
     let catalog = request.extension::<Catalog>().cloned().unwrap_or_default();
     let request_id = request.id().unwrap_or_default().to_owned();
+    let notify_v2 = request
+        .headers()
+        .get("x-notification-version")
+        .is_some_and(|v| v == "2");
     let response = upgrade
         .max_message_size(Some(FRAME_LIMIT))
         .max_frame_size(Some(FRAME_LIMIT))
@@ -129,7 +133,7 @@ fn upgrade(gateway: Inject<Gateway>, request: &Request, channel: Channel) -> Res
             if let Session::Notification = session {
                 if let Some(app) = app {
                     let reason = app
-                        .scope(async move || serve_notifications(socket, replaced).await)
+                        .scope(async move || serve_notifications(socket, replaced, notify_v2).await)
                         .await;
                     tracing::info!(%request_id, reason, "notification subscriber disconnected");
                 }
@@ -367,7 +371,9 @@ impl Jobs {
 async fn serve_notifications(
     mut socket: WebSocket,
     mut replaced: tokio::sync::oneshot::Receiver<()>,
+    notify_v2: bool,
 ) -> &'static str {
+    let mut report_at = Instant::now();
     let mut poll = tokio::time::interval(Duration::from_secs(2));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let period = Duration::from_secs(20);
@@ -384,7 +390,15 @@ async fn serve_notifications(
                 if !write(&mut socket, json!({"kind":"heartbeat"})).await { return "write_failed"; }
             }
             _ = poll.tick(), if pending.is_none() => {
-                match timeout(Duration::from_secs(4), dispatch::next_notification()).await {
+                let next = timeout(Duration::from_secs(4), dispatch::next_notification()).await;
+                if notify_v2 && (Instant::now() >= report_at || matches!(next, Ok(Ok(Some(_))))) {
+                    let Ok(Ok(status)) = timeout(Duration::from_secs(4), dispatch::notification_status()).await else {
+                        return close(&mut socket, 1011, "unavailable").await;
+                    };
+                    if !write(&mut socket, status).await { return "write_failed"; }
+                    report_at = Instant::now() + period;
+                }
+                match next {
                     Ok(Ok(Some(frame))) => {
                         let (Some(id), Some(revision)) = (
                             frame.get("id").and_then(Value::as_str),
@@ -410,16 +424,21 @@ async fn serve_notifications(
                 let Some((id, revision)) = pending.take() else {
                     return close(&mut socket, 4400, "unexpected").await;
                 };
-                if response != json!({"kind":"notification_ack","id":id,"revision":revision}) {
+                let failed = notify_v2 && response == json!({"kind":"notification_nack","id":id,"revision":revision});
+                if !failed && response != json!({"kind":"notification_ack","id":id,"revision":revision}) {
                     return close(&mut socket, 4400, "invalid").await;
                 }
                 if !matches!(
-                    timeout(Duration::from_secs(4), dispatch::delivered(&id, revision)).await,
+                    timeout(Duration::from_secs(4), async {
+                        if failed { dispatch::defer_notification(&id, revision).await }
+                        else { dispatch::delivered(&id, revision).await }
+                    }).await,
                     Ok(Ok(()))
                 ) {
                     return close(&mut socket, 1011, "unavailable").await;
                 }
                 deadline = Instant::now() + HEARTBEAT;
+                report_at = Instant::now();
                 poll.reset_immediately();
             }
         }

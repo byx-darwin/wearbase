@@ -921,8 +921,7 @@ class PgUpgradeTest(unittest.TestCase):
         initial_count = int(fetch(database.dsn, applied))
         # An older PR base may predate incident capture altogether.
         legacy_incidents = fetch(database.dsn, """
-            SELECT to_regclass('wearbase_incidents') IS NOT NULL
-               AND to_regclass('wearbase_incident_notifications') IS NULL;
+            SELECT to_regclass('wearbase_incidents') IS NOT NULL;
         """) == "t"
         if legacy_incidents:
             run_psql(database.dsn, """
@@ -934,8 +933,9 @@ class PgUpgradeTest(unittest.TestCase):
         migrate(database)
         if legacy_incidents:
             self.assertEqual(fetch(database.dsn, """
-                SELECT id, revision, status, occurrences FROM wearbase_incident_notifications
-            """), "a" * 32 + "|4|approved|2")
+                SELECT id, revision, status, occurrences, failures, queued_at<=now(), retry_at<=now()
+                FROM wearbase_incident_notifications
+            """), "a" * 32 + "|4|approved|2|0|t|t")
         self.assertGreater(int(fetch(database.dsn, applied)), initial_count, "baseline has no pending migrations")
         self.assertEqual(fetch(database.dsn, snapshot), before)
         self.assertEqual(fetch(database.dsn, """
