@@ -36,7 +36,7 @@ test('常驻诊断仅接收受控上下文，生成摘要，重放不重复推�
       status: 'awaiting_review',
       category: incident.category,
     }),
-    /依赖/,
+    /依赖[\s\S]*此版本等待人工审批，最新状态以后台为准/,
   )
   await assert.rejects(
     createResident(config, deps)(task({ ...approve, patch: patch + 'x' }, 'validate')),

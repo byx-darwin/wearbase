@@ -919,7 +919,23 @@ class PgUpgradeTest(unittest.TestCase):
         self.assertEqual(len(before.splitlines()), 2)
         applied = "SELECT count(*) FROM migrations;"
         initial_count = int(fetch(database.dsn, applied))
+        # An older PR base may predate incident capture altogether.
+        legacy_incidents = fetch(database.dsn, """
+            SELECT to_regclass('wearbase_incidents') IS NOT NULL
+               AND to_regclass('wearbase_incident_notifications') IS NULL;
+        """) == "t"
+        if legacy_incidents:
+            run_psql(database.dsn, """
+                INSERT INTO wearbase_incidents (id, category, summary, version, created_at,
+                    updated_at, revision, status, occurrences, notify_pending)
+                VALUES (repeat('a',32),'server.down','private','legacy',1,5,4,'approved',2,true),
+                       (repeat('b',32),'server.down','private','legacy',1,6,6,'prepared',1,false);
+            """)
         migrate(database)
+        if legacy_incidents:
+            self.assertEqual(fetch(database.dsn, """
+                SELECT id, revision, status, occurrences FROM wearbase_incident_notifications
+            """), "a" * 32 + "|4|approved|2")
         self.assertGreater(int(fetch(database.dsn, applied)), initial_count, "baseline has no pending migrations")
         self.assertEqual(fetch(database.dsn, snapshot), before)
         self.assertEqual(fetch(database.dsn, """
@@ -1816,7 +1832,7 @@ class PgAcceptanceTest(unittest.TestCase):
         patch = "diff --git a/example.rs b/example.rs"
         digest = hashlib.sha256(patch.encode()).hexdigest()
         run_psql(self.database.dsn, f"""
-            TRUNCATE wearbase_incidents;
+            TRUNCATE wearbase_incident_notifications, wearbase_incidents;
             INSERT INTO wearbase_incidents (id, category, summary, version, created_at, updated_at,
                 status, diagnosis, patch, base_commit, patch_sha256, revision, attempts, notify_pending)
             SELECT repeat(letter, 32), 'panic', 'worker', 'release', 1, 2, 'awaiting_review',
@@ -1890,6 +1906,9 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(fetch(self.database.dsn, "SELECT attempts || ':' || notify_pending::text "
                                f"FROM wearbase_incidents WHERE id = '{incident_id}'"), "0:true")
         self.assertEqual(http_request("POST", review, request, headers)[0].status, 409)
+        self.assertEqual(fetch(self.database.dsn, f"""
+            SELECT revision, status FROM wearbase_incident_notifications WHERE id = '{incident_id}'
+        """), "4|approved")
         _, raw = http_request("POST", review, {**request, "id": "b" * 32}, headers)
         self.assertEqual(envelope(raw)["code"], 40104)
 
@@ -1926,6 +1945,7 @@ class PgAcceptanceTest(unittest.TestCase):
 
     def test_should_reject_incident_via_pb_only_after_authorization_and_atomic_audit(self):
         incident_id, digest = self._seed_incidents()
+        notifications = f"SELECT revision, status FROM wearbase_incident_notifications WHERE id = '{incident_id}'"
         headers, secret = self._bind_step_up_admin()
         review = "/pb/admin/v1/AuditService/ReviewIncident"
         payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
@@ -1941,12 +1961,14 @@ class PgAcceptanceTest(unittest.TestCase):
             self.assertEqual(pb_request(review, payload, headers)[0].status, 503)
             self.assertEqual(fetch(self.database.dsn,
                 f"SELECT status FROM wearbase_incidents WHERE id = '{incident_id}'"), "awaiting_review")
+            self.assertEqual(fetch(self.database.dsn, notifications), "")
         finally:
             run_psql(self.database.dsn, "ALTER TABLE admin_audit_events DROP CONSTRAINT fail_incident_audit")
         response, raw = pb_request(review, payload, headers)
         self.assertEqual(response.status, 200)
         self.assertEqual(first_str(parse(raw), 9), "rejected")
         self.assertEqual(pb_request(review, payload, headers)[0].status, 409)
+        self.assertEqual(fetch(self.database.dsn, notifications), "4|rejected")
 
     def test_should_share_menu_rule_updates_and_audit_across_transports(self):
         path = "/admin/users"

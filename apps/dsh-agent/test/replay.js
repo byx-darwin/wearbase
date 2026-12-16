@@ -1,9 +1,10 @@
 // Local-only process replay. No real DSH credentials, model or WearBase checkout.
 import { execFileSync } from 'node:child_process'
-import { writeFile } from 'node:fs/promises'
+import { appendFile, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fixture } from './fixture.js'
 import { channel } from '../src/channel.js'
+import { createNotifier } from '../src/notifier.js'
 import { createWorker } from '../src/worker.js'
 
 const url = process.env.WEARBASE_AGENT_URL
@@ -77,12 +78,42 @@ try {
   process.once('SIGTERM', () => stop.abort())
   if (process.env.WEARBASE_REPLAY_COMMIT_FILE)
     await writeFile(process.env.WEARBASE_REPLAY_COMMIT_FILE, base, { flag: 'wx', mode: 0o600 })
+  const deliveryFile = process.env.WEARBASE_REPLAY_DELIVERY_FILE
+  let notifier
+  if (deliveryFile) {
+    let failedOnce = false
+    notifier = createNotifier(
+      {
+        url: url.replace(/stream$/, 'notifications'),
+        allowInsecure: true,
+        healthUrl: 'https://replay.invalid/health',
+        stateDir: config.stateDir + '-notifications',
+      },
+      {
+        resolve: async () => process.env.WEARBASE_NOTIFY_TOKEN,
+        probe: async () => true,
+        backoffMs: 50,
+        spacingMs: 100,
+        async publish(text, key) {
+          // Lose the first approval delivery. Validation must not overtake its retry.
+          const failed = key.endsWith(':4') && !failedOnce
+          await appendFile(deliveryFile, JSON.stringify({ key, text, failed }) + '\n', { mode: 0o600 })
+          if (failed) {
+            failedOnce = true
+            throw Error('simulated_delivery_failure')
+          }
+        },
+      },
+    )
+    await notifier.start()
+  }
   client.start()
   try {
     await sleep((seconds || 30) * 1000, null, { signal: stop.signal }).catch(() => {})
     if (!confirmed || !queried) process.exitCode = 1
   } finally {
     client.stop()
+    await notifier?.stop()
   }
 } finally {
   await cleanup()

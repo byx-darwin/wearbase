@@ -289,8 +289,8 @@ pub(crate) async fn receive(id: &str, raw: &str) -> Result<bool> {
 /// One outstanding revision per notifier. Never send free text or diagnostic data.
 pub(crate) async fn next_notification() -> Result<Option<Value>> {
     let Some(row) = db::query!(
-        "SELECT id,revision,category,status,occurrences FROM wearbase_incidents
-         WHERE notify_pending ORDER BY updated_at,id LIMIT 1"
+        "SELECT id,revision,category,status,occurrences FROM wearbase_incident_notifications
+         ORDER BY incident_created_at,id,revision LIMIT 1"
     )
     .use_write_connection()
     .select_one()
@@ -308,9 +308,15 @@ pub(crate) async fn next_notification() -> Result<Option<Value>> {
 }
 
 pub(crate) async fn delivered(id: &str, revision: i64) -> Result<()> {
+    // Only the last revision clears the incident's pending flag. A concurrent
+    // transition advances revision and leaves its own snapshot in the queue.
     db::query!(
-        "UPDATE wearbase_incidents SET notify_pending=FALSE
-        WHERE id={id} AND revision={revision} AND notify_pending"
+        "WITH delivered AS (
+            DELETE FROM wearbase_incident_notifications
+            WHERE id={id} AND revision={revision} RETURNING id,revision
+         )
+         UPDATE wearbase_incidents i SET notify_pending=FALSE
+         FROM delivered d WHERE i.id=d.id AND i.revision=d.revision AND i.notify_pending"
     )
     .update()
     .await

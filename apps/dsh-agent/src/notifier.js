@@ -211,9 +211,8 @@ export function createNotifier(
       status.health = down ? 'down' : ok ? 'ok' : 'suspect'
       if (down !== state.down) {
         state.down = down
-        // Keep both edges of the latest outages even across a prolonged messaging failure.
+        // Retain every transition until the corresponding delivery succeeds.
         state.pending.push({ down, at: Date.now() })
-        if (state.pending.length > 64) state.pending.splice(0, 2)
       }
       if (previous !== state.failures) await persist(healthFile, state)
       if (state.pending.length) {

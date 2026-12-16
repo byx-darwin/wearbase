@@ -36,7 +36,7 @@ export async function resultSuffix(dir, item) {
   try {
     const data = JSON.parse(await readFile(join(dir, item.id + '.brief.json'), 'utf8'))
     if (!validBrief(data) || data.category !== item.category) return ''
-    const review = item.status === 'awaiting_review' ? '\n修复建议待人工审批，尚未执行' : ''
+    const review = item.status === 'awaiting_review' ? '\n此版本等待人工审批，最新状态以后台为准' : ''
     return (
       '\nAI 判断 · ' +
       labels.finding[data.finding] +

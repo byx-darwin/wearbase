@@ -77,7 +77,7 @@ class IncidentTest(unittest.TestCase):
         self.reply("ack", self.ws.receive()["event_id"])
         self.ws.socket.shutdown(socket.SHUT_RDWR)
         self.ws.socket.close()
-        pg.fetch(self.db.dsn, "UPDATE wearbase_incidents SET lease_until=0, notify_pending=false")
+        pg.fetch(self.db.dsn, "UPDATE wearbase_incidents SET lease_until=0")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             result = pg.fetch(self.db.dsn, """
@@ -87,8 +87,7 @@ class IncidentTest(unittest.TestCase):
                 break
             time.sleep(0.25)
         self.assertEqual(result, "failed|lease_expired|3|3|t")
-        item = self.notifications().receive()
-        self.assertEqual((item["id"], item["revision"]), (key, 3))
+        self.assert_notifications(key, ["pending", "diagnosing", "failed"])
 
     def test_claim_error_is_reported_and_polling_recovers(self):
         pg.fetch(self.db.dsn, "ALTER TABLE wearbase_incidents RENAME TO temporarily_unavailable")
@@ -106,6 +105,64 @@ class IncidentTest(unittest.TestCase):
 
     def notifications(self):
         return AgentSocket(self, self.notify, path="/api/v1/agent/notifications")
+
+    def assert_notifications(self, key, statuses):
+        notifier = self.notifications()
+        for revision, status in enumerate(statuses, 1):
+            item = notifier.receive()
+            self.assertEqual(set(item), {"kind", "id", "status", "revision", "category", "occurrences"})
+            self.assertEqual((item["id"], item["revision"], item["status"]), (key, revision, status))
+            notifier.send("notification_ack", id=key, revision=revision)
+        self.wait_notifications_drained()
+
+    def test_notification_snapshot_survives_count_updates_and_rollback(self):
+        key = secrets.token_hex(16)
+        self.post("ingest", dict(event_id=key, category="server.down", summary="private"))
+        pg.run_psql(self.db.dsn, """
+            UPDATE wearbase_incidents SET occurrences=occurrences+1;
+            BEGIN;
+            UPDATE wearbase_incidents SET revision=revision+1, status='failed';
+            ROLLBACK;
+        """)
+        self.assertEqual(pg.fetch(self.db.dsn, """
+            SELECT revision,status,occurrences FROM wearbase_incident_notifications
+        """), "1|pending|1")
+        self.connect()
+        self.ws.receive()
+        self.assertEqual(pg.fetch(self.db.dsn, """
+            SELECT revision,status,occurrences FROM wearbase_incident_notifications ORDER BY revision
+        """), "1|pending|1\n2|diagnosing|2")
+
+    def test_offline_notifier_receives_each_revision_after_rapid_transitions(self):
+        key = secrets.token_hex(16)
+        self.post("ingest", dict(event_id=key, category="server.down", summary="private"))
+        self.connect()
+        event = self.ws.receive()["event_id"]
+        self.reply("ack", event)
+        self.reply("result", event, result_json=json.dumps(dict(diagnosis="private")))
+        # The notifier connects only after all three transitions committed.
+        notifier = self.notifications()
+        first = notifier.receive()
+        self.assertEqual(first, dict(kind="notification", id=key, category="server.down",
+                                     status="pending", occurrences=1, revision=1))
+        notifier.socket.shutdown(socket.SHUT_RDWR)
+        notifier.socket.close()
+        retry = self.notifications()
+        self.assertEqual(retry.receive(), first)
+        retry.send("notification_ack", id=key, revision=1)
+        self.assertEqual(retry.receive(), {**first, "status": "diagnosing", "revision": 2})
+        self.assertEqual(pg.fetch(self.db.dsn, "SELECT notify_pending FROM wearbase_incidents"), "t")
+        retry.send("notification_ack", id=key, revision=2)
+        self.assertEqual(retry.receive(), {**first, "status": "diagnosed", "revision": 3})
+        retry.send("notification_ack", id=key, revision=3)
+        self.wait_notifications_drained()
+
+    def wait_notifications_drained(self):
+        deadline = time.monotonic() + 4
+        while pg.fetch(self.db.dsn, "SELECT count(*) FROM wearbase_incidents WHERE notify_pending") != "0":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+        self.assertEqual(pg.fetch(self.db.dsn, "SELECT count(*) FROM wearbase_incident_notifications"), "0")
 
     def test_notifications(self):
         path = "/api/v1/agent/notifications"
@@ -132,10 +189,7 @@ class IncidentTest(unittest.TestCase):
         retry = self.notifications()
         self.assertEqual(retry.receive(), later)
         retry.send("notification_ack", id=key, revision=2)
-        deadline = time.monotonic() + 4
-        while pg.fetch(self.db.dsn, "SELECT count(*) FROM wearbase_incidents WHERE notify_pending") != "0":
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.1)
+        self.wait_notifications_drained()
         self.reply("result", event, result_json=json.dumps(dict(diagnosis="checked", base_commit="a"*40, patch="")))
         self.assertEqual(retry.receive()["status"], "diagnosed")
 
@@ -161,6 +215,7 @@ class IncidentTest(unittest.TestCase):
         self.reply("failed", key, retryable=True, error_message="base_changed")
         self.assertEqual(pg.fetch(self.db.dsn, "SELECT status,report FROM wearbase_incidents"),
                          "failed|base_changed")
+        self.assert_notifications(payload["incident_id"], ["pending", "diagnosing", "pending", "diagnosing", "failed"])
 
     def test_legacy_approval_is_blocked_before_validation(self):
         self.post("ingest", dict(event_id=secrets.token_hex(16), category="server.down", summary="offline"))
@@ -219,12 +274,10 @@ class IncidentTest(unittest.TestCase):
         for _ in range(2):
             self.reply("result", second, result_json=result)
         self.reply("result", second, "error", result_json="{}")
-        item = self.notifications().receive()
-        self.assertEqual(item["status"], "awaiting_review")
-        self.assertNotIn("patch", item)
         # Review itself is exercised via the authenticated RPC in pg_concurrency.py.
         pg.fetch(self.db.dsn, """UPDATE wearbase_incidents SET status='approved',
-            reviewer_id='admin', attempts=0, event_id='', lease_until=0, next_attempt=0""")
+            revision=revision+1, notify_pending=true, reviewer_id='admin',
+            attempts=0, event_id='', lease_until=0, next_attempt=0""")
         event = self.ws.receive()["event"]
         self.assertEqual(event["event_type"], "wearbase.validate")
         self.assertEqual(json.loads(event["payload_json"])["patch_sha256"], digest(patch))
@@ -232,6 +285,9 @@ class IncidentTest(unittest.TestCase):
         self.reply("result", event["event_id"], result_json=json.dumps(
             dict(report="pass", mr_title="Fix", mr_body="Tested")))
         self.assertEqual(pg.fetch(self.db.dsn, "SELECT status FROM wearbase_incidents"), "prepared")
+        # A reclaimed lease has its own revision. Repeated receipts do not.
+        self.assert_notifications(key, ["pending", "diagnosing", "diagnosing", "awaiting_review",
+                                        "approved", "validating", "prepared"])
 
 
 if __name__ == "__main__":

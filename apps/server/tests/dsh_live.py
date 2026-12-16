@@ -1,4 +1,5 @@
 """Offline end-to-end test with a synthetic repository, model and administrator."""
+import json
 import os
 from pathlib import Path
 import secrets
@@ -30,6 +31,7 @@ class DshLive(agent_ops.IncidentTest):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         commit_file = Path(directory.name) / "commit"
+        deliveries = Path(directory.name) / "deliveries.jsonl"
         host, port = self.address
         self.assertEqual(host, "127.0.0.1")
         self.client = subprocess.Popen(
@@ -37,6 +39,8 @@ class DshLive(agent_ops.IncidentTest):
             env={k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ} | {
                 "WEARBASE_AGENT_URL": f"ws://127.0.0.1:{port}/api/v1/agent/stream",
                 "WEARBASE_REPLAY_COMMIT_FILE": str(commit_file),
+                "WEARBASE_REPLAY_DELIVERY_FILE": str(deliveries),
+                "WEARBASE_NOTIFY_TOKEN": self.notify,
                 "WEARBASE_AGENT_TOKEN": self.token, "WEARBASE_REPLAY_SECONDS": "75"})
         self.addCleanup(self.client.wait, 10)
         self.addCleanup(self.client.terminate)
@@ -71,6 +75,16 @@ class DshLive(agent_ops.IncidentTest):
         self.assertEqual(result["reviewerId"], "admin")
         for field in ["report", "mrTitle", "mrBody"]:
             self.assertTrue(result[field])
+        self.wait_notifications_drained()
+        attempts = [json.loads(line) for line in deliveries.read_text().splitlines()]
+        self.assertEqual([(m["key"], m["failed"]) for m in attempts], [
+            (f"incident:{key}:{revision}", failed)
+            for revision, failed in [(1, False), (2, False), (3, False), (4, True),
+                                     (4, False), (5, False), (6, False)]
+        ])
+        sent = [m["text"].splitlines()[0] for m in attempts if not m["failed"]]
+        self.assertEqual(sent, [f"WearBase · 服务已重启 · {status}" for status in
+                                ["等待诊断", "诊断中", "等待审批", "已批准", "验证中", "已准备变更"]])
         self.client.terminate()
         self.assertEqual(self.client.wait(10), 0)
 

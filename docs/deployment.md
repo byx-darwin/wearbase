@@ -120,3 +120,5 @@ include /srv/wearbase/web/deploy/nginx-wearbase.conf;
 PostgreSQL 测试部署应运行 Laravel 的 `schedule:work` 或每分钟执行 `schedule:run`。存储结果和通知结果默认各保留 90 天，可分别设置 `STORAGE_RESULT_RETENTION_DAYS` 和 `NOTIFICATION_RESULT_RETENTION_DAYS`，取值为 1 至 365。调度任务每天清理过期结果，也可单独执行 `./wearbase-server integration-results:prune`。对象数据的清理由测试 Bucket 的前缀生命周期规则处理。
 
 需要诊断与审批时，先迁移事件表并核对 SQL、Redis、应用版本和机器身份。按[通道配置](agent-stream.md)区分指标读取、写入和依赖采集，依赖采集只启用一个实例。另按[独立监控](../apps/monitor/README.md)部署服务器探测服务。按[通知插件说明](../apps/dsh-agent/README.md#本机企微通知)在本机 DSH 单独启动通知订阅和 HTTPS 探活。服务器不持有群 Webhook。切换旧环境先排空监控投递队列，核对历史去重记录和待通知修订，再停用旧投递进程。后台审批和插件离线验证通过后，推送、建 MR、上线及开通真实通知仍需单独授权。
+
+升级逐版通知时，先暂停旧服务端的通知消费，执行 `2026_01_26_000000_queue_incident_notifications` 迁移，再让通知插件连接新版服务。迁移期间短暂阻塞事件写入，旧表中每个仍待通知的事件只补入现存的一版。已经被覆盖的旧状态无法还原，已经确认的事件不会重发。保留本机通知目录中的去重记录。不要让旧版通知服务与新版同时消费，回退时也要暂停旧版消费并保留队列。以队列表行数检查待发消息总量，长时间积压时检查机器人连接、群投递回执和本机可用空间。

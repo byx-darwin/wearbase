@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -135,6 +135,24 @@ test('连续三次失败才本机报站点不可达，发送失败跨重启补�
   assert.equal(messages.length, 2)
   assert.match(messages[0], /本机.*不可达/)
   assert.match(messages[1], /本机.*恢复/)
+})
+
+test('长时间离线后新探活状态不能挤掉尚未发送的故障与恢复', { timeout: 5000 }, async (t) => {
+  const { config, start } = await fixture(t)
+  const file = join(config.stateDir, 'health.json')
+  const pending = Array.from({ length: 64 }, (_, i) => ({ down: i % 2 === 0, at: i + 1 }))
+  await writeFile(file, JSON.stringify({ failures: 2, down: false, pending }))
+  const sent = []
+  const { notifier } = await start({
+    probe: async () => false,
+    publish: async (_, key) => sent.push(key),
+  })
+  while (!sent.length) await sleep(10)
+  await notifier.stop()
+  assert.deepEqual(sent, ['probe:1:1'])
+  const remaining = JSON.parse(await readFile(file, 'utf8')).pending
+  assert.deepEqual(remaining.slice(0, -1), pending.slice(1))
+  assert.equal(remaining.at(-1).down, true)
 })
 
 test('拒绝非回环明文、不受信任的机器人地址及非 HTTPS 探活', async (t) => {
