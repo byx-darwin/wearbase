@@ -16,8 +16,8 @@ run-server: ## Build and start the HTTP server
 
 .PHONY: run-server
 test: ## Run tests with nextest and run doctests
-	@cargo nextest run --workspace --all-features
-	@cargo test --workspace --all-features --doc
+	@cargo nextest run --locked --workspace --all-features
+	@cargo test --locked --workspace --all-features --doc
 
 fmt: ## Check code formatting with nightly rustfmt
 	@cargo +nightly fmt -- --check
@@ -30,7 +30,7 @@ lint: fmt clippy ## Run fmt and clippy
 audit: ## Run security audit (deps + supply chain)
 	@cargo deny check
 	@cargo audit
-	@cargo vet check 2>/dev/null || echo "cargo-vet not configured; run 'cargo vet init' to set up"
+	@python3 -B scripts/check_cargo_vet.py
 
 ci: check-agent-sync test-guards lint test audit ## Run lint, tests, and dependency audit
 
@@ -77,6 +77,9 @@ test-monitor: ## Exercise the monitor and mock notification receiver
 test-dsh-agent: ## Exercise the DSH plugin with the offline host fixture
 	@npm --prefix apps/dsh-agent test
 
+test-web-live: ## Exercise desktop and mobile writes against isolated Rust processes
+	@python3 -B apps/server/tests/web_live.py
+
 test-agent-live: ## Requires an explicit candidate, disposable local PG/Redis and Docker
 	@python3 -B apps/server/tests/agent_ops.py
 	@python3 -B apps/server/tests/monitor_live.py
@@ -85,10 +88,11 @@ test-agent-live: ## Requires an explicit candidate, disposable local PG/Redis an
 test-traceway-live: ## Exercise real OTLP, Postgres and Redis via disposable local Traceway
 	@python3 -B apps/server/tests/traceway_live.py
 
-.PHONY: test-agent-stream test-agent-live test-monitor test-dsh-agent test-traceway-live
+.PHONY: test-agent-stream test-agent-live test-monitor test-dsh-agent test-traceway-live test-web-live
 
 test-guards: ## Test agent instructions and process isolation without external services
 	@python3 -B scripts/test_agent_checks.py
+	@python3 -B scripts/test_quality_gates.py
 	@python3 -B apps/server/tests/test_replay_safety.py
 
 .PHONY: help build check run test test-watch fmt clippy lint audit ci install-tools install \

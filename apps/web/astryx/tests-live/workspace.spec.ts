@@ -44,7 +44,12 @@ async function login(request: APIRequestContext, fixtureCode: string) {
   await rpc(request, 'AuthService/VerifyTotp', { challenge: complete.challenge, code: totp(binding.secret) });
 }
 
-test('review the workspace and application at 1440, 390 and 320px, then approve, edit and disable at 320px', async ({ page }) => {
+const width = Number(process.env.WEARBASE_LIVE_WIDTH);
+const height = new Map([[1440, 900], [390, 844], [320, 720]]).get(width);
+if (!height) throw new Error('Use make test-web-live for isolated 1440, 390 and 320px runs.');
+test.use({ viewport: { width, height } });
+
+test(`approve, edit and disable a new applicant at ${width}px`, async ({ page }) => {
   const demoRequests: string[] = [];
   page.on('request', request => {
     if (new URL(request.url()).pathname.startsWith('/api/mock/')) demoRequests.push(request.url());
@@ -60,38 +65,49 @@ test('review the workspace and application at 1440, 390 and 320px, then approve,
   if (!departmentId) throw new Error('Department should be stored by the live API');
   const { applicationId } = await submitApplication(page.request, departmentId);
 
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 720 }]) {
-    await page.setViewportSize(viewport);
-    await page.goto('/admin');
-    await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
-    await expect.poll(() => page.evaluate(() =>
-      document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    )).toBe(0);
-    await page.screenshot({ path: test.info().outputPath(`workbench-${viewport.width}.png`) });
-    await page.goto('/admin/access/review');
-    const application = page.getByRole('button', { name: /联调员工/ });
-    await expect(page.getByText(applicationId, { exact: true })).toBeVisible();
-    await application.click();
-    await expect(page.getByText('联调部门', { exact: true })).toBeVisible();
-    await page.screenshot({ path: test.info().outputPath(`approval-${viewport.width}.png`) });
-  }
-  expect(page.viewportSize()?.width).toBe(320);
+  await page.goto('/admin');
+  await expect(page.getByRole('heading', { name: '工作台', exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() =>
+    document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  )).toBe(0);
+  await page.screenshot({ path: test.info().outputPath(`workbench-${width}.png`) });
+  await page.goto('/admin/access/review');
+  const application = page.getByRole('button', { name: /联调员工/ });
+  await expect(page.getByText(applicationId, { exact: true })).toBeVisible();
+  await application.click();
+  await expect(page.getByText('联调部门', { exact: true })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath(`approval-${width}.png`) });
+  expect(page.viewportSize()?.width).toBe(width);
   await page.getByRole('button', { name: '批准', exact: true }).click();
   const confirmed = page.getByText('申请已批准，角色未分配。', { exact: true }).first();
   const confirmation = page.getByRole('button', { name: '确认批准', exact: true });
   await expect(confirmation.or(confirmed)).toBeVisible();
   if (await confirmation.isVisible()) await confirmation.click();
   await expect(confirmed).toBeVisible();
+  expect(await rpc(page.request, 'AccessService/GetApplication', { applicationId }))
+    .toMatchObject({ status: 'APPROVED', departmentId });
+  const listUsers = async () => (await rpc<{ items: { userId: string; displayName: string }[] }>(
+    page.request, 'IamService/ListUsers', {},
+  )).items;
+  const applicant = (await listUsers()).find(user => user.displayName === '联调员工');
+  if (!applicant?.userId) throw new Error('Approved user should exist in the live API');
+  expect(applicant).toMatchObject({ departmentId, roleIds: [] });
   await page.goto('/admin/users');
-  await expect(page.getByText('联调员工', { exact: true }).last()).toBeVisible();
-  await page.locator('.card-rows .card-row').filter({ hasText: '联调员工' }).getByRole('button', { name: '编辑资料' }).click();
+  await expect(page.getByText('联调员工', { exact: true }).filter({ visible: true })).toBeVisible();
+  const editRow = page.getByRole('button', { name: '编辑 联调员工', exact: true });
+  const editCard = page.locator('.card-rows .card-row').filter({ hasText: '联调员工' })
+    .getByRole('button', { name: '编辑资料' });
+  await editRow.or(editCard).click();
   await page.getByRole('textbox', { name: '姓名' }).fill('联调员工（已更新）');
   await page.getByLabel('账号状态').selectOption('DISABLED');
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await expect(page.getByText('停用后，该用户的现有会话会失效。')).toBeVisible();
   await page.getByRole('button', { name: '确认变更' }).click();
   await expect(page.getByText('用户资料已保存')).toBeVisible();
-  await expect(page.getByText('联调员工（已更新）', { exact: true }).last()).toBeVisible();
+  await expect(page.getByText('联调员工（已更新）', { exact: true }).filter({ visible: true })).toBeVisible();
+  const saved = (await listUsers()).find(user => user.userId === applicant.userId);
+  expect(saved).toMatchObject({ displayName: '联调员工（已更新）', status: 'DISABLED', departmentId, roleIds: [] });
+  await page.screenshot({ path: test.info().outputPath(`disabled-${width}.png`) });
   expect(demoRequests).toEqual([]);
   await expect.poll(() => page.evaluate(async () =>
     'serviceWorker' in navigator ? (await navigator.serviceWorker.getRegistrations()).length : 0,
