@@ -4,13 +4,22 @@
 
 ## DSH 桌面只读预设
 
-DSH 0.3.0-rc.1 和 0.3.0-rc.2 使用 `@wearbase/dsh-agent/reader`，只依赖宿主的 tools 和 credentials。安装本地包后，在 desktop Profile 启用 `wearbase-metrics-preset`，在「设置 → Agent 预设」选择「WearBase 只读指标」。原诊断服务默认关闭，不需要启用 Agent Kit、代码仓库或模型执行器。
+DSH 0.3.0-rc.1、0.3.0-rc.2 和 0.3.0-rc.3 使用 `@wearbase/dsh-agent/reader`，只依赖宿主的 tools 和 credentials。安装本地包后，在 desktop Profile 启用 `wearbase-metrics-preset`，在「设置 → Agent 预设」选择「WearBase 只读指标」。原诊断服务默认关闭，不需要启用 Agent Kit、代码仓库或模型执行器。
 
 使用宿主凭据服务保存 `WEARBASE_METRICS`，内容是含 url 和 token 的 JSON 对象。url 固定为受信站点的 `wss://<域名>/api/v1/agent/metrics`，token 是独立生成的 32 字节随机数的小写十六进制表示。服务端只接收该字符串的 SHA-256。不要将凭据写入 Profile 配置、聊天或日志。每次工具调用重新读取凭据，发起一次 WSS 查询后断开。诊断和监控凭据不可代用。
 
 ## 企业微信群只读查询和推送
 
-在独立常驻的本机 DSH 环境安装 Agent Kit 0.3.0、企业微信 SDK 1.0.7 和本插件。使用适配宿主版本的 Kit 构建，旧开发依赖 0.2.0 只支持原有功能。DSH 0.3.0-rc.2 需要 Cordis 4.2.0，dsh-atomic-write、dsh-typert-protocol 和 dsh-tools 与宿主同版本。先通过宿主兼容检查，避免用版本例外或启动第二条机器人长连接。
+在独立常驻的本机 DSH 环境安装 Agent Kit 0.3.0、企业微信 SDK 1.0.7 和本插件。使用适配宿主版本的 Kit 构建，旧开发依赖 0.2.0 只支持原有功能。DSH 0.3.0-rc.2 和 0.3.0-rc.3 使用 Cordis 4.2.0，dsh-atomic-write、dsh-typert-protocol 和 dsh-tools 与宿主同版本。先通过宿主兼容检查，避免用版本例外或启动第二条机器人长连接。
+
+诊断和群通知都需要核对 Kit 自己的宿主版本声明。如果 Kit 0.3.0 源码仅声明到 `0.3.0-rc.2`，可在它的隔离构建副本应用 [rc.3 兼容补丁](compat/agent-kit-0.3.0-dsh-rc.3.patch)。在 WearBase 根目录将 `KIT_SRC` 指向该副本，确认包含 `admin/package.json` 后执行以下命令。
+
+```sh
+patch="$PWD/apps/dsh-agent/compat/agent-kit-0.3.0-dsh-rc.3.patch"
+git -C "${KIT_SRC:?}" apply --check "$patch" && git -C "$KIT_SRC" apply "$patch"
+```
+
+补丁只为 Kit 的 `dsh-atomic-write`、`dsh-typert-protocol` 和 Kit Admin 的 `dsh-typert-protocol` 追加精确的 rc.3 声明，同步 Kit 锁文件。使用已兼容的构建时跳过。打包后分别用目标宿主检查 WearBase、Kit 和启用的 Kit Admin，确认诊断任务能注册、模拟企微冷启动补发能收到回执，再切换常驻实例。WearBase 的离线单测只检查本插件的声明和行为。
 
 1. 在企微创建 API 长连接智能机器人，限定使用范围并加入目标内部测试群。为 Kit 的 wecom 服务设置 botId 与 secretRef，密钥由 DSH 凭据服务保管。只开启 wecom、notify 与 [wearbase-wecom](src/wecom.js)，不启动诊断和执行器。使用独立测试站的指标凭据。
 2. 先在目标群 @机器人发送一次用于核对的消息。在 Kit 已交互群列表核对并固定唯一 chatId。配置 wearbase-wecom 的 chatId，先省略 notifier 做只读验证。该群所有能 @机器人的成员可读测试指标。插件不处理单聊、其他群或非文字消息。使用确定的只读指令，不把群消息提交给模型。
