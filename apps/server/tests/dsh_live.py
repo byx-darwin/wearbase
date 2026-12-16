@@ -4,6 +4,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -26,16 +27,29 @@ class DshLive(agent_ops.IncidentTest):
     def test_approval_to_isolated_mr(self):
         pg.seed(self.db)
         key = secrets.token_hex(16)
-        self.post("ingest", dict(event_id=key, category="server.restart", summary="restart"))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        commit_file = Path(directory.name) / "commit"
         host, port = self.address
         self.assertEqual(host, "127.0.0.1")
         self.client = subprocess.Popen(
             [shutil.which("node"), "test/replay.js"], cwd=Path(__file__).resolve().parents[2] / "dsh-agent",
             env={k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ} | {
                 "WEARBASE_AGENT_URL": f"ws://127.0.0.1:{port}/api/v1/agent/stream",
+                "WEARBASE_REPLAY_COMMIT_FILE": str(commit_file),
                 "WEARBASE_AGENT_TOKEN": self.token, "WEARBASE_REPLAY_SECONDS": "75"})
         self.addCleanup(self.client.wait, 10)
         self.addCleanup(self.client.terminate)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self.client.poll() is None:
+            if commit_file.exists() and commit_file.stat().st_size in (40, 64):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("Replay did not publish its fixture commit")
+        version = commit_file.read_text()
+        self.assertRegex(version, r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+        self.post("ingest", dict(event_id=key, category="server.restart", summary="restart", version=version))
         self.wait_status("awaiting_review")
         headers, secret = pg.PgAcceptanceTest._bind_step_up_admin(self, self.address)
         base = "/api/admin/v1/AuditService/"
@@ -47,6 +61,7 @@ class DshLive(agent_ops.IncidentTest):
 
         detail = call("GetIncident", {"id": key})
         self.assertEqual(detail["incident"]["status"], "awaiting_review")
+        self.assertEqual(detail["baseCommit"], version)
         self.assertEqual(agent_ops.digest(detail["patch"]), detail["patchSha256"])
         call("ReviewIncident", dict(id=key, expectedRevision=detail["incident"]["revision"],
                                     decision="approve", patchSha256=detail["patchSha256"],

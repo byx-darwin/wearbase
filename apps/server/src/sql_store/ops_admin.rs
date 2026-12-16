@@ -11,7 +11,7 @@ use crate::{
         IncidentDetail, IncidentSummary, ListIncidentsRequest, ListIncidentsResponse,
         ReviewIncidentRequest,
     },
-    service::{Clock, rfc3339},
+    service::{Clock, dispatch::matches_deployment, rfc3339},
     store::WriteAuth,
 };
 
@@ -159,7 +159,7 @@ impl SqlStore {
             let row = db::query!(
                 "SELECT id, category, summary, request_id, version, occurrences, created_at, \
                  updated_at,
-                        status, revision, patch FROM wearbase_incidents
+                        status, revision, patch, base_commit FROM wearbase_incidents
                  WHERE id = {request.id} AND status = 'awaiting_review'
                    AND revision = {request.expected_revision} AND patch_sha256 = \
                  {request.patch_sha256}
@@ -172,6 +172,14 @@ impl SqlStore {
             .ok_or_else(|| ApiError::new(BusinessCode::RevisionConflict))?;
             let patch: String = row.try_get("patch").map_err(unavailable)?;
             if patch.is_empty() || hex::encode(Sha256::digest(patch)) != request.patch_sha256 {
+                return Err(ApiError::new(BusinessCode::RevisionConflict).into());
+            }
+            if status == "approved"
+                && !matches_deployment(
+                    &row.try_get::<String>("version").map_err(unavailable)?,
+                    &row.try_get::<String>("base_commit").map_err(unavailable)?,
+                )
+            {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
             }
             let binding = self

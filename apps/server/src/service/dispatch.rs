@@ -29,6 +29,14 @@ pub(crate) fn valid_id(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn valid_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn matches_deployment(version: &str, base: &str) -> bool {
+    valid_commit(base) && base.eq_ignore_ascii_case(version)
+}
+
 fn text(row: &AnyRow, key: &str) -> Result<String> {
     row.try_get::<String>(key).map_err(unavailable)
 }
@@ -72,18 +80,27 @@ pub(crate) async fn claim() -> Result<Option<Value>> {
     getrandom::getrandom(&mut random).map_err(|_| anyhow::anyhow!("no event id"))?;
     let event = hex::encode(random);
     let until = now + 600;
+    // Legacy approvals can lack a matching deployment. Decide under the row lock
+    // so neither a lease nor a validating notification is published for them.
     let Some(row) = db::query!(
         "WITH candidate AS (
-           SELECT id FROM wearbase_incidents
+           SELECT id, CASE
+             WHEN status NOT IN ('approved','validating') THEN 'diagnosing'
+             WHEN length(base_commit) IN (40,64) AND base_commit !~ '[^0-9a-fA-F]'
+               AND lower(version) = lower(base_commit) THEN 'validating'
+             ELSE 'failed' END AS next_status
+           FROM wearbase_incidents
            WHERE status IN ('pending','approved','diagnosing','validating')
              AND next_attempt<={now} AND lease_until<={now} AND attempts<3
            ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
          )
          UPDATE wearbase_incidents i SET
-            status=CASE WHEN i.status IN ('approved','validating') THEN 'validating' ELSE \
-         'diagnosing' END,
-            lease_until={until}, attempts=attempts+1, event_id={event}, acknowledged=false, \
-         receipt_digest='',
+            status=c.next_status,
+            report=CASE WHEN c.next_status='failed' THEN 'base_changed' ELSE i.report END,
+            lease_until=CASE WHEN c.next_status='failed' THEN 0 ELSE {until} END,
+            attempts=attempts+CASE WHEN c.next_status='failed' THEN 0 ELSE 1 END,
+            event_id=CASE WHEN c.next_status='failed' THEN '' ELSE {event} END,
+            acknowledged=false, receipt_digest='',
             revision=revision+1, updated_at={now}, notify_pending=true
          FROM candidate c WHERE i.id=c.id RETURNING i.*"
     )
@@ -94,10 +111,14 @@ pub(crate) async fn claim() -> Result<Option<Value>> {
     else {
         return Ok(None);
     };
+    let status = text(&row, "status")?;
+    if status == "failed" {
+        return Ok(None);
+    }
     let mut payload = json!({"incident_id":text(&row,"id")?,"category":text(&row,"category")?,
         "summary":text(&row,"summary")?,"request_id":text(&row,"request_id")?,
         "version":text(&row,"version")?,"occurrences":row.try_get::<i64>("occurrences").map_err(unavailable)?});
-    let kind = if text(&row, "status")? == "validating" {
+    let kind = if status == "validating" {
         for field in ["base_commit", "patch", "patch_sha256"] {
             payload
                 .as_object_mut()
@@ -157,18 +178,19 @@ async fn finish(id: &str, hash: &str, result: &str) -> Result<bool> {
             ("awaiting_review", hex::encode(Sha256::digest(&patch)))
         };
         ensure!(
-            (patch.is_empty() && base_commit.is_empty())
-                || (matches!(base_commit.len(), 40 | 64)
-                    && base_commit.bytes().all(|b| b.is_ascii_hexdigit())),
+            (patch.is_empty() && base_commit.is_empty()) || valid_commit(&base_commit),
             "invalid base"
         );
+        // Keep diagnosis-only results from older agents without attributing them
+        // to an unrelated local checkout.
         return Ok(db::query!(
             "UPDATE wearbase_incidents SET
-            report='', status={status}, diagnosis={diagnosis}, patch={patch}, \
-             base_commit={base_commit},
+            report='', status={status}, diagnosis={diagnosis}, patch={patch}, base_commit=CASE \
+             WHEN lower(version)=lower({base_commit}) THEN {base_commit} ELSE '' END,
             patch_sha256={digest}, receipt_digest={hash}, lease_until=0, updated_at={now},
             revision=revision+1, notify_pending=true
-            WHERE event_id={id} AND status='diagnosing' AND acknowledged AND lease_until>{now}"
+            WHERE event_id={id} AND status='diagnosing' AND acknowledged AND lease_until>{now}
+              AND ({patch} = '' OR lower(version) = lower({base_commit}))"
         )
         .update()
         .await

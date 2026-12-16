@@ -162,9 +162,37 @@ class IncidentTest(unittest.TestCase):
         self.assertEqual(pg.fetch(self.db.dsn, "SELECT status,report FROM wearbase_incidents"),
                          "failed|base_changed")
 
+    def test_legacy_approval_is_blocked_before_validation(self):
+        self.post("ingest", dict(event_id=secrets.token_hex(16), category="server.down", summary="offline"))
+        pg.fetch(self.db.dsn, """UPDATE wearbase_incidents SET status='approved',
+            base_commit=repeat('a',40), patch='legacy', reviewer_id='admin'""")
+        self.connect()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            status = pg.fetch(self.db.dsn, "SELECT status, report FROM wearbase_incidents")
+            if status.startswith("failed"):
+                break
+            time.sleep(0.2)
+        self.assertEqual(status, "failed|base_changed")
+        # A blocked proposal never enters validating, creates a lease or consumes an attempt.
+        self.assertEqual(pg.fetch(self.db.dsn, """SELECT revision,attempts,lease_until,event_id
+            FROM wearbase_incidents"""), "2|0|0|")
+
+    def test_unknown_version_can_only_return_diagnosis(self):
+        self.post("ingest", dict(event_id=secrets.token_hex(16), category="server.down", summary="offline"))
+        self.connect()
+        event = self.ws.receive()["event_id"]
+        self.reply("ack", event)
+        result = dict(diagnosis="check", base_commit="a"*40, patch="diff --git a/src/lib.rs b/src/lib.rs\n")
+        self.reply("result", event, "error", result_json=json.dumps(result))
+        # Older workers sometimes reported their local HEAD even without a patch.
+        self.reply("result", event, result_json=json.dumps(dict(diagnosis="check", base_commit="a"*40)))
+        self.assertEqual(pg.fetch(self.db.dsn, "SELECT status,diagnosis,base_commit FROM wearbase_incidents"),
+                         "diagnosed|check|")
+
     def test_monitor_to_prepared(self):
         key = secrets.token_hex(16)
-        data = dict(event_id=key, category="server.down", summary="offline")
+        data = dict(event_id=key, category="server.down", summary="offline", version="A"*40)
         self.post("ingest", data, 403, **{"X-Forwarded-For": "127.0.0.1"})
         self.post("ingest", data, 401, **{"X-Monitor-Token": self.token})
         for _ in range(2):
@@ -185,6 +213,9 @@ class IncidentTest(unittest.TestCase):
         result = json.dumps(dict(diagnosis="check", base_commit="a"*40, patch=patch))
         self.reply("result", second, "error", result_json=result)
         self.reply("ack", second)
+        wrong = json.dumps(dict(diagnosis="wrong", base_commit="b"*40, patch=patch))
+        self.reply("result", second, "error", result_json=wrong)
+        self.assertEqual(pg.fetch(self.db.dsn, "SELECT status FROM wearbase_incidents"), "diagnosing")
         for _ in range(2):
             self.reply("result", second, result_json=result)
         self.reply("result", second, "error", result_json="{}")

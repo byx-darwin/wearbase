@@ -61,7 +61,7 @@
 | `WEARBASE_DEPENDENCY_METRICS=true` | 需要 SQL，并启用故障采集或 Traceway 写入中的至少一项。每套数据库只在一台实例开启，避免重复探测。使用服务配置，每 10 秒独立采样 PostgreSQL 和 Redis，单次超时 3 秒。 |
 | `WEARBASE_REDIS_PROBE_USER`、`WEARBASE_REDIS_PROBE_PASSWORD` | 可选，启用依赖采集时成对设置。独立账号仅授予 PING、INFO，不授予键访问。用户名 1–64 位，随机密码 32–256 位，均仅使用字母数字、下划线和短横线。沿用 REDIS_URL 的主机、端口和 TLS，使用 DB 0，连接串不带查询参数或片段。INFO 统计整台实例。未设置时使用原账号，INFO 不可用时仅返回探测结果。 |
 | `WEARBASE_OPS_ENABLED=true` | 需 SQL、最新迁移、Agent 两项设置、独立的 `WEARBASE_MONITOR_TOKEN_SHA256`。开启事件采集、派发与回环补报接口。 |
-| `APP_VERSION` | 建议填服务端部署的完整 Git SHA，插件可在生成补丁前核对仓库基线。 |
+| `APP_VERSION` | 生成补丁须填写部署产物对应的完整 Git 提交号（40 或 64 位十六进制）。标签、短提交号或无法确认的版本只允许诊断。 |
 
 使用 [wearbase_metrics 查询示例](../specs/agent-traceway-metrics-design.md)。上报、读取可各自独立启用，未启用读取时返回 `not_configured`。请求按服务和环境汇总。即使 Agent 离线，采集仍可继续。监控进程不依赖 Traceway。
 
@@ -80,6 +80,8 @@
 
 - 后台从「审计记录 → 故障事件」进入 `/admin/audit?tab=incidents`。JSON 和 PB 共用 AuditService 的 ListIncidents、GetIncident、ReviewIncident。前两项需要 `audit:read`，审批另需 `role:permission:write` 和逐笔 TOTP，各项均受 RPC 范围限制。核对差异、版本及摘要后再决定。
 - `wearbase.incident` 与 `wearbase.validate` 沿用 ack、result 或 failed。每次尝试独立分配 ID，租约 600 秒，明确可重试失败后等 15 秒。诊断和验证各最多 3 次。回执绑定当前连接及任务，超时后重新派发。PostgreSQL 保存状态，重复相同结果不会重复推进流程。失败只保存受控分类。
+- 插件将事件发生时记录的完整提交号与本地 HEAD 比对，忽略大小写。不一致时返回 `base_changed`。版本不明时，诊断标注「部署版本未确认」，补丁与基线留空。旧插件只返回诊断和不匹配的基线时，服务端保留诊断并清空基线。版本来自部署配置，发布方须确保其与实际构建产物一致。
+- 服务端收到非空补丁时核对事件版本与 `base_commit`。人工批准前在事务内复核，不符时返回 HTTP 409（40902），不消耗本次验证码，仍可人工拒绝。领取历史已批准任务时在同一次数据库更新内检查版本。不符时不创建租约、不增加尝试次数，直接标记为 `failed` 并记录 `base_changed`，不下发验证任务。
 - diagnosis、report、mr_body 分别上限 4096 字节，mr_title 180 字节，patch 8192 字节，转义后的整帧仍需满足 16 KiB。插件只修改一个已跟踪的受支持源文件。准备完成仅生成验证结果和 MR 材料，禁止自动推送和部署。
 - 服务器监控仅以独立 `X-Monitor-Token` 调用回环 POST `/api/v1/monitor/ingest`。旧的通知轮询和确认 HTTP 路由已移除。
 - HTTP 5xx 和 panic 按版本、分类、路由或位置及自然分钟合并。只对首次记录与状态变化发通知，重复计数不改变审批修订。进程队列有界，极端拥塞、突然断电或数据库持续不可用时可能丢失尚未落库的样本。独立监控使用自己的 SQLite 补报。详情包含源码，数据库备份和访问须按源码权限管理。

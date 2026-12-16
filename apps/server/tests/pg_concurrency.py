@@ -1856,6 +1856,24 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(http_request("POST", review, {**request, "expectedRevision": "2"}, headers)[0].status, 409)
         self.assertEqual(http_request("POST", review, {**request, "patchSha256": "0" * 64}, headers)[0].status, 409)
         self.assertEqual(http_request("POST", review, {**request, "decision": ""}, headers)[0].status, 400)
+        # A legacy proposal without an exact deployment match cannot consume the approval code.
+        response, raw = http_request("POST", review, request, headers)
+        self.assertEqual((response.status, envelope(raw)["code"]), (409, 40902))
+        denied = [response.getheader("X-Request-Id")]
+        run_psql(self.database.dsn, f"UPDATE wearbase_incidents SET version = repeat('d', 40) WHERE id = '{incident_id}'")
+        payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
+                           tag_bytes(4, b"approve"), tag_bytes(6, code.encode())])
+        response, raw = pb_request(pb + "ReviewIncident", payload, headers)
+        self.assertEqual((response.status, pb_business(raw)["code"]), (409, 40902))
+        denied.append(response.getheader("X-Request-Id"))
+        self.assertNotEqual(*denied)
+        for request_id in denied:
+            self.assertTrue(request_id)
+            _, raw = http_request("POST", base + "ListEvents", {"requestId": request_id}, headers)
+            event = envelope(raw)["data"]["items"][0]
+            self.assertEqual((event["method"], event["actorUserId"], event["businessCode"]),
+                             ("AUDIT_METHOD_REVIEW_INCIDENT", "admin", 40902))
+        run_psql(self.database.dsn, "UPDATE wearbase_incidents SET version = upper(base_commit) WHERE status = 'awaiting_review'")
         response, raw = http_request("POST", review, request, headers)
         self.assertEqual(response.status, 200)
         self.assertEqual(envelope(raw)["data"]["revision"], "4")
@@ -1877,6 +1895,7 @@ class PgAcceptanceTest(unittest.TestCase):
 
     def test_should_enforce_incident_rpc_scope_and_serialize_opposing_reviews(self):
         incident_id, digest = self._seed_incidents()
+        run_psql(self.database.dsn, "UPDATE wearbase_incidents SET version = base_commit WHERE status = 'awaiting_review'")
         headers, secret = self._bind_step_up_admin()
         base = "/api/admin/v1/AuditService/"
         run_psql(self.database.dsn, """

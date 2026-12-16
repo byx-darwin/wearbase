@@ -68,7 +68,8 @@ export async function fixture(t) {
   )
   const base = git('rev-parse', 'HEAD')
   const config = { repository, stateDir, image: 'sha256:' + sha('fixture') }
-  const approve = { ...incident, patch, base_commit: base, patch_sha256: sha(patch) }
+  const deployed = { ...incident, version: base }
+  const approve = { ...deployed, patch, base_commit: base, patch_sha256: sha(patch) }
   const run = async () => ({ output: { diagnosis: '修复返回值', patch } })
-  return { config, git, base, approve, run }
+  return { config, git, base, approve, run, incident: deployed }
 }

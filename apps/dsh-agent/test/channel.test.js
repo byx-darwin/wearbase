@@ -184,7 +184,7 @@ test('重连后使用新令牌，指标有默认值、请求关联、错误、�
 
 test('dsh-agent 入口、服务注入、工具注册、宿主资源回收', { timeout: 5000 }, async (t) => {
   const { ws, url } = await server(t)
-  const { config, run } = await fixture(t)
+  const { config, run, incident } = await fixture(t)
   const host = new Context()
   let tool, entry
   host.provide('agentTasks', { run })

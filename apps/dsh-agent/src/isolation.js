@@ -15,11 +15,12 @@ const env = {
 }
 const run = (cmd, args, cwd, signal) => exec(cmd, args, { cwd, signal, env, timeout: 30_000 })
 export const digestPattern = /^sha256:[0-9a-f]{64}$/
+export const commitPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 
 export async function head(repository, signal) {
   const { stdout } = await run('git', ['rev-parse', '--verify', 'HEAD^{commit}'], repository, signal)
-  if (!/^[0-9a-f]{40}$/.test(stdout.trim())) throw Error('invalid_repository')
-  return stdout.trim()
+  if (!commitPattern.test(stdout.trim())) throw Error('invalid_repository')
+  return stdout.trim().toLowerCase()
 }
 
 // Only modifications to one existing source file. Parse the complete header and each

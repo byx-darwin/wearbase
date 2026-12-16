@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { fixture, incident, task, patch } from './fixture.js'
+import { fixture, task, patch } from './fixture.js'
 import { createWorker } from '../src/worker.js'
 import { verifyInDocker, withPatchedTree } from '../src/isolation.js'
 
 test('本机已有 Node 镜像中无网络、无特权离线验证。失败不生成 MR', async (t) => {
-  const { config, run, approve, base } = await fixture(t)
+  const { config, run, approve, base, incident } = await fixture(t)
   config.image = execFileSync('docker', ['image', 'inspect', '--format={{.Id}}', 'node:22-bookworm-slim'], {
     encoding: 'utf8',
   }).trim()

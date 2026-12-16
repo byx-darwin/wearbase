@@ -1,5 +1,6 @@
 // Local-only process replay. No real DSH credentials, model or WearBase checkout.
 import { execFileSync } from 'node:child_process'
+import { writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fixture } from './fixture.js'
 import { channel } from '../src/channel.js'
@@ -10,74 +11,79 @@ if (!/^ws:\/\/(127\.0\.0\.1|\[::1\]):\d+\/api\/v1\/agent\/stream$/.test(url)) th
 const seconds = Number(process.env.WEARBASE_REPLAY_SECONDS ?? '0')
 if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 3600) throw Error('invalid_duration')
 let cleanup
-const { config, run } = await fixture({
+const { config, run, base } = await fixture({
   after: (fn) => {
     cleanup = fn
   },
 })
-if (seconds) {
-  config.image = execFileSync('docker', ['image', 'inspect', '--format={{.Id}}', 'node:22-bookworm-slim'], {
-    encoding: 'utf8',
-  }).trim()
-}
-const worker = createWorker(config, { run })
-const client = channel(
-  { url, allowInsecure: true },
-  {
-    readToken: async () => process.env.WEARBASE_AGENT_TOKEN,
-    async worker(event, signal) {
-      const output = await worker(event, signal)
-      console.log('mock_host', event.event_type, 'completed')
-      return output
-    },
-  },
-)
-const stop = new AbortController()
-const receipts = new Map()
-let confirmed = false,
-  queried = false
-function done() {
-  if (!seconds && confirmed && queried) stop.abort()
-}
-client.events.on('accepted', (id) => {
-  const n = (receipts.get(id) ?? 0) + 1
-  receipts.set(id, n)
-  if (n === 2) {
-    console.log('ack_result_accepted')
-    confirmed = true
-    done()
-  }
-})
-client.events.on('ready', async () => {
-  try {
-    const audiences =
-      process.env.WEARBASE_REPLAY_DEPENDENCIES === '1' ? ['business', 'postgres', 'redis'] : ['business']
-    for (const audience of audiences) {
-      const result = await client.metrics({ scope: 'summary', audience })
-      console.log(
-        audience === 'business' ? 'traceway_summary' : 'traceway_' + audience,
-        JSON.stringify(result.items),
-      )
-    }
-    queried = true
-  } catch (error) {
-    console.log('metrics_error', error.message)
-    queried = error.message === 'not_configured' && process.env.WEARBASE_REPLAY_DEPENDENCIES !== '1'
-  }
-  done()
-})
-client.events.on('rejected', () => {
-  process.exitCode = 1
-  stop.abort()
-})
-client.events.on('stopped', () => stop.abort())
-process.once('SIGINT', () => stop.abort())
-process.once('SIGTERM', () => stop.abort())
 try {
+  if (seconds) {
+    config.image = execFileSync('docker', ['image', 'inspect', '--format={{.Id}}', 'node:22-bookworm-slim'], {
+      encoding: 'utf8',
+    }).trim()
+  }
+  const worker = createWorker(config, { run })
+  const client = channel(
+    { url, allowInsecure: true },
+    {
+      readToken: async () => process.env.WEARBASE_AGENT_TOKEN,
+      async worker(event, signal) {
+        const output = await worker(event, signal)
+        console.log('mock_host', event.event_type, 'completed')
+        return output
+      },
+    },
+  )
+  const stop = new AbortController()
+  const receipts = new Map()
+  let confirmed = false,
+    queried = false
+  function done() {
+    if (!seconds && confirmed && queried) stop.abort()
+  }
+  client.events.on('accepted', (id) => {
+    const n = (receipts.get(id) ?? 0) + 1
+    receipts.set(id, n)
+    if (n === 2) {
+      console.log('ack_result_accepted')
+      confirmed = true
+      done()
+    }
+  })
+  client.events.on('ready', async () => {
+    try {
+      const audiences =
+        process.env.WEARBASE_REPLAY_DEPENDENCIES === '1' ? ['business', 'postgres', 'redis'] : ['business']
+      for (const audience of audiences) {
+        const result = await client.metrics({ scope: 'summary', audience })
+        console.log(
+          audience === 'business' ? 'traceway_summary' : 'traceway_' + audience,
+          JSON.stringify(result.items),
+        )
+      }
+      queried = true
+    } catch (error) {
+      console.log('metrics_error', error.message)
+      queried = error.message === 'not_configured' && process.env.WEARBASE_REPLAY_DEPENDENCIES !== '1'
+    }
+    done()
+  })
+  client.events.on('rejected', () => {
+    process.exitCode = 1
+    stop.abort()
+  })
+  client.events.on('stopped', () => stop.abort())
+  process.once('SIGINT', () => stop.abort())
+  process.once('SIGTERM', () => stop.abort())
+  if (process.env.WEARBASE_REPLAY_COMMIT_FILE)
+    await writeFile(process.env.WEARBASE_REPLAY_COMMIT_FILE, base, { flag: 'wx', mode: 0o600 })
   client.start()
-  await sleep((seconds || 30) * 1000, null, { signal: stop.signal }).catch(() => {})
-  if (!confirmed || !queried) process.exitCode = 1
+  try {
+    await sleep((seconds || 30) * 1000, null, { signal: stop.signal }).catch(() => {})
+    if (!confirmed || !queried) process.exitCode = 1
+  } finally {
+    client.stop()
+  }
 } finally {
-  client.stop()
   await cleanup()
 }
