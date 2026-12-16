@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { WebSocketServer } from 'ws'
 import { createNotifier, sendWeCom } from '../src/notifier.js'
+import { apply as applyWecom } from '../src/wecom.js'
 
 const frame = {
   kind: 'notification',
@@ -332,6 +333,120 @@ test('企微慢回执不阻塞探活，发送期间恢复也保留并按顺序�
 })
 
 const backlog = { kind: 'notification_status', pending: 3, oldestSeconds: 60, maxFailures: 2 }
+
+test('企微离线超时只退回队列，恢复后的首次投递不误标重复', { timeout: 5000 }, async (t) => {
+  const { start, config } = await fixture(t)
+  const sent = []
+  let online = false
+  const { socket } = await start({
+    sendTimeoutMs: 80,
+    isOnline: async () => online,
+    publish: async (text) => sent.push(text),
+  })
+  socket.send(JSON.stringify(backlog))
+  assert.deepEqual(await exchange(socket, frame), { ...ack, kind: 'notification_nack' })
+  await assert.rejects(readFile(join(config.stateDir, frame.id + '.json')), { code: 'ENOENT' })
+  online = true
+  assert.deepEqual(await exchange(socket, frame), ack)
+  assert.equal(sent.length, 1)
+  assert.doesNotMatch(sent[0], /可能重复/)
+})
+
+test('企微未认证时探活继续采样，恢复连接后分开发送故障与恢复', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  let online = false
+  let probes = 0
+  const sent = []
+  const { notifier } = await start({
+    isOnline: async () => online,
+    probeMs: 15,
+    probe: async () => ++probes > 3,
+    publish: async (text) => sent.push(text),
+  })
+  while (notifier.status().probePending < 2) await sleep(10)
+  assert.deepEqual(sent, [])
+  online = true
+  while (notifier.status().probePending) await sleep(10)
+  assert.equal(sent.length, 2)
+  assert.match(sent[0], /不可达/)
+  assert.match(sent[1], /已恢复/)
+  assert.doesNotMatch(sent.join(''), /可能重复/)
+})
+
+test('企微重连等待期间仍能处理心跳，停止后不会迟发', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const checking = Promise.withResolvers()
+  const sent = []
+  let online = false
+  const { socket, notifier } = await start({
+    isOnline: async () => {
+      checking.resolve()
+      return online
+    },
+    publish: async (text) => sent.push(text),
+  })
+  socket.send(JSON.stringify(frame))
+  await checking.promise
+  const heartbeat = { kind: 'heartbeat' }
+  assert.deepEqual(await exchange(socket, heartbeat), heartbeat)
+  await notifier.stop()
+  online = true
+  assert.deepEqual(sent, [])
+})
+
+test('企微冷启动时等待认证，首次补发保留重复提示并直接确认', { timeout: 5000 }, async (t) => {
+  const { ws, config } = await fixture(t)
+  const file = join(config.stateDir, frame.id + '.json')
+  await writeFile(file, JSON.stringify({ delivered: 6, attempting: 7 }))
+  const auth = Promise.withResolvers()
+  const first = Promise.withResolvers()
+  const sent = []
+  let online = false
+  const opened = once(ws, 'connection')
+  applyWecom(
+    {
+      credentials: { resolve: async () => ({ value: token }) },
+      wecom: {
+        onMessage: () => ({ ready: auth.promise, close() {} }),
+        status: async () => {
+          first.resolve()
+          return { online }
+        },
+      },
+      notify: {
+        async send(options) {
+          first.resolve()
+          sent.push(options)
+          const result = online
+            ? { ok: true, messageId: 'confirmed' }
+            : { ok: false, error: { code: 'not_connected' } }
+          return { deliveries: [{ channel: 'wecom', results: [result] }] }
+        },
+      },
+      provide() {},
+      effect(start) {
+        t.after(start())
+      },
+    },
+    {
+      chatId: 'test-group',
+      notifier: { ...config, host: undefined, healthUrl: 'https://127.0.0.1:1/health' },
+    },
+  )
+  const [socket] = await opened
+  socket.send(JSON.stringify(backlog))
+  const receipt = exchange(socket, frame)
+  await first.promise
+  const premature = sent.length
+  online = true
+  auth.resolve()
+  assert.deepEqual(await receipt, ack)
+  assert.equal(premature, 0)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /本条可能重复/)
+  assert.equal(sent[0].idempotencyKey, 'incident:' + frame.id + ':7')
+  assert.equal(JSON.parse(await readFile(file, 'utf8')), 7)
+})
 test('队列状态与失败回执只在协商后启用，失败事件不影响其他事件', { timeout: 5000 }, async (t) => {
   const { start } = await fixture(t)
   const { notifier, socket } = await start({

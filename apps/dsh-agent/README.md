@@ -17,6 +17,8 @@ DSH 0.3.0-rc.1 和 0.3.0-rc.2 使用 `@wearbase/dsh-agent/reader`，只依赖宿
 3. 在群中尝试「最近5分钟全服务 P95、P99 和错误率」「小程序 各接口 第1页」「管理端 接口 注册名」「PG 15分钟」「Redis 60分钟」。默认近 5 分钟业务接口，排除管理端。各接口每页 25 条，按服务端返回的注册名查单个接口。无数据时显示无样本或横线。HTTP 错误率取 5xx，依赖错误率取探测失败率。
 4. 先核对群内回复和主动试发。确认后停旧通知实例，将下节 url、host、allowInsecure、healthUrl 和原 stateDir 放进 notifier，沿用通知凭据。本模式通过 ctx.notify 仅向固定企微群发送，不读取 Webhook。收到成功回执及消息 ID 后才保存进度。切回时先停新实例，避免双发。通过 ctx.get('wearbaseWecom').status() 检查通知连接与探活。
 
+冷启动和重连期间，WearBase 通知连接可能先于企微认证就绪。群机器人每次投递前检查 `ctx.wecom.status().online`，离线时每 200 毫秒复查。认证等待与发送共用 25 秒限时，期间继续响应心跳和采集探活结果。等待认证超时会让服务端重试该版本，不会为未发送的新消息写入尝试标记。崩溃前已有尝试标记的消息仍会附上「本条可能重复」。
+
 ## 本机企微通知
 
 独立加载 [@wearbase/dsh-agent/notifier](src/notifier.js)，只依赖 Cordis 的 credentials 服务。通知插件无需 Agent Kit、AI、Git 或 Docker。不要把它配置到每次聊天都会新建的会话中。每个环境只启动一个常驻实例。

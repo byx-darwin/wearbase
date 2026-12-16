@@ -165,6 +165,7 @@ export function createNotifier(
     resolve,
     deliver = sendWeCom,
     publish,
+    isOnline,
     probe = async (url) => (await https(url)).trim() === 'ok',
     probeMs = 10000,
     backoffMs = 1000,
@@ -202,7 +203,7 @@ export function createNotifier(
     nextSend = 0
   let queued = Promise.resolve()
   // The two independent producers share a single robot budget, including retries.
-  function send(text, key) {
+  function send(text, key, markAttempt) {
     const action = queued.then(async () => {
       if (nextSend > Date.now()) await sleep(nextSend - Date.now(), null, { signal })
       signal.throwIfAborted()
@@ -213,6 +214,13 @@ export function createNotifier(
       })
       try {
         const hook = publish ? undefined : await Promise.race([resolve('WEARBASE_WECOM_WEBHOOK'), timeout])
+        // Backlog can arrive before the bot authenticates. Share the delivery deadline
+        // and leave the attempt marker untouched until a send is actually possible.
+        while (isOnline && !(await Promise.race([isOnline(), timeout]))) {
+          await Promise.race([sleep(200, null, { signal }), timeout])
+        }
+        signal.throwIfAborted()
+        await Promise.race([markAttempt(), timeout])
         signal.throwIfAborted()
         nextSend = Date.now() + spacingMs
         await Promise.race([publish ? publish(text, key) : deliver(hook, text), timeout])
@@ -241,11 +249,6 @@ export function createNotifier(
   }
   async function drainProbe(event) {
     const retrying = event.attempted
-    if (!retrying)
-      await updateHealth((state) => {
-        state.pending[0].attempted = true
-        return true
-      })
     await send(
       'WearBase · 本机探测站点' +
         (event.down ? '不可达（连续三次失败）' : '已恢复') +
@@ -253,6 +256,12 @@ export function createNotifier(
         new Date(event.at).toISOString() +
         (retrying ? retryWarning : ''),
       'probe:' + event.at + ':' + Number(event.down),
+      () =>
+        !retrying &&
+        updateHealth((state) => {
+          state.pending[0].attempted = true
+          return true
+        }),
     )
     await updateHealth((state) => {
       const head = state.pending[0]
@@ -306,10 +315,10 @@ export function createNotifier(
     if (record.attempting && record.attempting !== item.revision) throw Error('out_of_order')
     const suffix = await resultSuffix(config.diagnosisDir, item)
     // A crash during publication leaves an uncertain attempt, never a false ACK.
-    if (!record.attempting) await persist(file, { delivered: seen, attempting: item.revision })
     await send(
       text + suffix + (record.attempting ? retryWarning : ''),
       'incident:' + item.id + ':' + item.revision,
+      () => !record.attempting && persist(file, { delivered: seen, attempting: item.revision }),
     )
     await persist(file, item.revision)
   }

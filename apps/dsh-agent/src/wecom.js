@@ -207,7 +207,12 @@ export function apply(ctx, { chatId, notifier }) {
   )
   const client =
     notifier &&
-    createNotifier(notifier, { resolve, publish: (text, key) => sendAlert(ctx.notify, chatId, text, key) })
+    createNotifier(notifier, {
+      resolve,
+      // The subscription's ready promise only covers the initial login, not reconnects.
+      isOnline: async () => (await ctx.wecom.status()).online === true,
+      publish: (text, key) => sendAlert(ctx.notify, chatId, text, key),
+    })
   ctx.provide('wearbaseWecom', { ready: inbox.ready, status: () => client?.status() })
   ctx.effect(() => {
     if (client) void client.start()
