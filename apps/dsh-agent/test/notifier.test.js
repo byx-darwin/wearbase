@@ -93,6 +93,32 @@ test('通知经本机发送成功后确认，重启去重，修订号隔离，�
   assert.equal(messages.length, 2)
 })
 
+test('投递成功前连接中断，重连补确认并单独推送下一版', { timeout: 5000 }, async (t) => {
+  const { ws, start } = await fixture(t)
+  const keys = []
+  const { socket } = await start({
+    publish: async (_text, key) => {
+      keys.push(key)
+      if (keys.length === 1) {
+        // The provider accepts the message after the original socket is gone.
+        const closed = once(socket, 'close')
+        socket.terminate()
+        await closed
+      }
+    },
+  })
+  const retry = once(ws, 'connection')
+  socket.send(JSON.stringify(frame))
+  const [resumed] = await retry
+  assert.deepEqual(await exchange(resumed, frame), ack)
+  assert.deepEqual(await exchange(resumed, { ...frame, revision: 8, status: 'approved' }), {
+    ...ack,
+    revision: 8,
+  })
+  assert.deepEqual(await exchange(resumed, frame), ack)
+  assert.deepEqual(keys, [`incident:${frame.id}:7`, `incident:${frame.id}:8`])
+})
+
 test('企微失败不确认，重连重试，4409 后不抢占', { timeout: 5000 }, async (t) => {
   const { ws, start } = await fixture(t)
   let calls = 0

@@ -1,5 +1,6 @@
 """Validate the shared agent entry point and local Markdown destinations."""
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -53,7 +54,7 @@ def reference_key(label):
     return " ".join(label.split()).casefold()
 
 
-def check_links(source, content):
+def check_links(source, content, *, targets=None):
     lines = list(markdown_lines(content))
     definitions = {reference_key(m[1]) for _, line in lines if (m := DEFINITION.match(line))}
     for number, line in lines:
@@ -67,6 +68,8 @@ def check_links(source, content):
                 if url.scheme or url.netloc:
                     continue
                 target = source.parent / unquote(url.path) if url.path else source
+                if targets is not None:
+                    targets.add(Path(os.path.normpath(target)))
                 if url.path and not target.exists():
                     yield f"{location}: missing local target {url.path}"
                 elif url.fragment and target.suffix.lower() == ".md":
@@ -77,6 +80,15 @@ def check_links(source, content):
                 yield f"{location}: invalid Markdown destination"
 
 
+def overrides():
+    # Include local, untracked overrides too. Never scan other checkouts or build caches.
+    skip = {".git", ".worktree", ".handoff", ".cache", ".venv", "node_modules", "target", "dist"}
+    for base, dirs, files in os.walk("."):
+        dirs[:] = sorted(set(dirs) - skip)
+        if "AGENTS.override.md" in files:
+            yield Path(base) / "AGENTS.override.md"
+
+
 def main():
     guide = Path("AGENTS.md")
     claude = Path("CLAUDE.md")
@@ -84,17 +96,26 @@ def main():
     imports = claude.read_text(encoding="utf-8").splitlines() if claude.is_file() else []
     if imports != ["@AGENTS.md"]:
         errors.append("CLAUDE.md must contain only @AGENTS.md")
-    sources = [guide, Path("docs/architecture.md"),
+    indexes = {
+        Path("docs/index.md"): ("docs", "docs/agents"),
+        Path("specs/index.md"): ("specs",),
+    }
+    sources = [guide, *overrides(), Path("docs/architecture.md"), *indexes,
                *sorted(Path("docs/agents").rglob("*.md")),
                *sorted(Path(".agents/skills").rglob("*.md"))]
-    for source in sources:
+    for source in dict.fromkeys(sources):
         if not source.is_file():
             errors.append(f"{source} is missing")
             continue
         content = source.read_text(encoding="utf-8")
         if not content.strip():
             errors.append(f"{source} is empty")
-        errors.extend(check_links(source, content))
+        targets = set() if source in indexes else None
+        errors.extend(check_links(source, content, targets=targets))
+        for folder in indexes.get(source, ()):
+            for page in sorted(Path(folder).glob("*.md")):
+                if page != source and page.name != "README.md" and page not in targets:
+                    errors.append(f"{source}: missing entry for {page}")
     for error in errors:
         print(error, file=sys.stderr)
     return int(bool(errors))

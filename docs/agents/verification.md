@@ -4,6 +4,10 @@
 
 同一候选的重复检查可以复用，前提是提交、未提交输入、构建产物、参数、依赖、环境、覆盖和时效都匹配。保留必需门禁，补跑变化影响的检查。前置失败时标注受阻项，继续可独立执行的检查。缺工具、跳过和未通过单列。
 
+只读评审可运行 `git diff --check`、`git diff --cached --check` 和 `make check-agent-sync`。提交钩子可能改写文件，见[使用说明](../pre-commit-usage.md)。
+
+`make check-agent-sync` 检查共享入口、项目内实际存在的 `AGENTS.override.md`、架构页、项目技能、Agent 指引和两个索引中的本地链接与标题。[文档索引](../index.md)须列出 `docs/` 和 `docs/agents/` 下的直属 Markdown 页面，[规格索引](../../specs/index.md)须列出 `specs/` 下的直属规格。索引自身和 README 除外。
+
 | 改动范围 | 本地检查 |
 | --- | --- |
 | 仅文档、规格或 Agent 指引 | 检查内容、相对链接、索引和 `git diff --check`。改动 Agent 指引或技能时运行 `make check-agent-sync`，改动校验脚本或进程环境时运行 `make test-guards`，改动技能目录时再用技能校验器验证。无需 Rust 构建和测试。 |

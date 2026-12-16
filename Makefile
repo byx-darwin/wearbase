@@ -65,7 +65,7 @@ docs: ## Generate and open API documentation
 update-submodule: ## Update git submodules recursively
 	@git submodule update --init --recursive --remote
 
-check-agent-sync: ## Verify the Claude import and local agent guide links
+check-agent-sync: ## Verify the Claude import, agent guides, overrides and documentation indexes
 	@python3 scripts/check_agent_sync.py
 
 test-agent-stream: ## Replay the Agent WebSocket against a fresh loopback server

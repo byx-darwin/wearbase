@@ -10,6 +10,54 @@ from check_agent_sync import check_links
 
 
 class GuideTests(unittest.TestCase):
+    def test_should_check_override_links_and_both_indexes(self):
+        script = Path(__file__).with_name("check_agent_sync.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write(relative, text):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            def scan():
+                return run([executable, str(script)], cwd=root, capture_output=True, text=True)
+
+            write("AGENTS.md", "# Guide")
+            write("CLAUDE.md", "@AGENTS.md")
+            write("docs/architecture.md", "# Architecture")
+            write("docs/index.md", "[Architecture](architecture.md#architecture)")
+            write("specs/index.md", "# Specs")
+            for folder in (".git", ".worktree/old", "apps/web/node_modules/pkg", "target"):
+                write(f"{folder}/AGENTS.override.md", "[ignored](missing.md)")
+            clean = scan()
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+
+            write("specs/extra.md", "# Extra")
+            write("specs/index.md", "# Specs\n`[example](extra.md)`")
+            result = scan()
+            self.assertIn("specs/index.md: missing entry for specs/extra.md", result.stderr)
+            write("specs/index.md", "# Specs\n[Extra][more]\n[more]: ./extra.md#extra")
+            clean = scan()
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+
+            broken = ("AGENTS.override.md", "apps/server/AGENTS.override.md",
+                      "docs/index.md", "specs/index.md")
+            for relative in broken:
+                write(relative, "# Guide\n[stale](#missing)")
+            result = scan()
+            self.assertEqual(result.returncode, 1)
+            for relative in broken:
+                self.assertIn(f"{relative}:2: missing heading #missing", result.stderr)
+
+            write("AGENTS.override.md", "  ")
+            write("apps/server/AGENTS.override.md", "[Guide](../../AGENTS.md#guide)")
+            (root / "specs/index.md").unlink()
+            result = scan()
+            self.assertIn("AGENTS.override.md is empty", result.stderr)
+            self.assertIn("specs/index.md is missing", result.stderr)
+            self.assertNotIn("apps/server/AGENTS.override.md", result.stderr)
+
     def test_should_check_skills_and_architecture_in_the_repository_scan(self):
         script = Path(__file__).with_name("check_agent_sync.py").resolve()
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,6 +92,9 @@ class GuideTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "docs").mkdir()
+            (root / "specs").mkdir()
+            (root / "docs/index.md").write_text("# Docs\n[Architecture](architecture.md)")
+            (root / "specs/index.md").write_text("# Specs")
             (root / "docs/architecture.md").write_text("# Architecture")
             for guide, claude, expected in [
                 ("# Guide", "@AGENTS.md\n", 0),
