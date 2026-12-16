@@ -1,14 +1,16 @@
 ---
 name: upgrading-laravel-rust
-description: Use when upgrading or reviewing an upgrade to laravel-rust, Volo, or volo-http in a generated server or the template.
+description: "Plan, review or implement an explicit WearBase upgrade of laravel-rust, Volo or volo-http."
 ---
 
 # Upgrading Laravel Rust and Volo
 
-1. Check `apps/server/Cargo.toml` for exact pins, selected features, and dependency overrides. If the generated server has no `Cargo.lock`, run `cargo generate-lockfile` with the current constraints to establish a baseline. Record the resolved versions of `laravel-rust`, `volo`, and `volo-http` from the lockfile or `cargo pkgid`.
-2. Confirm the target versions, their Rust requirements, and their release notes. Update the manifest constraints and the relevant lockfile packages, preserving the selected features. When changing the template, regenerate workspaces to resolve their selected profiles.
-3. Read the target Laravel release's `docs/upgrade.md` using the [documentation locator](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version), and read the matching [Volo release notes](https://github.com/cloudwego/volo/releases). Apply applicable Laravel changes from older to newer versions. Check startup, route registration, HTTP bodies, middleware, and configuration defaults.
-4. Verify Skill examples against the new APIs. For a template change, generate `cli`, `server`, and `both` and exercise the optional features touched by the upgrade.
-5. Run formatting, Clippy, tests, and the real HTTP smoke test. Run the workspace check with the declared minimum Rust version. Use the same dependency-checker version as CI when investigating advisory or license syntax differences.
+A version inquiry or upgrade review is read-only. Return the compatibility assessment and needed checks. Apply changes and run mutating commands only for an authorized upgrade.
+
+1. Check `apps/server/Cargo.toml` and the committed workspace `Cargo.lock` for pins, overrides, features and resolved versions. If the lockfile is missing, identify the tracked baseline before proceeding. Never silently re-resolve the entire workspace.
+2. Check target release notes, compatibility with the pinned toolchain and minimum supported Rust version, and security advisories. For an approved change update only relevant packages and preserve unrelated pins and features.
+3. Read the target Laravel release's `docs/upgrade.md` using the [documentation locator](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version), and read the matching [Volo release notes](https://github.com/cloudwego/volo/releases). For an approved upgrade apply applicable Laravel changes from older to newer versions. Check startup, route registration, HTTP bodies, middleware, and configuration defaults.
+4. Verify affected examples, authentication and audit boundaries, JSON/PB responses and the Volo WebSocket handshake against the new APIs where relevant.
+5. For an implementation run the [dependency checks](../../../docs/agents/verification.md), formatting, Clippy, tests, and the real HTTP smoke test. Run the workspace check with the declared minimum Rust version. Use the same dependency-checker version as CI when investigating advisory or license syntax differences.
 
 Report actual resolved versions, changes affecting runtime configuration, and verification results.

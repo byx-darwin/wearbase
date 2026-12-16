@@ -12,6 +12,10 @@ RED → GREEN → REFACTOR
 2. **GREEN** — Write the minimal code to make the test pass
 3. **REFACTOR** — Clean up the code while keeping tests green
 
+## Existing work
+
+Preserve existing implementations and user changes. When code already exists, demonstrate the failure on an isolated matching baseline or through an independent reproduction. Never discard working files to recreate a test sequence. If red evidence is unavailable, document the gap and the checks that actually ran. Derive the test boundary from the approved contract and existing tests.
+
 ## Tooling
 
 | Command | Purpose |

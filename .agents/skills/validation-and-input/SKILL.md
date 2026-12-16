@@ -1,11 +1,11 @@
 ---
 name: validation-and-input
-description: Use when adding or changing Laravel request bodies, query filters, form validation, partial updates, or uploaded input in WearBase.
+description: "Change or review WearBase request decoding, field validation, partial updates, uploads or attribution of malformed admin requests."
 ---
 
 # Validation and typed request input
 
-Read `validation.md`, `requests.md`, and `errors.md` from the [resolved Laravel documentation](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version).
+Consult the relevant [resolved Laravel guide](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version) only when framework behavior matters. Use `validation.md` for rules, `requests.md` for extraction or `errors.md` for the framework error mapping.
 
 ## WearBase admin v1
 

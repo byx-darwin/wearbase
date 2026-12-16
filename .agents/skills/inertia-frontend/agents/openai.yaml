@@ -1,0 +1,5 @@
+interface:
+  display_name: "Inertia frontend"
+  short_description: "Review an explicitly selected Laravel Inertia integration"
+policy:
+  allow_implicit_invocation: false

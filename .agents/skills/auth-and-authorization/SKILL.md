@@ -1,13 +1,13 @@
 ---
 name: auth-and-authorization
-description: Use when working on protected Laravel routes, login and logout, session or API guards, policies, tenant permissions, or authentication failures.
+description: "Review or change WearBase identity, session, CSRF, machine credentials, RPC permissions or transactional authorization checks."
 ---
 
 # Authentication and authorization
 
 Start with the [client authentication plan](../../../docs/agents/authentication.md). Identify the caller, accepted credential, authorization scope and retry behavior. Admin Web sessions and the [local Agent WebSocket](../../../docs/agent-stream.md) have separate credentials. Never accept a browser session as machine authorization or use the machine token for admin RPCs. Keep the local monitor on loopback with its own credential and reject proxy headers before Laravel normalization. Restrict Traceway to fixed queries. Only a separate authorized admin session may approve a specific patch with TOTP. Implement other client profiles when their integration is requested.
 
-Read `authentication.md`, `authorization.md`, and `session.md` from the [resolved Laravel documentation](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version).
+Consult the relevant [resolved Laravel guide](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version) only when framework behavior matters. Use `authentication.md` for identity, `authorization.md` for policies or `session.md` for session semantics.
 
 ## WearBase admin v1
 

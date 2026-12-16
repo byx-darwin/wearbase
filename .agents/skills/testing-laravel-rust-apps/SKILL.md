@@ -1,11 +1,11 @@
 ---
 name: testing-laravel-rust-apps
-description: Use when testing Laravel routes, validation, permissions, database effects, queued jobs, or the real Laravel + Volo HTTP connection.
+description: "Write or run WearBase Laravel behavior tests, PostgreSQL fixtures or Volo process replays tied to a specific server candidate."
 ---
 
 # Testing Laravel for Rust applications
 
-Read `testing.md` and the relevant subsystem guide from the [resolved Laravel documentation](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version).
+Consult the relevant [resolved Laravel guide](../writing-laravel-rust-apps/SKILL.md#locate-documentation-for-the-resolved-version) only when framework behavior matters. Use `testing.md` for framework helpers and the specific subsystem guide for side effects.
 
 ## Application behavior
 
@@ -23,4 +23,4 @@ From the workspace root, use the [candidate build and replay commands](../../../
 (unset REDIS_URL && python3 apps/server/tests/smoke.py "$binary")
 ```
 
-The smoke test covers routes, session cookies across connections, Volo launch modes, streaming, and in-flight HTTP requests during SIGTERM where available. For a Redis session check, supply a dedicated loopback Redis explicitly. Run `cargo test --locked --workspace --all-features` for the Rust suite.
+The smoke test covers routes, session cookies across connections, Volo launch modes, streaming, and in-flight HTTP requests during SIGTERM where available. For a Redis session check, supply a dedicated loopback Redis explicitly. Follow the [verification matrix](../../../docs/agents/verification.md) for the affected suite. Record the actual executable and coverage, including skipped checks. On success, failure or interruption, clean up [owned fixtures](../../../docs/agents/verification.md#结束检查).

@@ -24,8 +24,13 @@
 - [Release](./release.md) — release checklist, changelog, and distribution packaging.
 - [Deployment](./deployment.md) — PostgreSQL bootstrap, HTTPS routing, and enterprise sign-in acceptance.
 - [WearBase 管理平台与 Astryx](./frontend-astryx-integration.md) — 管理平台开发入口、接口对照、离线回归和联调验收。
-- [WearBase v0.2 安全与运营规格](./specs/wf-2026-12-10-001-spec.md) — 企业登录渠道、操作二次验证、审计与两层限流。
-- [WearBase v0.3 存储与通知规格](./specs/wf-2026-12-10-002-spec.md) — OSS/COS 测试对象读写、短信与邮件沙箱及结果查询。
+
+## 已交付版本
+
+- [WearBase v0.2 安全与运营规格](./specs/wf-2026-12-10-001-spec.md) · [#3](https://github.com/byx-darwin/wearbase/issues/3) · [合并提交](https://github.com/byx-darwin/wearbase/commit/784cd2a6db01bd85920e64929480f2326ebc35a7) — 企业登录、操作二次验证、审计与两层限流。
+- [WearBase v0.3 存储与通知规格](./specs/wf-2026-12-10-002-spec.md) · [#12](https://github.com/byx-darwin/wearbase/issues/12) · [配置提交](https://github.com/byx-darwin/wearbase/commit/71a7da73a2f8c413b1650409dd6a1496ee19d2b2) — 对象存储、短信和邮件通道配置与结果查询。
+
+以上为历史交付范围。后续变更按新任务处理。部署状态和外部服务验收以对应版本的独立证据为准。
 
 ## Reference
 

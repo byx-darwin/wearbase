@@ -1,10 +1,10 @@
 # WearBase Rust 开发规范
 
-修改服务端或共享 crate 时，先在[架构图](../architecture.md)定位代码和测试。工具链按 [rust-toolchain.toml](../../rust-toolchain.toml) 固定，版本下限、Rust 2024 edition 和工作区 lint 以 [Cargo.toml](../../Cargo.toml) 为准。升级工具链时再核对最新稳定版。
+跨模块改动或不确定归属时，用[架构图](../architecture.md)定位代码和测试。工具链按 [rust-toolchain.toml](../../rust-toolchain.toml) 固定，版本下限、Rust 2024 edition 和工作区 lint 以 [Cargo.toml](../../Cargo.toml) 为准。升级工具链时再核对最新稳定版。
 
 ## Laravel Rust 和 Volo-HTTP
 
-按任务加载相关技能。先核对[服务端清单](../../apps/server/Cargo.toml)的 features、[已解析版本](../../Cargo.lock)和[应用装配](../../apps/server/src/app.rs)，再使用可选能力。模板示例中的包名换成 `wearbase-server`。
+根据实际改动选择技能，只查相关框架章节。已有实现和已解析版本未变时复用已核实的结论。使用可选能力前核对[服务端清单](../../apps/server/Cargo.toml)的 features、[已解析版本](../../Cargo.lock)和[应用装配](../../apps/server/src/app.rs)。服务端包名为 `wearbase-server`。
 
 | 任务 | 技能 |
 | --- | --- |
@@ -15,7 +15,7 @@
 | 任务、事件、队列、调度 | [Queues and workflows](../../.agents/skills/queues-and-workflows/SKILL.md) |
 | Laravel 行为测试和 Volo HTTP 冒烟测试 | [Testing Laravel Rust applications](../../.agents/skills/testing-laravel-rust-apps/SKILL.md) |
 | 升级 Laravel 或 Volo | [Upgrading Laravel Rust](../../.agents/skills/upgrading-laravel-rust/SKILL.md) |
-| 仅在目标应用已启用 Inertia 时 | [Inertia frontend](../../.agents/skills/inertia-frontend/SKILL.md)。当前 React 后台按 [Astryx 指引](../frontend-astryx-integration.md)开发。 |
+| 仅在明确指定且目标应用已启用 Inertia 时 | [Inertia frontend](../../.agents/skills/inertia-frontend/SKILL.md)。当前 React 后台按 [Astryx 指引](../frontend-astryx-integration.md)开发。 |
 
 ## 服务边界
 

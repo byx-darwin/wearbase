@@ -1,13 +1,11 @@
 ---
 name: inertia-frontend
-description: Use when working on Inertia page responses, shared props, forms, or assets in a Laravel Rust project that enables Inertia and has a matching frontend.
+description: "Manual reference for an explicitly selected Inertia integration in a Laravel Rust application with the Inertia feature enabled."
 ---
 
 # Inertia frontend
 
-Check that the server manifest enables Laravel's Inertia feature and that the application has its frontend package and entry point. Inspect the actual layout and scripts.
-
-The template's `laravel_views=true` option selects MiniJinja and provides an embedded preview. For MiniJinja changes, use the [application development skill](../writing-laravel-rust-apps/SKILL.md) and the installed `views.md` guide.
+WearBase uses [React and Astryx](../../../docs/agents/frontend.md). Follow that guide for the current admin platform. Use the following only when an explicitly targeted application already has the server feature, frontend dependency and entry point for Inertia.
 
 ## Inertia page work
 
