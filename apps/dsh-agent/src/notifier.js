@@ -5,6 +5,7 @@ import { lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import WebSocket from 'ws'
+import { resultSuffix } from './brief.js'
 
 export const name = 'wearbase-notifier'
 export const inject = ['credentials']
@@ -241,7 +242,10 @@ export function createNotifier(
     const seen = await load(file, 0)
     if (!Number.isSafeInteger(seen) || seen < 0) throw Error('invalid_state')
     if (item.revision > seen) {
-      await send(text, 'incident:' + item.id + ':' + item.revision)
+      await send(
+        text + (await resultSuffix(config.diagnosisDir, item)),
+        'incident:' + item.id + ':' + item.revision,
+      )
       await persist(file, item.revision)
     }
     if (socket.readyState === WebSocket.OPEN)

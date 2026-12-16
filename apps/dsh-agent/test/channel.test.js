@@ -330,3 +330,16 @@ test('PostgreSQL、Redis 只查询整窗汇总，不发送接口或分页参数'
     assert.deepEqual((await pending).items, [row])
   }
 })
+
+test('诊断通道只有显式回环隧道能指定虚拟主机', { timeout: 5000 }, async (t) => {
+  const { ws, url } = await server(t)
+  const host = 'site.example'
+  const client = channel({ url, host, allowInsecure: true }, { readToken: async () => token })
+  t.after(() => client.stop())
+  client.start()
+  const [, req] = await once(ws, 'connection')
+  assert.equal(req.headers.host, host)
+  assert.throws(() => checkUrl('wss://remote.example' + path, true, host))
+  for (const bad of ['site.example:123', 'user@site.example', 'a\r\nX: y', 'a..b', '../x'])
+    assert.throws(() => checkUrl(url, true, bad))
+})

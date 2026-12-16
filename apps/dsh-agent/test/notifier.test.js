@@ -229,3 +229,29 @@ test('Kit 发布使用稳定的事件版本键，不读取 Webhook，失败时�
   assert.deepEqual(keys, Array(2).fill('incident:' + frame.id + ':7'))
   assert.deepEqual([...new Set(refs)], ['WEARBASE_NOTIFY_TOKEN'])
 })
+
+test('仅在结果通知中追加受控的 AI 判断，拒绝模型原文与错配结果', async (t) => {
+  const { config, start } = await fixture(t)
+  const { writeFile } = await import('node:fs/promises')
+  config.diagnosisDir = config.stateDir
+  const file = join(config.stateDir, frame.id + '.brief.json')
+  const brief = { category: frame.category, finding: 'dependency', confidence: 'medium', action: 'probe' }
+  await writeFile(file, JSON.stringify(brief))
+  const sent = []
+  const { socket } = await start({ publish: async (s) => sent.push(s) })
+  await exchange(socket, { ...frame, status: 'diagnosing', revision: 6 })
+  assert.equal(await exchange(socket, frame).then((a) => a.revision), 7)
+  assert.doesNotMatch(sent[0], /AI/)
+  assert.match(sent[1], /AI.*依赖.*中/)
+  assert.match(sent[1], /探测/)
+  assert.match(sent[1], /人工审批/)
+  for (const data of [
+    { ...brief, finding: 'private' },
+    { ...brief, category: 'redis.down' },
+    { ...brief, action: ['probe'] },
+  ]) {
+    await writeFile(file, JSON.stringify(data))
+    await exchange(socket, { ...frame, revision: 6 + sent.length })
+    assert.doesNotMatch(sent.at(-1), /private|AI/)
+  }
+})

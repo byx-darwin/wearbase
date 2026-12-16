@@ -5,6 +5,7 @@ import { digestPattern } from './isolation.js'
 
 export const Config = Schema.object({
   url: Schema.string().default(''),
+  host: Schema.string().default(''),
   allowInsecure: Schema.boolean().default(false),
   tokenEnv: Schema.string().default('WEARBASE_AGENT_TOKEN'),
   repository: Schema.string().default(''),
@@ -25,7 +26,7 @@ export const entry = {
     const errors = []
     const report = (path, message) => errors.push({ path, message })
     try {
-      checkUrl(config.url, config.allowInsecure)
+      checkUrl(config.url, config.allowInsecure, config.host)
     } catch {
       report('url', '请检查 WearBase WebSocket 地址')
     }
@@ -43,6 +44,7 @@ export const entry = {
   },
   fields: [
     { path: 'url', label: 'WearBase WebSocket 地址' },
+    { path: 'host', label: '回环隧道的服务端域名（可选）' },
     { path: 'allowInsecure', label: '仅回环测试允许 ws', kind: 'boolean' },
     { path: 'tokenEnv', label: '专用凭据名' },
     { path: 'repository', label: '独立干净 Git 仓库' },

@@ -8,9 +8,17 @@ const dependencies = ['postgres', 'redis']
 export const audiences = [...dependencies, 'business', 'miniapp', 'app', 'device', 'other', 'admin', 'all']
 export const scopes = ['summary', 'by_endpoint', 'endpoint']
 
-export function checkUrl(url, allowInsecure = false) {
+export function checkUrl(url, allowInsecure = false, host = '') {
   const u = new URL(url)
   const local = allowInsecure && u.protocol === 'ws:' && ['127.0.0.1', '[::1]'].includes(u.hostname)
+  if (
+    host !== '' &&
+    (!local ||
+      typeof host !== 'string' ||
+      host.length > 253 ||
+      !host.split('.').every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part)))
+  )
+    throw Error('invalid_host')
   if ((!local && u.protocol !== 'wss:') || /[@?#\\\s]/.test(url) || u.pathname !== path) {
     throw Error('invalid_url')
   }
@@ -88,10 +96,10 @@ function failed(event_id, error) {
 }
 
 export function channel(
-  { url, allowInsecure },
+  { url, allowInsecure, host },
   { readToken, worker, heartbeatMs = 30000, queryTimeoutMs = 7000, backoffMs = 1000 },
 ) {
-  checkUrl(url, allowInsecure)
+  checkUrl(url, allowInsecure, host)
   const events = new EventEmitter()
   let socket,
     retry,
@@ -127,7 +135,7 @@ export function channel(
     if (controller.signal.aborted) return
     if (typeof token !== 'string' || !/^[!-~]{32,256}$/.test(token)) return stop('invalid_credential')
     const ws = (socket = new WebSocket(url, {
-      headers: { 'X-Agent-Token': token },
+      headers: { 'X-Agent-Token': token, ...(host ? { Host: host } : {}) },
       maxPayload: limit,
       followRedirects: false,
       perMessageDeflate: false,
