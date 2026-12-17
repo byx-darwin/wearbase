@@ -31,6 +31,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber.workspace = true
 volo = "0.12.5"
 volo-http = { version = "=0.6.0", default-features = false, features = ["client", "http1", "rustls", "server", "ws"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
 prost.workspace = true
 prost-types.workspace = true
 pbjson = "0.9"

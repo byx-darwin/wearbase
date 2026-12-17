@@ -14,6 +14,7 @@ use axum::{
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinHandle};
+use tracing::instrument::WithSubscriber as _;
 
 use super::{
     CallOptions, Client, ClientError, Operation, Protocol, Retry, Upstream, UpstreamSettings,
@@ -506,16 +507,47 @@ async fn test_should_pin_the_socket_and_verify_the_original_https_hostname() -> 
     let task = tokio::spawn(server.run(DefaultIncoming::from(listener)));
 
     let operation = Operation::new("correct", "read", http::Method::GET, &["resource"])?;
+    let capture = Capture::default();
+    let query = [
+        ("access_token", "tls-token-canary"),
+        ("code", "tls-code-canary"),
+    ];
     let success = client
-        .send_json::<_, JsonItem>(&operation, None::<&()>, CallOptions::default())
+        .send_json::<(), JsonItem>(
+            &operation,
+            None,
+            CallOptions {
+                query: &query,
+                ..CallOptions::default()
+            },
+        )
+        .with_subscriber(capture.subscriber())
         .await;
     let operation =
         Operation::new("wrong", "read", http::Method::GET, &["resource"])?.retry(Retry::ReadOnly);
     let failure = client
-        .send_json::<_, JsonItem>(&operation, None::<&()>, CallOptions::default())
+        .send_json::<(), JsonItem>(
+            &operation,
+            None,
+            CallOptions {
+                query: &query,
+                ..CallOptions::default()
+            },
+        )
+        .with_subscriber(capture.subscriber())
         .await;
     task.abort();
 
+    let logs = capture.logs();
+    assert!(logs.contains("outbound HTTP attempt"));
+    for private in [
+        "origin.test",
+        "wrong.test",
+        "tls-token-canary",
+        "tls-code-canary",
+    ] {
+        assert!(!logs.contains(private));
+    }
     assert_eq!(success?.id, 7);
     assert!(matches!(failure, Err(ClientError::Transport)));
     Ok(())
@@ -527,7 +559,7 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
 impl Write for Capture {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0
@@ -542,7 +574,12 @@ impl Write for Capture {
 }
 
 impl Capture {
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+    pub(crate) fn logs(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+
+    pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+        use tracing_subscriber::layer::SubscriberExt as _;
         let writer = self.clone();
         tracing_subscriber::fmt()
             .without_time()
@@ -550,13 +587,27 @@ impl Capture {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish()
+            .with(super::OutboundTransportFilter)
     }
+}
+
+#[test]
+fn test_should_block_native_transport_diagnostics_at_trace_level() {
+    let capture = Capture::default();
+    tracing::subscriber::with_default(capture.subscriber(), || {
+        tracing::debug!(target: "volo_http::client::transport::tls", "private-url");
+        tracing::trace!(target: "hickory_resolver::lookup", "private-host");
+        tracing::debug!(target: "volo::net::tls::rustls", "private-origin");
+        tracing::trace!(target: "rustls::client::hs", "private-handshake");
+        tracing::trace!("application trace retained");
+    });
+    let logs = capture.logs();
+    assert!(logs.contains("application trace retained"));
+    assert!(!logs.contains("private-"));
 }
 
 #[tokio::test]
 async fn test_should_keep_query_and_authorization_out_of_timeout_logs() -> TestResult {
-    use tracing::instrument::WithSubscriber as _;
-
     let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{";
     let settings = UpstreamSettings {
         headers_timeout_ms: 100,
@@ -595,8 +646,6 @@ async fn test_should_keep_query_and_authorization_out_of_timeout_logs() -> TestR
 
 #[tokio::test]
 async fn test_should_log_malformed_success_as_a_decode_failure() -> TestResult {
-    use tracing::instrument::WithSubscriber as _;
-
     let reply =
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\nfalse";
     let (upstream, task) = raw_upstream("test", reply, UpstreamSettings::default()).await?;
@@ -677,4 +726,79 @@ fn test_should_reject_zero_attempt_timeout() {
         ),
         Err(ClientError::Configuration)
     ));
+}
+
+#[test]
+fn test_should_reject_duplicate_upstream_aliases_from_environment() {
+    let env = laravel::config::Env::from_iter([(
+        "HTTP_CLIENT_UPSTREAMS",
+        r#"{"directory":{"url":"https://first.example.test"},"directory":{"url":"https://second.example.test"}}"#,
+    )]);
+    assert!(matches!(
+        Client::from_env(&env),
+        Err(ClientError::Configuration)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_should_close_stalled_tls_handshake_after_request_timeout() -> TestResult {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::oneshot,
+        time::timeout,
+    };
+
+    let (tls, authority) = tls_fixture().await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut upstream = Upstream::new(
+        "origin",
+        "https://origin.test",
+        UpstreamSettings {
+            headers_timeout_ms: 1_000,
+            ..UpstreamSettings::default()
+        },
+    )?;
+    upstream.fixture = Some(listener.local_addr()?);
+    upstream.fixture_ca = Some(authority);
+    let client = Client::new([upstream])?;
+    let operation = Operation::new("origin", "read", http::Method::GET, &["resource"])?;
+    let (first_ready, start_second) = oneshot::channel();
+
+    let server = async {
+        let (stream, _) = listener.accept().await?;
+        let mut first = tls.acceptor.accept(stream).await?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            anyhow::ensure!(head.len() < 8192, "oversized fixture request");
+            head.push(first.read_u8().await?);
+        }
+        first_ready
+            .send(())
+            .map_err(|()| anyhow::anyhow!("second request canceled"))?;
+
+        let (mut stalled, _) = listener.accept().await?;
+        assert_eq!(stalled.read_u8().await?, 22, "expected a TLS ClientHello");
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        first.flush().await?;
+        // Keep the first socket open. Old Volo could reuse it and detach the stalled handshake.
+        let mut remaining = Vec::new();
+        stalled.read_to_end(&mut remaining).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let first = client.send_empty(&operation, CallOptions::default());
+    let second = async {
+        start_second.await?;
+        Ok::<_, anyhow::Error>(client.send_empty(&operation, CallOptions::default()).await)
+    };
+    let (server, first, second) = timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(server, first, second)
+    })
+    .await?;
+    server?;
+    first?;
+    assert!(matches!(second?, Err(ClientError::Timeout)));
+    Ok(())
 }

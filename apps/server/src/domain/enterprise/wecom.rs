@@ -1,3 +1,4 @@
+use http::Method;
 use reqwest::{Client, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -6,10 +7,16 @@ use tokio::sync::Mutex;
 
 use super::{
     EnterpriseIdentity, EnterpriseProvider, IdentityVerification, IdentityVerifier,
-    enterprise_http_client, https_callback,
+    MAX_PROVIDER_RESPONSE_BYTES, enterprise_http_client, https_callback,
 };
-use crate::domain::{ApiError, BusinessCode};
+use crate::{
+    domain::{ApiError, BusinessCode},
+    outbound_http::{
+        CallOptions, Client as OutboundClient, Operation, Retry, Upstream, UpstreamSettings,
+    },
+};
 
+const UPSTREAM: &str = "wecom";
 const LOGIN_URL: &str = "https://login.work.weixin.qq.com/wwlogin/sso/login";
 const API_URL: &str = "https://qyapi.weixin.qq.com/";
 
@@ -22,6 +29,8 @@ pub struct WecomIdentityVerifier {
     callback: Url,
     api_url: Url,
     client: Client,
+    user_info: OutboundClient,
+    user_info_operation: Operation,
     token: Mutex<Option<(SecretString, OffsetDateTime)>>,
 }
 
@@ -66,6 +75,23 @@ impl WecomIdentityVerifier {
             callback,
             api_url: Url::parse(API_URL).ok()?,
             client,
+            user_info: OutboundClient::new([Upstream::new(
+                UPSTREAM,
+                API_URL,
+                user_info_settings(),
+            )
+            .ok()?])
+            .ok()?,
+            user_info_operation: Operation::new(
+                UPSTREAM,
+                "user_info",
+                Method::GET,
+                &["cgi-bin", "auth", "getuserinfo"],
+            )
+            .ok()?
+            // The authorization code is single-use, even on transport failures.
+            .retry(Retry::Never)
+            .allow_mislabeled_json_at(StatusCode::OK),
             token: Mutex::new(None),
         })
     }
@@ -140,14 +166,18 @@ impl WecomIdentityVerifier {
             return Ok(None);
         }
         let token = self.access_token(now).await?;
-        let mut url = self
-            .api_url
-            .join("cgi-bin/auth/getuserinfo")
+        let response: IdentityResponse = self
+            .user_info
+            .send_json::<(), _>(
+                &self.user_info_operation,
+                None,
+                CallOptions {
+                    query: &[("access_token", token.expose_secret()), ("code", code)],
+                    ..CallOptions::default()
+                },
+            )
+            .await
             .map_err(|_| unavailable())?;
-        url.query_pairs_mut()
-            .append_pair("access_token", token.expose_secret())
-            .append_pair("code", code);
-        let response: IdentityResponse = self.get(url).await?;
         match response.errcode {
             0 => {}
             40029 | 42003 => return Ok(None),
@@ -219,6 +249,12 @@ impl IdentityVerifier for WecomIdentityVerifier {
     }
 }
 
+fn user_info_settings() -> UpstreamSettings {
+    UpstreamSettings::default()
+        .with_body_limits(MAX_PROVIDER_RESPONSE_BYTES, MAX_PROVIDER_RESPONSE_BYTES)
+        .with_total_timeout_ms(8_000)
+}
+
 fn unavailable() -> ApiError {
     ApiError::new(BusinessCode::ServiceUnavailable)
 }
@@ -234,6 +270,7 @@ mod tests {
         net::{TcpListener, TcpStream},
         time::timeout,
     };
+    use tracing::instrument::WithSubscriber as _;
 
     use super::*;
     use crate::{
@@ -245,7 +282,14 @@ mod tests {
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line, format!("GET {expected} HTTP/1.1\r\n"));
+        // Volo sends absolute-form targets, reqwest sends origin-form.
+        let origin = format!("http://{}", reader.get_ref().local_addr().unwrap());
+        let target = line
+            .strip_prefix("GET ")
+            .and_then(|v| v.strip_suffix(" HTTP/1.1\r\n"))
+            .unwrap();
+        assert_eq!(target.strip_prefix(&origin).unwrap_or(target), expected);
+        let mut accepts_json = false;
         loop {
             line.clear();
             let count = reader.read_line(&mut line).await.unwrap();
@@ -253,13 +297,14 @@ mod tests {
             if line == "\r\n" {
                 break;
             }
+            accepts_json |= line.trim().eq_ignore_ascii_case("accept: application/json");
+        }
+        if expected.starts_with("/cgi-bin/auth/getuserinfo?") {
+            assert!(accepts_json, "user info must negotiate JSON");
         }
     }
 
-    #[tokio::test]
-    async fn exchanges_codes_for_internal_members_and_reuses_the_application_token() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    fn fixture_verifier(address: std::net::SocketAddr) -> WecomIdentityVerifier {
         let mut verifier = WecomIdentityVerifier::new(
             "corp-test".into(),
             "1000004".into(),
@@ -267,43 +312,146 @@ mod tests {
             "https://wearbase.example.test/login/callback",
         )
         .unwrap();
-        verifier.api_url = url;
+        verifier.user_info =
+            OutboundClient::new([
+                Upstream::fixture(UPSTREAM, address, user_info_settings()).unwrap()
+            ])
+            .unwrap();
+        verifier.api_url = Url::parse(&format!("http://{address}/")).unwrap();
 
-        let server = tokio::spawn(async move {
-            for (expected, response) in [
-                (
-                    "/cgi-bin/gettoken?corpid=corp-test&corpsecret=test-secret",
-                    r#"{"errcode":0,"access_token":"test-token","expires_in":7200}"#,
-                ),
-                (
-                    "/cgi-bin/auth/getuserinfo?access_token=test-token&code=member",
-                    r#"{"errcode":0,"userid":"test-user"}"#,
-                ),
-                (
-                    "/cgi-bin/auth/getuserinfo?access_token=test-token&code=external",
-                    r#"{"errcode":0,"external_userid":"external-id"}"#,
-                ),
-                (
-                    "/cgi-bin/auth/getuserinfo?access_token=test-token&code=expired",
-                    r#"{"errcode":42003}"#,
-                ),
-            ] {
+        verifier
+    }
+
+    #[tokio::test]
+    async fn test_should_never_replay_user_info_codes_or_log_secrets() -> anyhow::Result<()> {
+        for failure in [
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+            "disconnect",
+            "timeout",
+            "200 OK",
+            "201 Created",
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let verifier = fixture_verifier(listener.local_addr().unwrap());
+            let now = OffsetDateTime::UNIX_EPOCH;
+            *verifier.token.lock().await = Some((
+                SecretString::from("private-test-token"),
+                now + time::Duration::hours(1),
+            ));
+            let capture = crate::outbound_http::tests::Capture::default();
+            let request = verifier
+                .exchange("code+/&value", now)
+                .with_subscriber(capture.subscriber());
+            let mut received = false;
+            let server = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                assert_request(&mut socket, expected).await;
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
-                             {}\r\nConnection: close\r\n\r\n{response}",
-                            response.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
+                assert_request(
+                    &mut socket,
+                    "/cgi-bin/auth/getuserinfo?access_token=private-test-token&code=code%2B%2F%\
+                     26value",
+                )
+                .await;
+                received = true;
+                match failure {
+                    "disconnect" => socket.shutdown().await.unwrap(),
+                    "timeout" => {}
+                    _ => {
+                        let body = if failure == "200 OK" {
+                            "invalid-private-json"
+                        } else {
+                            r#"{"errcode":0,"UserId":"private-test-member"}"#
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {failure}\r\nContent-Type: application/json\r\nConnection: \
+                             close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                }
+                // Hold the original socket until the call finishes, including on timeout.
+                // With connection reuse disabled, another send must open a new socket.
+                let _second = listener.accept().await.unwrap();
+            };
+            let error = timeout(Duration::from_secs(6), async {
+                tokio::select! {
+                    () = server => None,
+                    result = request => Some(result.unwrap_err()),
+                }
+            })
+            .await
+            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("a single-use authorization code was replayed"))?;
+            assert!(
+                received,
+                "no user info request reached the {failure} fixture"
+            );
+            assert_eq!(error.code(), BusinessCode::ServiceUnavailable);
+            let log = capture.logs();
+            assert_eq!(log.matches("outbound HTTP attempt").count(), 1);
+            for marker in [
+                "access_token",
+                "private-test-token",
+                "code%2B",
+                "code+/",
+                "private-test-member",
+                "invalid-private-json",
+            ] {
+                assert!(!log.contains(marker) && !format!("{error:?}").contains(marker));
             }
-        });
+        }
+        Ok(())
+    }
 
+    async fn serve_identity_responses(listener: TcpListener) {
+        for (expected, response) in [
+            (
+                "/cgi-bin/gettoken?corpid=corp-test&corpsecret=test-secret",
+                r#"{"errcode":0,"access_token":"test-token","expires_in":7200}"#,
+            ),
+            (
+                "/cgi-bin/auth/getuserinfo?access_token=test-token&code=member",
+                r#"{"errcode":0,"userid":"test-user"}"#,
+            ),
+            (
+                "/cgi-bin/auth/getuserinfo?access_token=test-token&code=external",
+                r#"{"errcode":0,"external_userid":"external-id"}"#,
+            ),
+            (
+                "/cgi-bin/auth/getuserinfo?access_token=test-token&code=invalid",
+                r#"{"errcode":40029}"#,
+            ),
+            (
+                "/cgi-bin/auth/getuserinfo?access_token=test-token&code=expired",
+                r#"{"errcode":42003}"#,
+            ),
+            (
+                "/cgi-bin/auth/getuserinfo?access_token=test-token&code=revoked",
+                r#"{"errcode":42001}"#,
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_request(&mut socket, expected).await;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn exchanges_codes_for_internal_members_and_reuses_the_application_token() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let verifier = fixture_verifier(listener.local_addr().unwrap());
+        let server = tokio::spawn(serve_identity_responses(listener));
         let now = OffsetDateTime::UNIX_EPOCH;
         let verifier = Arc::new(verifier);
         let app = AppState::new(
@@ -318,6 +466,7 @@ mod tests {
         let login = auth::start_login(&app, LoginPurpose::Apply, now)
             .await
             .unwrap();
+        let capture = crate::outbound_http::tests::Capture::default();
         let member = auth::complete_enterprise_login(
             &app,
             &login.view.state,
@@ -325,6 +474,7 @@ mod tests {
             "member",
             now,
         )
+        .with_subscriber(capture.subscriber())
         .await
         .unwrap();
         assert_eq!(member.display_name, "test-user");
@@ -337,6 +487,18 @@ mod tests {
                 .as_deref(),
             Some("wecom:corp-test:test-user")
         );
+        let logs = capture.logs();
+        assert!(logs.contains("outbound HTTP attempt"));
+        for value in [
+            "test-token",
+            "test-user",
+            "test-secret",
+            "code=member",
+            "access_token",
+            "errcode",
+        ] {
+            assert!(!logs.contains(value));
+        }
         let replay = auth::complete_enterprise_login(
             &app,
             &login.view.state,
@@ -347,9 +509,12 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(replay.code(), BusinessCode::ChallengeExpired);
-        for code in ["external", "expired"] {
+        for code in ["external", "invalid", "expired"] {
             assert!(verifier.verify(code, "nonce", now).await.unwrap().is_none());
         }
+        let revoked = verifier.verify("revoked", "nonce", now).await.unwrap_err();
+        assert_eq!(revoked.code(), BusinessCode::ServiceUnavailable);
+        assert!(verifier.token.lock().await.is_none());
         timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
@@ -413,6 +578,7 @@ mod tests {
                 axum::routing::get(fixture_user),
             )
             .with_state(Arc::new(Mutex::new(std::collections::HashSet::new())));
+        let address = listener.local_addr()?;
         let fixture = tokio::spawn(async move {
             assert!(axum::serve(listener, router).await.is_ok());
         });
@@ -424,6 +590,8 @@ mod tests {
         )
         .ok_or_else(|| anyhow::anyhow!("invalid fixture configuration"))?;
         verifier.api_url = url;
+        verifier.user_info =
+            OutboundClient::new([Upstream::fixture(UPSTREAM, address, user_info_settings())?])?;
         let result = acceptance::run_admission(
             &storage,
             provider,

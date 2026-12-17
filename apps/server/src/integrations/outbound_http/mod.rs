@@ -1,10 +1,11 @@
 //! Bounded JSON and Protobuf requests to configured HTTPS upstreams.
 
 mod config;
+mod dns;
 mod transport;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -515,6 +516,23 @@ impl Client {
             }
             return result;
         }
+    }
+}
+
+pub(crate) struct OutboundTransportFilter;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OutboundTransportFilter {
+    // A global veto also applies to the Laravel console and cannot be overridden by RUST_LOG.
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        let target = metadata.target();
+        !target.starts_with("volo_http::client")
+            && !target.starts_with("hickory")
+            && target != "volo::net::tls::rustls"
+            && !target.starts_with("rustls::client")
     }
 }
 

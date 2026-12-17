@@ -43,12 +43,24 @@ const DEFAULTS: [(&str, &str); 5] = [
     ("SESSION_DRIVER", "redis"),
 ];
 
+fn short_term_namespace(env: &Env) -> String {
+    // Short-term authentication state (login states, proofs, challenges) is
+    // Redis-bound and namespaced per environment so instances sharing one Redis
+    // see the same state without cross-environment collisions.
+    format!(
+        "wearbase:short_term:{}",
+        env.get::<String>("APP_ENV")
+            .unwrap_or_else(|| "production".to_owned())
+    )
+}
+
 pub(crate) fn configure_with_runtime(
     env: Env,
     verifier_for: impl FnOnce(&Env, &AppConfig) -> Arc<dyn IdentityVerifier>,
     clock: Arc<dyn Clock>,
 ) -> Result<ApplicationBuilder> {
     let app_config = config::from_env(&env)?;
+    let outbound = crate::outbound_http::Client::from_env(&env)?;
     let mut gateway = crate::service::agent::Gateway::from_env(&env)?;
     let mut metrics = crate::integrations::traceway::Traceway::from_env(&env)?;
     if env.get::<bool>("WEARBASE_OPS_ENABLED").unwrap_or_default() {
@@ -64,14 +76,7 @@ pub(crate) fn configure_with_runtime(
     gateway.reader = metrics.reader;
     let persistent_store = app_config.persistent_store;
     let integrations = Arc::new(IntegrationRuntime::from_env(&env)?);
-    // Short-term authentication state (login states, proofs, challenges) is
-    // Redis-bound and namespaced per environment so instances sharing one Redis
-    // see the same state without cross-environment collisions.
-    let short_term_namespace = format!(
-        "wearbase:short_term:{}",
-        env.get::<String>("APP_ENV")
-            .unwrap_or_else(|| "production".to_owned())
-    );
+    let short_term_namespace = short_term_namespace(&env);
     let verifier = verifier_for(&env, &app_config);
 
     Ok(Application::configure()
@@ -93,7 +98,10 @@ pub(crate) fn configure_with_runtime(
                 cfg.set(capture.clone());
             }
         })
-        .with_logging(move |layers, _| metrics.recorder.install(layers))
+        .with_logging(move |layers, _| {
+            layers.layer(crate::outbound_http::OutboundTransportFilter);
+            metrics.recorder.install(layers);
+        })
         .with_migrations(migrations())
         .with_migrations(queue_migrations())
         .with_schedule(move |schedule, _| {
@@ -143,6 +151,7 @@ pub(crate) fn configure_with_runtime(
                 limiter,
             );
             state.integrations = Arc::clone(&integrations);
+            app.instance(outbound.clone());
             app.instance(state);
             app.instance(gateway.clone());
         })

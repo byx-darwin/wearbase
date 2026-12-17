@@ -56,7 +56,11 @@ Volo-HTTP → volo_adapter.rs → Laravel 路由
 - 把共享业务行为放在 `service/` 和 `domain/`。处理函数负责解码、传输层检查和应答，修改后台行为时追踪 JSON 与 Protobuf 的两个入口。
 - 从 `.proto` 修改共享契约，经构建脚本或 Web 生成命令更新类型。业务迁移和 Laravel 队列迁移分别位于仓库根目录的 `database/migrations/` 与 `apps/server/database/queue-migrations/`。
 
-飞书登录通过 Volo 客户端向固定的飞书 HTTPS 地址发送用户资料 GET。资料查询最多尝试三次，含重试共用 8 秒期限，响应上限为 16 KiB。授权码兑换 POST 仍由原客户端单次发送，飞书业务错误继续由登录适配层解释。现有 `FEISHU_*` 配置即可启用飞书登录。 [飞书登录适配](../apps/server/src/domain/enterprise/feishu.rs) · [出站 HTTP 客户端](../apps/server/src/integrations/outbound_http/mod.rs)
+[出站 HTTP 客户端](../apps/server/src/integrations/outbound_http/mod.rs) 同步自 [rust-lib-template 0bc76c1](https://github.com/byx-darwin/rust-lib-template/commit/0bc76c159ff4f999cb35027406b7cf0c19ac722b)。启动时拒绝 `HTTP_CLIENT_UPSTREAMS` 中的重复别名。每次请求校验 DNS 返回的全部地址，固定本次连接地址并保留原域名进行 TLS 验证。取消查询时一并停止 DNS 的 TCP 回退任务。为规避 Volo 0.6 的连接复用问题，当前关闭 HTTP/1 连接复用。日志过滤底层 DNS、客户端和 TLS 诊断，仅记录脱敏后的请求结果。
+
+[企业微信登录](../apps/server/src/domain/enterprise/wecom.rs) 仅将 `GET https://qyapi.weixin.qq.com/cgi-bin/auth/getuserinfo` 接入共享客户端。授权码只用一次，遇到限流、服务不可用、超时或断连均不重发。等待响应头最多 3 秒，总期限 8 秒，响应上限 16 KiB。应用令牌的获取、缓存和失效处理沿用原逻辑。
+
+[飞书登录](../apps/server/src/domain/enterprise/feishu.rs) 通过 Volo 客户端向固定的飞书 HTTPS 地址发送用户资料 GET。资料查询最多尝试三次，含重试共用 8 秒期限，响应上限为 16 KiB。授权码兑换 POST 仍由原客户端单次发送，飞书业务错误继续由登录适配层解释。现有 `FEISHU_*` 配置即可启用飞书登录。
 
 管理后台仅在登录（含首次绑定）时校验验证器动态码。角色分配、角色权限变更、故障审批和存储、通知配置不再要求 TOTP。敏感写入仍在事务内复核当前权限、目标和版本，并写入审计。IAM 差异预览仍由业务确认配置控制，确认票据只能使用一次。
 

@@ -8,7 +8,10 @@ use std::{
 };
 
 use laravel::config::Env;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
 use url::{Host, Url};
 
 use super::ClientError;
@@ -89,6 +92,34 @@ struct EnvUpstream {
     settings: UpstreamSettings,
 }
 
+struct UniqueUpstreams(BTreeMap<String, EnvUpstream>);
+
+impl<'de> Deserialize<'de> for UniqueUpstreams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UpstreamMap;
+
+        impl<'de> Visitor<'de> for UpstreamMap {
+            type Value = UniqueUpstreams;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("upstream settings with unique aliases")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<UniqueUpstreams, M::Error> {
+                let mut entries = BTreeMap::new();
+                while let Some((alias, settings)) = map.next_entry()? {
+                    if entries.insert(alias, settings).is_some() {
+                        return Err(de::Error::custom("duplicate HTTP upstream alias"));
+                    }
+                }
+                Ok(UniqueUpstreams(entries))
+            }
+        }
+
+        deserializer.deserialize_map(UpstreamMap)
+    }
+}
+
 /// An operator-configured HTTPS upstream with an exact origin.
 pub struct Upstream {
     pub(super) name: String,
@@ -156,7 +187,7 @@ impl Upstream {
         if raw.len() > 32 * 1024 {
             return Err(ClientError::Configuration);
         }
-        let entries: BTreeMap<String, EnvUpstream> =
+        let UniqueUpstreams(entries) =
             serde_json::from_str(&raw).map_err(|_| ClientError::Configuration)?;
         entries
             .into_iter()
