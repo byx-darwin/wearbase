@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use super::{SqlStore, recover_api_error};
 use crate::{
-    domain::{ApiError, audit::AuditWrite, confirmation::credential_digest},
+    domain::{ApiError, audit::AuditWrite, confirmation::credential_digest, totp::Check},
     proto::admin::v1,
     store::{
         SessionRecord,
@@ -53,9 +53,10 @@ impl SqlStore {
             }
             self.lock_totp_binding(user_id).await?;
             let binding = self.totp_binding(user_id).await?.ok_or_else(expired)?;
-            let step = binding.fresh_step(&request.code, now)?;
+            let step = binding.fresh_step(&request.code, now, Check::OldDevice)?;
             let response = ReplacementTicket::issue(&binding, session, expires_at)?;
-            self.record_totp_step(user_id, step).await?;
+            self.record_totp_step(user_id, step, now, Check::OldDevice)
+                .await?;
             Ok(response)
         })
         .await

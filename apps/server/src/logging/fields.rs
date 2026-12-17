@@ -303,10 +303,63 @@ impl Visit for Fields {
     }
 }
 
+// Never copy the message, an arbitrary field, or formatting output into the file.
+#[derive(Default)]
+struct TotpFields(serde_json::Map<String, Value>);
+
+impl Visit for TotpFields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let allowed = match field.name() {
+            "operation" => matches!(
+                value,
+                "login" | "enroll" | "incident_review" | "step_up" | "old_device" | "new_device"
+            ),
+            "reason" => matches!(
+                value,
+                "malformed"
+                    | "invalid_binding"
+                    | "missing_binding"
+                    | "already_used"
+                    | "older_than_last"
+                    | "step_conflict"
+                    | "past_window"
+                    | "future_window"
+                    | "no_match"
+            ),
+            "request_id" => value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+            _ => false,
+        };
+        if allowed {
+            self.0.insert(field.name().into(), json!(value));
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "remaining_seconds" && (1..=30).contains(&value) {
+            self.0.insert("remaining_seconds".into(), json!(value));
+        }
+    }
+
+    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+}
+
 pub(super) fn project(event: &Event<'_>, request: &RequestFields) -> Value {
+    let meta = event.metadata();
+    if meta.target() == "wearbase::totp"
+        && meta.name() == "totp.rejected"
+        && meta.module_path() == Some("wearbase_server::domain::totp")
+    {
+        let mut safe = TotpFields::default();
+        event.record(&mut safe);
+        let mut row = json!({"timestamp":super::now(),"level":"warn","target":"wearbase::totp",
+            "message":"TOTP rejected","redaction.policy_version":"1","redaction.applied":true});
+        if let Some(object) = row.as_object_mut() {
+            object.extend(safe.0);
+        }
+        return row;
+    }
     let mut fields = Fields::default();
     event.record(&mut fields);
-    let meta = event.metadata();
     let mut row = json!({"timestamp":super::now(), "level":meta.level().as_str().to_ascii_lowercase(),
         "target":"unclassified","message":HIDDEN,"redaction.policy_version":"1","redaction.applied":true});
     if let Value::Object(extra) = fields.extra {

@@ -97,7 +97,7 @@ pub(crate) async fn review(
     principal: &Principal,
     token: &str,
     request: &v1::ReviewIncidentRequest,
-    _now: OffsetDateTime,
+    now: OffsetDateTime,
     audit: Option<&AuditWrite>,
 ) -> Result<v1::IncidentSummary, ApiError> {
     let store = authorized_store(state, principal, REVIEW)?;
@@ -123,7 +123,8 @@ pub(crate) async fn review(
         return Err(invalid("reviewNote", "invalid"));
     }
     if request.code.len() != 6 || !request.code.bytes().all(|v| v.is_ascii_digit()) {
-        return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+        let id = audit.map_or("", |write| write.event.request_id.as_str());
+        return Err(crate::domain::totp::Check::Incident(id).reject(now, "malformed"));
     }
     store
         .review_incident(

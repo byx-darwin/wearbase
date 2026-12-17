@@ -1843,6 +1843,57 @@ class PgAcceptanceTest(unittest.TestCase):
         """)
         return incident_id, digest
 
+    def test_should_diagnose_rejected_totp_without_disclosing_credentials(self):
+        incident, digest = self._seed_incidents()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, LOG_FORMAT="json",
+                                        LOG_CHANNEL="stderr", RUST_LOG="warn", APP_LOG_BOUNDED_FILE="true")
+        self.addCleanup(self.stop_quota_process, process)
+        headers, secret = self._bind_step_up_admin(address)
+        expected = {}
+
+        def review(item, code, reason=None):
+            response, raw = http_request("POST", "/api/admin/v1/AuditService/ReviewIncident", {
+                "id": item, "expectedRevision": "3", "decision": "reject",
+                "patchSha256": digest, "code": code, "reviewNote": "private-note-canary",
+            }, headers, address=address)
+            self.assertEqual(response.status, 401 if reason else 200)
+            if reason:
+                self.assertEqual(envelope(raw), {"code": 40104, "msg": "invalid_totp_code"})
+                request_id = response.getheader("X-Request-Id")
+                self.assertRegex(request_id, "^[a-f0-9]{32}$")
+                expected[request_id] = reason
+
+        review(incident, "malformed-canary", "malformed")
+        current = totp_code(secret, time.time())
+        review(incident, current)
+        review("b" * 32, current, "already_used")
+        self.stop_quota_process(process)
+        for rid in expected:
+            self.assertEqual(fetch(self.database.dsn, f"""
+                SELECT count(*) FROM admin_audit_events WHERE request_id = '{rid}'
+                AND method = 'AUDIT_METHOD_REVIEW_INCIDENT' AND business_code = 40104
+            """), "1")
+        directory = Path(directory.name)
+        console = [json.loads(line) for line in (directory / "stderr.log").read_text().splitlines()
+                   if line.startswith("{")]
+        bounded = [json.loads(line) for path in directory.rglob("events-*.jsonl")
+                   for line in path.read_text().splitlines()]
+        for sink in (console, bounded):
+            rows = [row.get("fields", row) for row in sink if row.get("target") == "wearbase::totp"]
+            self.assertEqual(len(rows), len(expected))
+            for row in rows:
+                self.assertEqual(row["operation"], "incident_review")
+                self.assertIn(row["remaining_seconds"], range(1, 31))
+                self.assertEqual(row["reason"], expected[row["request_id"]])
+                self.assertTrue(set(row).isdisjoint({"code", "secret", "user_id", "last_step"}))
+                for private in (secret, "malformed-canary", "private-note-canary", headers["Cookie"]):
+                    self.assertFalse(private in json.dumps(row))
+                self.assertFalse(current in json.dumps({k: v for k, v in row.items()
+                                                       if k not in ("timestamp", "request_id")}))
+            self.assertEqual({row["request_id"] for row in rows}, set(expected))
+
     def test_should_review_only_the_inspected_incident_and_record_audit(self):
         incident_id, digest = self._seed_incidents()
         headers, secret = self._bind_step_up_admin()

@@ -173,7 +173,7 @@ pub async fn verify_step_up(
         _ => return Err(invalid_field("operation", "exactly_one_required")),
     };
     if request.code.len() != 6 || !request.code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+        return Err(crate::domain::totp::Check::StepUp.reject(state.now(), "malformed"));
     }
     let required = [target.operation().permission()];
     let auth = write_auth(principal, session_token, &required);

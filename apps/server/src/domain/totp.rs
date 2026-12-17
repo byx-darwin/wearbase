@@ -14,7 +14,7 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
-use crate::domain::ApiError;
+use crate::domain::{ApiError, BusinessCode};
 
 /// Digest algorithm tag for the `otpauth://` URI.
 const ALGORITHM: &str = "SHA1";
@@ -156,6 +156,77 @@ impl TotpVerifier {
     }
 }
 
+/// Only login and incident review have a server-issued correlation ID here.
+#[derive(Clone, Copy)]
+pub(crate) enum Check<'a> {
+    Login(&'a str),
+    Enroll(&'a str),
+    Incident(&'a str),
+    StepUp,
+    OldDevice,
+    NewDevice,
+}
+
+impl Check<'_> {
+    pub(crate) fn reject(self, now: OffsetDateTime, reason: &'static str) -> ApiError {
+        let (operation, id) = match self {
+            Self::Login(id) => ("login", id),
+            Self::Enroll(id) => ("enroll", id),
+            Self::Incident(id) => ("incident_review", id),
+            Self::StepUp => ("step_up", ""),
+            Self::OldDevice => ("old_device", ""),
+            Self::NewDevice => ("new_device", ""),
+        };
+        let request_id =
+            (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id);
+        let remaining_seconds = PERIOD_SECONDS - now.unix_timestamp().rem_euclid(PERIOD_SECONDS);
+        tracing::warn!(name: "totp.rejected", target: "wearbase::totp",
+            operation, reason, remaining_seconds, request_id, "TOTP rejected");
+        ApiError::new(BusinessCode::InvalidTotpCode)
+    }
+
+    pub(crate) fn verify(
+        self,
+        secret: &str,
+        code: &str,
+        now: OffsetDateTime,
+        last_step: Option<u64>,
+    ) -> Result<u64, ApiError> {
+        match TotpVerifier::verify(secret, code, now) {
+            VerifyOutcome::Matched { step } => match last_step {
+                Some(last) if step == last => Err(self.reject(now, "already_used")),
+                Some(last) if step < last => Err(self.reject(now, "older_than_last")),
+                _ => Ok(step),
+            },
+            VerifyOutcome::Rejected => Err(self.reject(now, rejected_reason(secret, code, now))),
+        }
+    }
+}
+
+// Only diagnose an already rejected attempt. A match outside the accepted window
+// can be a stale code or a clock difference. It must never authorize a request.
+fn rejected_reason(secret: &str, code: &str, now: OffsetDateTime) -> &'static str {
+    if !is_six_digit_code(code) {
+        return "malformed";
+    }
+    let Ok(key) = BASE32_NOPAD.decode(secret.as_bytes()) else {
+        return "invalid_binding";
+    };
+    let step = now.unix_timestamp().div_euclid(PERIOD_SECONDS);
+    let matches = |at| {
+        u64::try_from(at)
+            .ok()
+            .and_then(|n| hotp(&key, n))
+            .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(code.as_bytes())))
+    };
+    let outside = STEP_TOLERANCE + 1;
+    match (matches(step - outside), matches(step + outside)) {
+        (true, false) => "past_window",
+        (false, true) => "future_window",
+        _ => "no_match",
+    }
+}
+
 /// Whether a string is exactly six ASCII decimal digits.
 #[must_use]
 fn is_six_digit_code(code: &str) -> bool {
@@ -258,6 +329,43 @@ mod tests {
             TotpVerifier::verify(secret.secret(), &current, next_window),
             VerifyOutcome::Matched { step: step as u64 }
         );
+    }
+
+    #[test]
+    fn test_should_accept_a_fresh_code_in_every_second_and_reject_reuse() {
+        let secret = BASE32_NOPAD.encode(b"12345678901234567890");
+        let start = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let code = TotpVerifier::current_code(&secret, start).unwrap();
+        let check = Check::Incident("fixture");
+        for second in 0..PERIOD_SECONDS {
+            let now = start + time::Duration::seconds(second);
+            let step = check.verify(&secret, &code, now, None).unwrap();
+            let err = check.verify(&secret, &code, now, Some(step)).unwrap_err();
+            assert_eq!(err.code(), BusinessCode::InvalidTotpCode);
+            assert!(err.data().is_none());
+        }
+    }
+
+    #[test]
+    fn test_should_never_accept_diagnostic_windows_or_disclose_the_reason() {
+        let secret = BASE32_NOPAD.encode(b"12345678901234567890");
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_012).unwrap();
+        for (offset, reason) in [
+            (-3, "no_match"),
+            (-2, "past_window"),
+            (2, "future_window"),
+            (3, "no_match"),
+        ] {
+            let instant = now + time::Duration::seconds(offset * PERIOD_SECONDS);
+            let code = TotpVerifier::current_code(&secret, instant).unwrap();
+            assert_eq!(rejected_reason(&secret, &code, now), reason);
+            let error = Check::Login("fixture")
+                .verify(&secret, &code, now, None)
+                .unwrap_err();
+            assert_eq!(error.business_code(), 40104);
+            assert_eq!(error.msg(), "invalid_totp_code");
+            assert!(error.data().is_none());
+        }
     }
 
     #[test]

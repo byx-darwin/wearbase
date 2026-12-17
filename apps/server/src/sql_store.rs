@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 
 use crate::{
     domain::{
-        ApiError, BusinessCode, Confirmation, Permission, TotpSecret, TotpVerifier, VerifyOutcome,
+        ApiError, BusinessCode, Confirmation, Permission, TotpSecret,
         audit::AuditWrite,
         confirmation_key,
         role_grants::{self, ActorScope, GrantScopeChange},
@@ -34,6 +34,7 @@ use crate::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
         },
+        totp::Check,
     },
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
     short_term::ShortTermStore,
@@ -977,9 +978,10 @@ impl SqlStore {
             let policy = self.step_up_policy(target.operation()).await?;
             policy.verify_enabled()?;
             let binding = self.totp_binding(auth.operator_user_id).await?
-                .ok_or_else(|| ApiError::new(BusinessCode::InvalidTotpCode))?;
+                .ok_or_else(|| Check::StepUp.reject(clock.now_utc(), "missing_binding"))?;
             let now = clock.now_utc();
-            self.record_totp_step(auth.operator_user_id, binding.fresh_step(code, now)?).await?;
+            let step = binding.fresh_step(code, now, Check::StepUp)?;
+            self.record_totp_step(auth.operator_user_id, step, now, Check::StepUp).await?;
             let now_unix = now.unix_timestamp();
             db::query!(
                 "DELETE FROM admin_confirmations WHERE token IN (SELECT token FROM                  admin_confirmations WHERE method LIKE 'step_up.%' AND expires_at <=                  {now_unix} LIMIT 100)"
@@ -1124,7 +1126,13 @@ impl SqlStore {
     }
 
     // Shared by login and step-up so the last accepted time step always moves forward.
-    async fn record_totp_step(&self, user_id: &str, step: u64) -> Result<(), ApiError> {
+    async fn record_totp_step(
+        &self,
+        user_id: &str,
+        step: u64,
+        now: OffsetDateTime,
+        check: Check<'_>,
+    ) -> Result<(), ApiError> {
         use laravel::db;
         let step = i64::try_from(step).map_err(|_| ApiError::new(BusinessCode::InternalError))?;
         let updated = db::query!(
@@ -1135,7 +1143,7 @@ impl SqlStore {
         .await
         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
         if updated == 0 {
-            return Err(ApiError::new(BusinessCode::InvalidTotpCode));
+            return Err(check.reject(now, "step_conflict"));
         }
         Ok(())
     }
@@ -1298,11 +1306,8 @@ impl SqlStore {
                         .temp_secret
                         .as_ref()
                         .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
-                    let VerifyOutcome::Matched { step } =
-                        TotpVerifier::verify(secret.secret(), code, now)
-                    else {
-                        return Err(ApiError::new(BusinessCode::InvalidTotpCode).into());
-                    };
+                    let step =
+                        Check::Enroll(request_id).verify(secret.secret(), code, now, None)?;
                     let ciphertext = laravel::crypt::encrypt_string(secret.secret())
                         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
                     let step = i64::try_from(step).unwrap_or(i64::MAX);
@@ -1323,8 +1328,9 @@ impl SqlStore {
                         .totp_binding(&user_id)
                         .await?
                         .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
-                    self.record_totp_step(&user_id, binding.fresh_step(code, now)?)
-                        .await?;
+                    let check = Check::Login(request_id);
+                    let step = binding.fresh_step(code, now, check)?;
+                    self.record_totp_step(&user_id, step, now, check).await?;
                 }
 
                 db::query!("UPDATE users SET last_login_at = {now_unix} WHERE id = {user_id}")

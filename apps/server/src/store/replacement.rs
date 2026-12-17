@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 use super::{ChallengePurpose, ChallengeRecord, SessionRecord, Store, TotpBinding, WriteAuth};
 use crate::{
     domain::{
-        ApiError, BusinessCode, TotpSecret, TotpVerifier, VerifyOutcome, audit::AuditWrite,
-        confirmation::credential_digest,
+        ApiError, BusinessCode, TotpSecret, audit::AuditWrite, confirmation::credential_digest,
+        totp::Check,
     },
     proto::admin::v1,
 };
@@ -81,9 +81,7 @@ impl ReplacementTicket {
         {
             return Err(expired());
         }
-        let VerifyOutcome::Matched { step } = TotpVerifier::verify(&self.secret, code, now) else {
-            return Err(ApiError::new(BusinessCode::InvalidTotpCode));
-        };
+        let step = Check::NewDevice.verify(&self.secret, code, now, None)?;
         Ok(TotpBinding {
             secret: SecretString::from(self.secret.clone()),
             last_step: Some(step),
@@ -151,7 +149,7 @@ impl Store {
                 check_memory_session(&state, session, now)?;
                 check_challenge(state.challenges.get(&request.challenge), session, now)?;
                 let binding = state.totp.get_mut(&session.user_id).ok_or_else(expired)?;
-                let step = binding.fresh_step(&request.code, now)?;
+                let step = binding.fresh_step(&request.code, now, Check::OldDevice)?;
                 let response = ReplacementTicket::issue(binding, session, expires_at)?;
                 binding.last_step = Some(step);
                 state.challenges.remove(&request.challenge);

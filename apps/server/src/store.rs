@@ -15,7 +15,6 @@ use tokio::sync::Mutex;
 use crate::{
     domain::{
         ApiError, BusinessCode, Confirmation, ConfirmationService, Permission, TotpSecret,
-        TotpVerifier, VerifyOutcome,
         audit::{AuditQuery, AuditRow, AuditWrite},
         quota::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget, RuleWithDefault},
         role_grants::{self, ActorScope, GrantScopeChange},
@@ -23,6 +22,7 @@ use crate::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
             StepUpTarget,
         },
+        totp::Check,
     },
     proto::admin::v1::{ApplicationStatus, ReviewDecision},
 };
@@ -141,13 +141,13 @@ pub struct TotpBinding {
 }
 
 impl TotpBinding {
-    pub(crate) fn fresh_step(&self, code: &str, now: OffsetDateTime) -> Result<u64, ApiError> {
-        match TotpVerifier::verify(self.secret.expose_secret(), code, now) {
-            VerifyOutcome::Matched { step } if self.last_step.is_none_or(|last| step > last) => {
-                Ok(step)
-            }
-            _ => Err(ApiError::new(BusinessCode::InvalidTotpCode)),
-        }
+    pub(crate) fn fresh_step(
+        &self,
+        code: &str,
+        now: OffsetDateTime,
+        check: Check<'_>,
+    ) -> Result<u64, ApiError> {
+        check.verify(self.secret.expose_secret(), code, now, self.last_step)
     }
 }
 
@@ -1342,8 +1342,8 @@ impl MemoryStore {
         let step = state
             .totp
             .get(auth.operator_user_id)
-            .ok_or_else(|| ApiError::new(BusinessCode::InvalidTotpCode))?
-            .fresh_step(code, now)?;
+            .ok_or_else(|| Check::StepUp.reject(now, "missing_binding"))?
+            .fresh_step(code, now, Check::StepUp)?;
         state.confirmations.prune(now);
         let grant = state.confirmations.issue(
             auth.session_token,
@@ -1431,7 +1431,7 @@ impl MemoryStore {
         code: &str,
         now: OffsetDateTime,
         session_expires_at: OffsetDateTime,
-        _request_id: &str,
+        request_id: &str,
     ) -> Result<TotpVerification, ApiError> {
         let mut state = self.lock().await;
         let challenge_record = state
@@ -1455,18 +1455,17 @@ impl MemoryStore {
                 .temp_secret
                 .as_ref()
                 .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
-            match TotpVerifier::verify(secret.secret(), code, now) {
-                VerifyOutcome::Matched { step } => (step, Some(secret.clone())),
-                VerifyOutcome::Rejected => {
-                    return Err(ApiError::new(BusinessCode::InvalidTotpCode));
-                }
-            }
+            let step = Check::Enroll(request_id).verify(secret.secret(), code, now, None)?;
+            (step, Some(secret.clone()))
         } else {
             let binding = state
                 .totp
                 .get(&user_id)
                 .ok_or_else(|| ApiError::new(BusinessCode::ChallengeExpired))?;
-            (binding.fresh_step(code, now)?, None)
+            (
+                binding.fresh_step(code, now, Check::Login(request_id))?,
+                None,
+            )
         };
 
         // Re-check first-binding admission: a concurrent first binding may have
