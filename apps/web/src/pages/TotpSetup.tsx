@@ -8,11 +8,10 @@ import { adminHomePath, readAdminReturnTo } from "../auth/landing";
 import { useRateLimit } from "../auth/ratelimit";
 import { useSession } from "../auth/session";
 import { Button } from "../components/Button";
-import { Field } from "../components/Field";
+import { TotpLoginForm } from "../components/TotpLoginForm";
 import { PageHeader } from "../components/PageHeader";
 import { QrCode } from "../components/QrCode";
 import { RateLimitAlert } from "../components/RateLimitNotice";
-import { isValidTotpCode, normalizeTotpInput } from "../lib/totp";
 
 export function TotpSetup() {
   const { challenge, clearChallenge } = useAuthFlow();
@@ -24,9 +23,6 @@ export function TotpSetup() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showSecret, setShowSecret] = useState(false);
-  const [code, setCode] = useState("");
-  const [codeError, setCodeError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
   const [destination, setDestination] = useState<string>();
   const [expired, setExpired] = useState(false);
   const startedRef = useRef(false);
@@ -65,31 +61,6 @@ export function TotpSetup() {
   if (destination || !challenge) {
     return <Navigate to={destination ?? "/login"} replace
       state={expired ? { message: "验证已过期，请重新登录。" } : undefined} />;
-  }
-
-  async function handleSubmit(event: React.FormEvent) {
-    event.preventDefault();
-    if (!isValidTotpCode(code)) {
-      setCodeError("请输入 6 位数字验证码。");
-      return;
-    }
-    setCodeError(null);
-    setSubmitting(true);
-    try {
-      const session = await api.verifyTotp(challenge ?? "", code);
-      setDestination(readAdminReturnTo(state?.returnTo) ?? adminHomePath);
-      clearChallenge();
-      signIn(session);
-    } catch (err) {
-      if (err instanceof ApiError && err.isChallengeExpired()) {
-        clearChallenge();
-        setExpired(true);
-        return;
-      }
-      setCodeError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");
-    } finally {
-      setSubmitting(false);
-    }
   }
 
   return (
@@ -143,29 +114,20 @@ export function TotpSetup() {
             </div>
           ) : null}
 
-          <form onSubmit={handleSubmit} noValidate>
-            <Field
-              label="6 位验证码"
-              htmlFor="totp-code"
-              error={codeError ?? undefined}
-              hint="验证器上每 30 秒更新一次。"
-            >
-              <input
-                id="totp-code"
-                className="input input--code"
-                value={code}
-                onChange={(event) => setCode(normalizeTotpInput(event.target.value))}
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={6}
-                placeholder="000000"
-                aria-invalid={codeError ? "true" : undefined}
-              />
-            </Field>
-            <Button block type="submit" loading={submitting} disabled={loading || !binding || blocked}>
-              验证并绑定
-            </Button>
-          </form>
+          <TotpLoginForm
+            challenge={challenge}
+            binding
+            disabled={loading || !binding || blocked}
+            onExpired={() => {
+              clearChallenge();
+              setExpired(true);
+            }}
+            onVerified={(session) => {
+              setDestination(readAdminReturnTo(state?.returnTo) ?? adminHomePath);
+              clearChallenge();
+              signIn(session);
+            }}
+          />
         </div>
       </div>
     </main>

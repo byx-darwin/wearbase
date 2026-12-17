@@ -189,6 +189,49 @@ describe("受保护后台导航和工作台", () => {
     expect(screen.getByLabelText("当前位置")).toHaveTextContent("/admin/storage?from=workbench&tab=locations#details");
   });
 
+  it.each([false, true])("动态码被拒绝后应清空旧值，允许同一挑战重试（首次绑定 %s）", async (binding) => {
+    const challenge = "retry-challenge";
+    const first = "1".repeat(6);
+    const next = "0" + "2".repeat(5);
+    const submitted: boolean[] = [];
+    server.use(
+      http.get("/api/admin/v1/session", () => HttpResponse.json({ code: 40101, msg: "unauthenticated" }, { status: 401 })),
+      http.post("/api/admin/v1/AuthService/StartLogin", () => response({
+        authorizeUrl: "https://id.example.test/auth?state=retry", state: "retry", provider: "WECOM",
+      })),
+      http.post("/api/admin/v1/AuthService/CompleteEnterpriseLogin", () =>
+        response({ challenge, totpBindingRequired: binding })),
+      http.post("/api/admin/v1/AuthService/BeginTotpBinding", () =>
+        response({ secret: "fixture", otpauthUri: "otpauth://totp/WearBase:fixture" })),
+      http.post("/api/admin/v1/AuthService/VerifyTotp", async ({ request }) => {
+        const body = await request.json() as { challenge: string; code: string };
+        submitted.push(body.challenge === challenge && body.code === (submitted.length ? next : first));
+        return HttpResponse.json({ code: 40104, msg: "invalid_totp_code" }, { status: 401 });
+      }),
+    );
+    renderAdmin("/admin");
+    fireEvent.click(await screen.findByRole("button", { name: "使用企业账号登录" }));
+    const input = await screen.findByLabelText("6 位验证码");
+    const submit = screen.getByRole("button", { name: binding ? "验证并绑定" : "验证并登录" });
+    await vi.waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.change(input, { target: { value: first } });
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(input).toHaveValue("");
+    expect(input).toHaveFocus();
+    expect(submitted).toEqual([true]);
+    fireEvent.click(submit);
+    expect(submitted).toEqual([true]);
+    fireEvent.paste(input, { clipboardData: { getData: () => next + "0" } });
+    expect(input).toHaveValue("");
+    expect(screen.getByRole("alert")).toHaveTextContent("完整");
+    fireEvent.paste(input, { clipboardData: { getData: () => next.slice(0, 3) + " " + next.slice(3) } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(submitted).toEqual([true, true]);
+  });
+
   it("应在企业核验与 TOTP 登录后恢复请求的后台深链接", async () => {
     const session = {
       sessionId: "sid-workbench",
