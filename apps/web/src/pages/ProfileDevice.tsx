@@ -8,11 +8,9 @@ import { useRateLimit } from "../auth/ratelimit";
 import { useSession } from "../auth/session";
 import { rememberTotpReplacementIntent } from "../auth/totpReplacement";
 import { Button } from "../components/Button";
-import { Field } from "../components/Field";
 import { PageHeader } from "../components/PageHeader";
 import { QrCode } from "../components/QrCode";
 import { RateLimitAlert } from "../components/RateLimitNotice";
-import { isValidTotpCode, normalizeTotpInput } from "../lib/totp";
 import type { BeginTotpReplacementResponse } from "../generated";
 import { ProfileEmail } from "./ProfileEmail";
 import "./profile-device.css";
@@ -34,7 +32,7 @@ export function ProfileDevice() {
   const [challenge, setChallenge] = useState(replacementChallenge);
   const [enrollment, setEnrollment] = useState<BeginTotpReplacementResponse | null>(null);
   const [manual, setManual] = useState(false);
-  const [code, setCode] = useState("");
+  const [scanned, setScanned] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const { blocked } = useRateLimit();
@@ -53,7 +51,7 @@ export function ProfileDevice() {
   function reset() {
     setChallenge(null);
     setEnrollment(null);
-    setCode("");
+    setScanned(false);
     setManual(false);
   }
 
@@ -100,26 +98,22 @@ export function ProfileDevice() {
 
   function verify(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!isValidTotpCode(code)) {
-      setError("请输入 6 位动态验证码。");
-      return;
-    }
+    if (busy || blocked || (enrollment && !scanned)) return;
     void run(async () => {
       if (enrollment) {
-        await api.confirmTotpReplacement(enrollment.ticket, code);
+        await api.confirmTotpReplacement(enrollment.ticket);
         reset();
         setNotice("登录验证器已更换，原设备的动态码已失效。");
       } else if (challenge) {
-        const next = await api.beginTotpReplacement(challenge, code);
-        setCode("");
+        const next = await api.beginTotpReplacement(challenge);
+        setScanned(false);
         setChallenge(null);
         setEnrollment(next);
       }
-    }, "验证失败，请重试。");
+    }, "更换失败，请重试。");
   }
 
   const editing = Boolean(challenge || enrollment);
-  const label = enrollment ? "新验证器的动态码" : "原验证器的动态码";
 
   return (
     <section className="card profile-device" aria-labelledby="profile-device-title">
@@ -142,7 +136,7 @@ export function ProfileDevice() {
           <form className="profile-device__form" onSubmit={verify}>
             {enrollment ? (
               <div className="profile-device__enrollment">
-                <p>使用新设备的验证器 App 扫描二维码，输入该设备生成的动态码。</p>
+                <p>请在新设备上扫描二维码并保存。确认后原设备立即失效，下次登录请使用新设备。</p>
                 <QrCode value={enrollment.otpauthUri} alt="新验证器绑定二维码" />
                 <Button variant="ghost" onClick={() => setManual(!manual)}>
                   {manual ? "隐藏手动密钥" : "无法扫码？展开手动密钥"}
@@ -150,23 +144,18 @@ export function ProfileDevice() {
                 {manual && <code aria-label="手动绑定密钥">{enrollment.secret}</code>}
               </div>
             ) : (
-              <p>企业身份已核验。输入原验证器的动态码继续。</p>
+              <p>企业身份已核验。请准备好新设备上的验证器。</p>
             )}
-            <Field label={label} htmlFor="profile-device-code" required>
-              <input
-                className="input"
-                id="profile-device-code"
-                autoComplete="one-time-code"
-                inputMode="numeric"
-                maxLength={6}
-                value={code}
-                disabled={busy}
-                onChange={(event) => setCode(normalizeTotpInput(event.target.value))}
-              />
-            </Field>
+            {enrollment && (
+              <label>
+                <input type="checkbox" checked={scanned} disabled={busy}
+                  onChange={(event) => setScanned(event.target.checked)} />
+                我已在新设备上保存登录验证器
+              </label>
+            )}
             <div className="profile-device__actions">
-              <Button type="submit" loading={busy} disabled={blocked}>
-                {enrollment ? "确认更换" : "验证原设备"}
+              <Button type="submit" loading={busy} disabled={blocked || (!!enrollment && !scanned)}>
+                {enrollment ? "确认更换" : "显示绑定二维码"}
               </Button>
               <Button variant="secondary" disabled={busy} onClick={() => { reset(); setError(""); }}>
                 取消

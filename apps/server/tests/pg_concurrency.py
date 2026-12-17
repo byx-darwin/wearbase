@@ -24,7 +24,7 @@ then the HTTP/PB parity scenarios against the same candidate binary:
   the protobuf entry points, checking the full diff (40901), the absence of
   confirmation details (40902/50301), and that business data, revisions, and
   pending confirmations were not changed by the failed write;
-* console-managed OSS and COS writes bound to TOTP grants across transports,
+* console-managed OSS and COS writes without extra TOTP across transports,
   encrypted PostgreSQL persistence, and mock cloud operations after restart.
 
 Environment:
@@ -1500,8 +1500,7 @@ class PgAcceptanceTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         process, address = start_server(self.database, directory.name, **overrides)
         self.addCleanup(self.stop_quota_process, process)
-        headers, secret = self._bind_step_up_admin(address)
-        instant = time.time()
+        headers, _, _ = self._bind_admin(address)
         json_base = "/api/admin/v1/"
         pb_base = "/pb/admin/v1/"
         set_config = "StorageService/SetProviderConfig"
@@ -1559,36 +1558,11 @@ class PgAcceptanceTest(unittest.TestCase):
             draft = {"provider": provider, "credentialRef": "console-managed", "expectedRevision": "0",
                      "storageConnection": {**metadata[provider], "credentials": credentials}}
 
-            rejected = rpc(set_config, draft, auth=headers, status=403)
-            self.assertEqual(rejected["code"], 40303)
-
             if provider == "OSS":
-                code = totp_code(secret, instant)
-                verified = rpc("SecurityService/VerifyStepUp", {"integrationConfig": draft, "code": code}, auth=headers)
-                grant = verified["data"]["stepUpToken"]
-            else:
-                # Enrolment consumed the previous step and OSS consumed the current step.
-                code = totp_code(secret, instant + 30)
-                verified = pb_rpc("SecurityService/VerifyStepUp", message([
-                    tag_bytes(1, code.encode()),
-                    tag_bytes(4, pb_managed_storage_draft(draft, wire_provider, 4)),
-                ]), auth=headers)
-                grant = first_str(verified, 1)
-            self.assertTrue(grant)
-
-            altered_key = secrets.token_hex(24)
-            credential_values[provider].append(altered_key.encode())
-            altered = {**draft, "stepUpToken": grant, "storageConnection": {
-                **draft["storageConnection"], "credentials": {**credentials, "secretAccessKey": altered_key},
-            }}
-            rejected = rpc(set_config, altered, auth=headers, status=403)
-            self.assertEqual(rejected["code"], 40303)
-
-            if provider == "OSS":
-                payload = pb_managed_storage_draft(draft, wire_provider, 5) + tag_bytes(4, grant.encode())
+                payload = pb_managed_storage_draft(draft, wire_provider, 5)
                 assert_pb_config(pb_rpc(set_config, payload, auth=headers), provider, wire_provider)
             else:
-                saved = rpc(set_config, {**draft, "stepUpToken": grant}, auth=headers)
+                saved = rpc(set_config, draft, auth=headers)
                 assert_json_config(saved["data"], provider)
 
             sealed = fetch(self.database.dsn, "SELECT managed_storage_ciphertext "
@@ -1643,15 +1617,9 @@ class PgAcceptanceTest(unittest.TestCase):
 
         run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true WHERE operation = 'SET_OSS_CONFIG';")
         oss = {"provider": "OSS", "credentialRef": "fixture", "expectedRevision": "0"}
-        rpc("StorageService/SetProviderConfig", oss, 403)
-        headers, secret = self._bind_step_up_admin(address)
-        response, raw = http_request("POST", "/api/admin/v1/SecurityService/VerifyStepUp", {
-            "integrationConfig": oss, "code": totp_code(secret, time.time()),
-        }, headers, address=address)
-        self.assertEqual(response.status, 200, raw)
-        token = envelope(raw)["data"]["stepUpToken"]
+        headers, _, _ = self._bind_admin(address)
         response, raw = pb_request("/pb/admin/v1/StorageService/SetProviderConfig", message([
-            tag_varint(1, 1), tag_bytes(2, b"fixture"), tag_bytes(4, token.encode()),
+            tag_varint(1, 1), tag_bytes(2, b"fixture"),
         ]), headers, address=address)
         self.assertEqual(response.status, 200, raw)
         self.assertEqual(first_varint(parse(raw), 3), 1)
@@ -1844,37 +1812,30 @@ class PgAcceptanceTest(unittest.TestCase):
         return incident_id, digest
 
     def test_should_diagnose_rejected_totp_without_disclosing_credentials(self):
-        incident, digest = self._seed_incidents()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         process, address = start_server(self.database, directory.name, LOG_FORMAT="json",
                                         LOG_CHANNEL="stderr", RUST_LOG="warn", APP_LOG_BOUNDED_FILE="true")
         self.addCleanup(self.stop_quota_process, process)
-        headers, secret = self._bind_step_up_admin(address)
+        headers, secret, current = self._bind_admin(address)
         expected = {}
-
-        def review(item, code, reason=None):
-            response, raw = http_request("POST", "/api/admin/v1/AuditService/ReviewIncident", {
-                "id": item, "expectedRevision": "3", "decision": "reject",
-                "patchSha256": digest, "code": code, "reviewNote": "private-note-canary",
-            }, headers, address=address)
-            self.assertEqual(response.status, 401 if reason else 200)
-            if reason:
-                self.assertEqual(envelope(raw), {"code": 40104, "msg": "invalid_totp_code"})
-                request_id = response.getheader("X-Request-Id")
-                self.assertRegex(request_id, "^[a-f0-9]{32}$")
-                expected[request_id] = reason
-
-        review(incident, "malformed-canary", "malformed")
-        current = totp_code(secret, time.time())
-        review(incident, current)
-        review("b" * 32, current, "already_used")
+        for code, reason in (("malformed-canary", "malformed"), (current, "already_used")):
+            response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"}, address=address)
+            self.assertEqual(response.status, 200)
+            nonce = cookies_of(response)["wb_login_nonce"]
+            response, raw = http_request("POST", "/api/admin/v1/AuthService/CompleteEnterpriseLogin",
+                                         {"code": "admin-code", "state": envelope(raw)["data"]["state"]},
+                                         {"Cookie": f"wb_login_nonce={nonce}"}, address=address)
+            self.assertEqual(response.status, 200)
+            challenge = envelope(raw)["data"]["challenge"]
+            response, raw = http_request("POST", "/api/admin/v1/AuthService/VerifyTotp",
+                                         {"challenge": challenge, "code": code}, address=address)
+            self.assertEqual(response.status, 401)
+            self.assertEqual(envelope(raw), {"code": 40104, "msg": "invalid_totp_code"})
+            request_id = response.getheader("X-Request-Id")
+            self.assertRegex(request_id, "^[a-f0-9]{32}$")
+            expected[request_id] = reason
         self.stop_quota_process(process)
-        for rid in expected:
-            self.assertEqual(fetch(self.database.dsn, f"""
-                SELECT count(*) FROM admin_audit_events WHERE request_id = '{rid}'
-                AND method = 'AUDIT_METHOD_REVIEW_INCIDENT' AND business_code = 40104
-            """), "1")
         directory = Path(directory.name)
         console = [json.loads(line) for line in (directory / "stderr.log").read_text().splitlines()
                    if line.startswith("{")]
@@ -1884,11 +1845,11 @@ class PgAcceptanceTest(unittest.TestCase):
             rows = [row.get("fields", row) for row in sink if row.get("target") == "wearbase::totp"]
             self.assertEqual(len(rows), len(expected))
             for row in rows:
-                self.assertEqual(row["operation"], "incident_review")
+                self.assertEqual(row["operation"], "login")
                 self.assertIn(row["remaining_seconds"], range(1, 31))
                 self.assertEqual(row["reason"], expected[row["request_id"]])
                 self.assertTrue(set(row).isdisjoint({"code", "secret", "user_id", "last_step"}))
-                for private in (secret, "malformed-canary", "private-note-canary", headers["Cookie"]):
+                for private in (secret, "malformed-canary", headers["Cookie"]):
                     self.assertFalse(private in json.dumps(row))
                 self.assertFalse(current in json.dumps({k: v for k, v in row.items()
                                                        if k not in ("timestamp", "request_id")}))
@@ -1896,7 +1857,7 @@ class PgAcceptanceTest(unittest.TestCase):
 
     def test_should_review_only_the_inspected_incident_and_record_audit(self):
         incident_id, digest = self._seed_incidents()
-        headers, secret = self._bind_step_up_admin()
+        headers, _, _ = self._bind_admin()
         base = "/api/admin/v1/AuditService/"
         pb = "/pb/admin/v1/AuditService/"
         response, raw = http_request("POST", base + "ListIncidents", {"status": "diagnosed"}, headers)
@@ -1915,21 +1876,20 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.getheader("Cache-Control"), "no-store")
         self.assertEqual(first_str(parse(raw), 5), digest)
         self.assertEqual(first_varint(parse(first_bytes(parse(raw), 1)), 10), 3)
-        code = totp_code(secret, time.time())
         request = {"id": incident_id, "expectedRevision": "3", "decision": "approve",
-                   "patchSha256": digest, "code": code, "reviewNote": "reviewed"}
+                   "patchSha256": digest, "reviewNote": "reviewed"}
         review = base + "ReviewIncident"
         self.assertEqual(http_request("POST", review, request, {**headers, "X-CSRF-Token": ""})[0].status, 401)
         self.assertEqual(http_request("POST", review, {**request, "expectedRevision": "2"}, headers)[0].status, 409)
         self.assertEqual(http_request("POST", review, {**request, "patchSha256": "0" * 64}, headers)[0].status, 409)
         self.assertEqual(http_request("POST", review, {**request, "decision": ""}, headers)[0].status, 400)
-        # A legacy proposal without an exact deployment match cannot consume the approval code.
+        # A legacy proposal without an exact deployment match cannot be approved.
         response, raw = http_request("POST", review, request, headers)
         self.assertEqual((response.status, envelope(raw)["code"]), (409, 40902))
         denied = [response.getheader("X-Request-Id")]
         run_psql(self.database.dsn, f"UPDATE wearbase_incidents SET version = repeat('d', 40) WHERE id = '{incident_id}'")
         payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
-                           tag_bytes(4, b"approve"), tag_bytes(6, code.encode())])
+                           tag_bytes(4, b"approve")])
         response, raw = pb_request(pb + "ReviewIncident", payload, headers)
         self.assertEqual((response.status, pb_business(raw)["code"]), (409, 40902))
         denied.append(response.getheader("X-Request-Id"))
@@ -1960,13 +1920,14 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(fetch(self.database.dsn, f"""
             SELECT revision, status FROM wearbase_incident_notifications WHERE id = '{incident_id}'
         """), "4|approved")
-        _, raw = http_request("POST", review, {**request, "id": "b" * 32}, headers)
-        self.assertEqual(envelope(raw)["code"], 40104)
+        # A stale browser may still include the retired field. It is ignored.
+        _, raw = http_request("POST", review, {**request, "id": "b" * 32, "code": "unused"}, headers)
+        self.assertEqual(envelope(raw)["code"], 200)
 
     def test_should_enforce_incident_rpc_scope_and_serialize_opposing_reviews(self):
         incident_id, digest = self._seed_incidents()
         run_psql(self.database.dsn, "UPDATE wearbase_incidents SET version = base_commit WHERE status = 'awaiting_review'")
-        headers, secret = self._bind_step_up_admin()
+        headers, _, _ = self._bind_admin()
         base = "/api/admin/v1/AuditService/"
         run_psql(self.database.dsn, """
             UPDATE user_roles SET role_id = 'viewer' WHERE user_id = 'admin';
@@ -1978,11 +1939,10 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(http_request("POST", base + "GetIncident", {"id": incident_id}, headers)[0].status, 403)
         self.assertEqual(pb_request("/pb/admin/v1/AuditService/ReviewIncident", b"", headers)[0].status, 403)
         run_psql(self.database.dsn, "UPDATE roles SET allowed_rpcs = NULL WHERE id = 'viewer'")
-        code = totp_code(secret, time.time())
         request = {"id": incident_id, "expectedRevision": "3", "decision": "approve",
-                   "patchSha256": digest, "code": code}
+                   "patchSha256": digest}
         payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
-                           tag_bytes(4, b"reject"), tag_bytes(6, code.encode())])
+                           tag_bytes(4, b"reject")])
         with ThreadPoolExecutor(max_workers=2) as pool:
             approval = pool.submit(http_request, "POST", base + "ReviewIncident", request, headers)
             rejection = pool.submit(pb_request, "/pb/admin/v1/AuditService/ReviewIncident", payload, headers)
@@ -1997,10 +1957,10 @@ class PgAcceptanceTest(unittest.TestCase):
     def test_should_reject_incident_via_pb_only_after_authorization_and_atomic_audit(self):
         incident_id, digest = self._seed_incidents()
         notifications = f"SELECT revision, status FROM wearbase_incident_notifications WHERE id = '{incident_id}'"
-        headers, secret = self._bind_step_up_admin()
+        headers, _, _ = self._bind_admin()
         review = "/pb/admin/v1/AuditService/ReviewIncident"
         payload = message([tag_bytes(1, incident_id.encode()), tag_varint(2, 3), tag_bytes(3, digest.encode()),
-                           tag_bytes(4, b"reject"), tag_bytes(6, totp_code(secret, time.time()).encode())])
+                           tag_bytes(4, b"reject")])
         run_psql(self.database.dsn, "DELETE FROM role_permissions WHERE permission_code = 'role:permission:write'")
         self.assertEqual(pb_request(review, payload, headers)[0].status, 403)
         run_psql(self.database.dsn, """
@@ -2229,7 +2189,7 @@ class PgAcceptanceTest(unittest.TestCase):
             process.kill()
             process.wait()
 
-    def _bind_step_up_admin(self, address=None):
+    def _bind_admin(self, address=None):
         response, raw = http_request("POST", "/api/admin/v1/AuthService/StartLogin", {"purpose": "LOGIN"}, address=address)
         self.assertEqual(response.status, 200)
         nonce = cookies_of(response)["wb_login_nonce"]
@@ -2241,16 +2201,15 @@ class PgAcceptanceTest(unittest.TestCase):
         response, raw = http_request("POST", "/api/admin/v1/AuthService/BeginTotpBinding", {"challenge": challenge}, address=address)
         self.assertEqual(response.status, 200)
         secret = envelope(raw)["data"]["secret"]
-        # Enroll with the previous time step so step-up can consume the current
-        # step. Start away from the boundary because the actual server clock runs.
         remaining = 30 - time.time() % 30
         if remaining < 3:
             time.sleep(remaining + 0.1)
+        current = totp_code(secret, time.time())
         response, _ = http_request("POST", "/api/admin/v1/AuthService/VerifyTotp",
-                                   {"challenge": challenge, "code": totp_code(secret, time.time() - 30)}, address=address)
+                                   {"challenge": challenge, "code": current}, address=address)
         self.assertEqual(response.status, 200)
         cookies = cookies_of(response)
-        return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"]}, secret
+        return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"]}, secret, current
 
     def _preview_assignment(self, assignment, headers=None):
         response, raw = assign_role_request(assignment, headers)
@@ -2262,14 +2221,10 @@ class PgAcceptanceTest(unittest.TestCase):
         return fetch(self.database.dsn, "SELECT role_id FROM user_roles WHERE user_id = "
                      f"{sql_literal(user_id)} ORDER BY role_id;")
 
-    def test_should_bind_step_up_to_assignment_and_commit_only_once_across_transports(self):
-        headers, secret = self._bind_step_up_admin()
+    def test_should_confirm_assignment_without_step_up_and_commit_only_once_across_transports(self):
+        headers, _, _ = self._bind_admin()
         operation = {"userId": "uA", "roleId": "admin", "expectedRevision": "1"}
         preview = self._preview_assignment(operation, headers)
-        for pb in (False, True):
-            response, raw = assign_role_request(preview, headers, pb=pb)
-            self.assertEqual(response.status, 403)
-            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40303)
         self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
         self.assertEqual(self._assigned_roles(), "viewer")
 
@@ -2278,76 +2233,48 @@ class PgAcceptanceTest(unittest.TestCase):
             response, raw = verify_step_up_request(operation, "000000", invalid_csrf, pb=pb)
             self.assertEqual(response.status, 401)
             self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40101)
-        response, raw = verify_step_up_request(operation, "invalid", headers)
-        self.assertEqual(response.status, 401)
-        self.assertEqual(envelope(raw)["code"], 40104)
-        self.database.verify_target()
-        run_psql(self.database.dsn, "INSERT INTO admin_confirmations "
-                 "(token, session, method, target, change, revision, expires_at) VALUES "
-                 "('expired-grant-key', 'other-session-key', 'step_up.iam.assign_role', "
-                 "'uA', 'old-change', 1, 0);")
-        code = totp_code(secret, time.time())
-        response, raw = verify_step_up_request(operation, code, headers, pb=True)
-        self.assertEqual(response.status, 200)
-        grant = first_str(parse(raw), 1)
-        self.assertTrue(grant)
-        stored_key = hashlib.sha256(grant.encode()).hexdigest()
-        self.assertEqual(self._confirmation_count(grant), 0)
+            response, raw = verify_step_up_request(operation, "unused", headers, pb=pb)
+            self.assertEqual(response.status, 400)
+            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40001)
+        stored_key = preview["confirmationToken"]
+        mismatch = {**preview, "roleId": "viewer"}
+        response, raw = assign_role_request(mismatch, headers)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(envelope(raw)["code"], 40901)
         self.assertEqual(self._confirmation_count(stored_key), 1)
-        self.assertEqual(self._confirmation_count("expired-grant-key"), 0)
-        response, raw = verify_step_up_request(operation, code, headers)
-        self.assertEqual(response.status, 401)
-        self.assertEqual(envelope(raw)["code"], 40104)
-
-        # Re-preview each alternative in its own session so the step-up grant,
-        # rather than the business preview, is the rejected prerequisite.
-        alternatives = [
-            ({**operation}, None),
-            ({**operation, "userId": "admin"}, headers),
-            ({**operation, "roleId": "viewer"}, headers),
-        ]
-        for alternative, alternative_headers in alternatives:
-            other_preview = self._preview_assignment(alternative, alternative_headers)
-            response, raw = assign_role_request({**other_preview, "stepUpToken": grant}, alternative_headers)
-            self.assertEqual(response.status, 403)
-            self.assertEqual(envelope(raw)["code"], 40303)
-            self.assertEqual(self._confirmation_count(other_preview["confirmationToken"]), 1)
-        self.assertEqual(self._assigned_roles(), "viewer")
-        self.assertEqual(self._assigned_roles("admin"), "admin")
-
-        valid = {**preview, "stepUpToken": grant}
+        valid = preview
         with ThreadPoolExecutor(max_workers=2) as workers:
             results = list(workers.map(lambda pb: assign_role_request(valid, headers, pb=pb), (False, True)))
         self.assertEqual(sorted(response.status for response, _ in results), [200, 409])
         self.assertEqual(self._confirmation_count(stored_key), 0)
         self.assertEqual(self._assigned_roles(), "admin\nviewer")
 
-    def test_should_reject_a_verified_assignment_after_permission_revocation(self):
-        headers, secret = self._bind_step_up_admin()
+    def test_should_reject_a_confirmed_assignment_after_permission_revocation(self):
+        headers, _, _ = self._bind_admin()
         operation = {"userId": "uA", "roleId": "admin", "expectedRevision": "1"}
         preview = self._preview_assignment(operation, headers)
-        response, raw = verify_step_up_request(operation, totp_code(secret, time.time()), headers)
-        self.assertEqual(response.status, 200)
-        grant = envelope(raw)["data"]["stepUpToken"]
         self.database.verify_target()
         run_psql(self.database.dsn, "DELETE FROM role_permissions WHERE role_id = 'admin' "
                  "AND permission_code = 'user:role:assign';")
-        response, raw = assign_role_request({**preview, "stepUpToken": grant}, headers, pb=True)
+        response, raw = assign_role_request(preview, headers, pb=True)
         self.assertEqual(response.status, 403)
         self.assertEqual(pb_business(raw)["code"], 40302)
         self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
         self.assertEqual(self._assigned_roles(), "viewer")
 
-    def test_should_persist_policy_and_protect_the_exact_role_permission_change(self):
+    def test_should_ignore_legacy_step_up_and_protect_the_exact_role_permission_change(self):
         seed(self.database, protect_role_permissions=True)
-        headers, secret = self._bind_step_up_admin()
+        headers, _, _ = self._bind_admin()
         route = "/api/admin/v1/SecurityService/"
         response, raw = http_request("POST", route + "ListStepUpPolicies", {}, headers)
         self.assertEqual(response.status, 200)
-        self.assertTrue(all(policy["required"] for policy in envelope(raw)["data"]["items"]))
+        self.assertFalse(any(policy["required"] for policy in envelope(raw)["data"]["items"]))
 
         policy_write = "/pb/admin/v1/SecurityService/SetStepUpPolicy"
         policy = message([tag_varint(1, 2), tag_varint(2, 1), tag_varint(3, 45), tag_varint(4, 1)])
+        response, raw = pb_request(policy_write, policy, headers)
+        self.assertEqual(response.status, 400)
+        policy = message([tag_varint(1, 2), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)])
         response, raw = pb_request(policy_write, policy, headers)
         self.assertEqual(response.status, 200, raw)
         self.assertEqual(first_varint(parse(raw), 4), 2)
@@ -2356,7 +2283,7 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(pb_business(raw)["code"], 40902)
         self.assertEqual(fetch(self.database.dsn,
             "SELECT required || ':' || ttl_seconds || ':' || revision "
-            "FROM admin_step_up_policies WHERE operation = 'SET_ROLE_PERMISSIONS';"), "true:45:2")
+            "FROM admin_step_up_policies WHERE operation = 'SET_ROLE_PERMISSIONS';"), "false:45:2")
 
         mutation = "/api/admin/v1/IamService/SetRolePermissions"
         change = {"roleId": "viewer", "permissions": ["role:read", "user:read"], "expectedRevision": "1"}
@@ -2364,25 +2291,17 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.status, 409)
         preview = envelope(raw)["data"]["confirmationToken"]
         confirmed = {**change, "confirmationToken": preview}
-        response, raw = http_request("POST", mutation, confirmed, headers)
-        self.assertEqual(response.status, 403)
-        self.assertEqual(envelope(raw)["code"], 40303)
         self.assertEqual(self._confirmation_count(preview), 1)
 
-        otp = totp_code(secret, time.time())
-        verify = {"code": otp, "setRolePermissions": change}
-        response, raw = http_request("POST", route + "VerifyStepUp", verify, headers)
-        self.assertEqual(response.status, 200)
-        grant = envelope(raw)["data"]["stepUpToken"]
         self.assertEqual(self._role_state(), "1:user:read")
         fields = [tag_bytes(1, b"viewer"),
                   tag_bytes(2, b"user:read"), tag_bytes(2, b"role:read"), tag_varint(3, 1),
-                  tag_bytes(4, preview.encode()), tag_bytes(5, grant.encode())]
+                  tag_bytes(4, preview.encode())]
         response, raw = pb_request("/pb/admin/v1/IamService/SetRolePermissions", message(fields), headers)
         self.assertEqual(response.status, 200, raw)
         self.assertEqual(self._role_state(), "2:role:read,user:read")
         self.assertEqual(self._confirmation_count(preview), 0)
-        response, raw = http_request("POST", mutation, {**confirmed, "stepUpToken": grant}, headers)
+        response, raw = http_request("POST", mutation, confirmed, headers)
         self.assertEqual(response.status, 409)
         self.assertEqual(envelope(raw)["code"], 40902)
         self.assertEqual(self._role_state(), "2:role:read,user:read")
@@ -2395,7 +2314,7 @@ class PgAcceptanceTest(unittest.TestCase):
         response, raw = pb_request("/pb/admin/v1/SecurityService/ListStepUpPolicies", b"", headers)
         self.assertEqual(response.status, 200)
         items = [parse(item) for item in str_fields(parse(raw), 1)]
-        self.assertEqual(first_varint(items[0], 2), 1)
+        self.assertTrue(all(first_varint(item, 2, 0) == 0 for item in items))
         self.assertEqual(first_varint(items[1], 3), 45)
         self.assertEqual(first_varint(items[1], 4), 3)
 

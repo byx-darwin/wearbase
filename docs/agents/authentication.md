@@ -4,7 +4,7 @@
 
 | 调用方 | 默认方案 | 实施边界 |
 | --- | --- | --- |
-| 管理 Web（现行） | 同源 HTTPS、服务端 Session、CSRF、RBAC 和 RPC 授权 | 保留 `wb_session` 的 HttpOnly、SameSite=Lax 和 HTTPS 环境的 Secure。受保护写入校验 Origin 和会话绑定的 `X-CSRF-Token`。敏感操作沿用逐笔验证策略。 |
+| 管理 Web（现行） | 同源 HTTPS、服务端 Session、CSRF、RBAC 和 RPC 授权 | 保留 `wb_session` 的 HttpOnly、SameSite=Lax 和 HTTPS 环境的 Secure。受保护写入校验 Origin 和会话绑定的 `X-CSRF-Token`。验证器动态码仅用于登录。敏感操作保留人工复核和审计，换绑要求同一会话重新核验企业身份。邮箱和短信验证码只验证各自业务目标。 |
 | [本地 Agent](../agent-stream.md)（现行） | WSS、专用机器令牌、TCP 对端白名单 | 只允许只读指标和受控诊断、验证回执。拒绝浏览器会话，禁止直接审批。回执绑定当前连接与事件 ID，重复消息不能改变终态。 |
 | 微信小程序（规划） | 服务端核验微信登录凭证，签发短期 Access Token | 微信应用密钥仅存服务端。设计续期或重新登录流程。小程序用户凭据不能访问员工后台。 |
 | 移动 App（规划） | 短期 Access Token 和 Refresh Token | 区分设备会话，说明刷新、注销、停用和凭据泄露后的撤销行为。 |

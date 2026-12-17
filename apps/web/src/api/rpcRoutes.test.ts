@@ -131,8 +131,8 @@ describe("RPC HTTP method / path / request fields (all 14 interfaces)", () => {
     try {
       await api.startTotpReplacement().catch(() => {});
       await api.verifyTotpReplacementIdentity("state", "enterprise-proof").catch(() => {});
-      await api.beginTotpReplacement("challenge", "012345").catch(() => {});
-      await api.confirmTotpReplacement("ticket", "678901").catch(() => {});
+      await api.beginTotpReplacement("challenge").catch(() => {});
+      await api.confirmTotpReplacement("ticket").catch(() => {});
 
       expect(fetchSpy.mock.calls.map(([url, init]) => [
         url, init?.method, init?.credentials, bodyOf(init),
@@ -140,8 +140,8 @@ describe("RPC HTTP method / path / request fields (all 14 interfaces)", () => {
       ])).toEqual([
         ["/api/admin/v1/AuthService/StartTotpReplacement", "POST", "same-origin", {}, "replacement-test-csrf"],
         ["/api/admin/v1/AuthService/VerifyTotpReplacementIdentity", "POST", "same-origin", { state: "state", code: "enterprise-proof" }, "replacement-test-csrf"],
-        ["/api/admin/v1/AuthService/BeginTotpReplacement", "POST", "same-origin", { challenge: "challenge", code: "012345" }, "replacement-test-csrf"],
-        ["/api/admin/v1/AuthService/ConfirmTotpReplacement", "POST", "same-origin", { ticket: "ticket", code: "678901" }, "replacement-test-csrf"],
+        ["/api/admin/v1/AuthService/BeginTotpReplacement", "POST", "same-origin", { challenge: "challenge" }, "replacement-test-csrf"],
+        ["/api/admin/v1/AuthService/ConfirmTotpReplacement", "POST", "same-origin", { ticket: "ticket" }, "replacement-test-csrf"],
       ]);
     } finally {
       document.cookie = "XSRF-TOKEN=; Max-Age=0";

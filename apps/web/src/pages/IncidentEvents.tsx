@@ -78,13 +78,12 @@ function IncidentDrawer({ id, onClose }: { id: string; onClose: (notice?: Notice
     // Never swap in a new patch underneath the reviewer or retain its source after closing.
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
-  const [code, setCode] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const canReview = hasPermission(session, "audit:read") && hasPermission(session, "role:permission:write")
     && query.data?.incident.status === "awaiting_review";
-  const disabled = busy || blocked || !/^\d{6}$/.test(code);
+  const disabled = busy || blocked || !query.data?.patchSha256;
   function retry() {
     void queryClient.fetchQuery({ queryKey: key, queryFn: () => api.getIncident(id, { manual: true }), retry: false })
       .catch(() => {});
@@ -93,11 +92,10 @@ function IncidentDrawer({ id, onClose }: { id: string; onClose: (notice?: Notice
     if (!canReview || disabled || !query.data?.patchSha256) return;
     setBusy(true);
     setError("");
-    setCode("");
     try {
       await api.reviewIncident({
         id, expectedRevision: query.data.incident.revision, patchSha256: query.data.patchSha256, decision,
-        reviewNote: note.trim() || undefined, code,
+        reviewNote: note.trim() || undefined,
       });
       onClose({ kind: "success", message: decision === "approve" ? "已批准补丁，等待隔离验证。" : "已拒绝补丁。" });
     } catch (err) {
@@ -125,10 +123,6 @@ function IncidentDrawer({ id, onClose }: { id: string; onClose: (notice?: Notice
             <Field label="审批意见" htmlFor="incident-note" hint="可选，最多 256 字，请勿填写凭据。">
               <input id="incident-note" className="input" maxLength={256} disabled={busy}
                 value={note} onChange={(event) => setNote(event.target.value)} />
-            </Field>
-            <Field label="验证码" htmlFor="incident-code" hint="输入登录验证器当前的 6 位验证码。">
-              <input id="incident-code" className="input" type="password" autoComplete="one-time-code"
-                inputMode="numeric" maxLength={6} disabled={busy} value={code} onChange={(event) => setCode(event.target.value)} />
             </Field>
             {error && <Alert kind="error">{error}</Alert>}
             <div className="incident-actions">

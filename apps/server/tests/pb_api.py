@@ -388,11 +388,8 @@ class PbApiTest(unittest.TestCase):
                      "X-CSRF-Token": admin_cookies["XSRF-TOKEN"],
                      "Origin": "https://admin.example.test"},
         )
-        self.assertEqual(response.status, 403, raw)
-        status = parse(raw)
-        self.assertEqual(first_varint(status, 1), 9)
-        business = parse(str_fields(parse(str_fields(status, 3)[0]), 2)[0])
-        self.assertEqual(first_varint(business, 1), 40303)
+        self.assertEqual(response.status, 200, raw)
+        self.assertEqual(first_varint(parse(raw), 1), 2)
         admin_headers = {"Cookie": f"wb_session={admin_cookies['wb_session']}",
                          "X-CSRF-Token": admin_cookies["XSRF-TOKEN"],
                          "Origin": "https://admin.example.test"}
@@ -406,10 +403,6 @@ class PbApiTest(unittest.TestCase):
             "POST", "/pb/admin/v1/SecurityService/SetStepUpPolicy", policy, headers=admin_headers)
         self.assertEqual(response.status, 200, raw)
         self.assertEqual(first_varint(parse(raw), 4), 2)
-        response, raw = self.request(
-            "POST", "/pb/admin/v1/IamService/SetRolePermissions", request, headers=admin_headers)
-        self.assertEqual(response.status, 200, raw)
-        self.assertEqual(first_varint(parse(raw), 1), 2)  # revision
 
         # A stale confirmation against the old revision maps to ABORTED/40902,
         # matching the HTTP/JSON business code.

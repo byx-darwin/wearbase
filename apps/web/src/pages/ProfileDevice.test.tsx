@@ -31,14 +31,14 @@ it("continues a replacement reauthentication without retaining OAuth credentials
         expect(input).toEqual({ state: "test-state", code: "fixture-oauth-proof" });
         return ok({ challenge: "test-replacement-challenge" });
       case "BeginTotpReplacement":
-        expect(input).toEqual({ challenge: "test-replacement-challenge", code: "123456" });
+        expect(input).toEqual({ challenge: "test-replacement-challenge" });
         return ok({
           ticket: "pending-enrollment",
           secret: "NEWDEVICEKEY",
           otpauthUri: "otpauth://totp/WearBase:test?secret=NEWDEVICEKEY",
         });
       case "ConfirmTotpReplacement":
-        expect(input).toEqual({ ticket: "pending-enrollment", code: "654321" });
+        expect(input).toEqual({ ticket: "pending-enrollment" });
         return ok({});
       default:
         throw new Error("unexpected authentication RPC");
@@ -61,15 +61,15 @@ it("continues a replacement reauthentication without retaining OAuth credentials
       </RateLimitProvider>
     </QueryClientProvider>,
   );
-  const oldCode = await screen.findByLabelText(/原验证器的动态码/);
+  await screen.findByText(/企业身份已核验/);
   expect(screen.getByLabelText("当前地址")).toHaveTextContent(/^\/admin\/profilenull$/);
   expect(window.sessionStorage.length).toBe(0);
-  fireEvent.change(oldCode, { target: { value: "123456" } });
-  fireEvent.click(screen.getByRole("button", { name: "验证原设备" }));
-
-  const newCode = await screen.findByLabelText(/新验证器的动态码/);
-  expect(newCode).toHaveValue("");
-  fireEvent.change(newCode, { target: { value: "654321" } });
+  expect(screen.queryByLabelText(/动态码/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "显示绑定二维码" }));
+  const scanned = await screen.findByRole("checkbox", { name: /已在新设备/ });
+  expect(screen.queryByLabelText(/动态码/)).toBeNull();
+  expect(screen.getByRole("button", { name: "确认更换" })).toBeDisabled();
+  fireEvent.click(scanned);
   fireEvent.click(screen.getByRole("button", { name: "确认更换" }));
   expect(await screen.findByRole("status")).toHaveTextContent("原设备的动态码已失效");
   expect(calls).toEqual(["VerifyTotpReplacementIdentity", "BeginTotpReplacement", "ConfirmTotpReplacement"]);

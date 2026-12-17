@@ -10,12 +10,9 @@ use std::{
     sync::LazyLock,
 };
 
-use prost::Message;
 use regex::Regex;
-use secrecy::zeroize::Zeroizing;
-use sha2::{Digest, Sha256};
 
-use super::{ApiError, BusinessCode, FieldError, Permission, step_up::StepUpAction};
+use super::{ApiError, BusinessCode, FieldError, Permission};
 use crate::proto::admin::v1::{
     IntegrationProvider, IntegrationTemplate, NotificationPreview, SmtpConnectionInput,
     StorageConnectionInput,
@@ -80,28 +77,13 @@ impl IntegrationProvider {
     pub(crate) fn is_domestic_sms(self) -> bool {
         matches!(self, Self::AliyunSms | Self::TencentSms)
     }
-
-    pub(crate) fn step_up(self) -> Option<StepUpAction> {
-        match self {
-            Self::Oss => Some(StepUpAction::SetOssConfig),
-            Self::Cos => Some(StepUpAction::SetCosConfig),
-            Self::AwsSms => Some(StepUpAction::SetAwsSmsConfig),
-            Self::AmazonSes => Some(StepUpAction::SetAmazonSesConfig),
-            Self::AliyunSms => Some(StepUpAction::SetAliyunSmsConfig),
-            Self::TencentSms => Some(StepUpAction::SetTencentSmsConfig),
-            Self::Smtp => Some(StepUpAction::SetSmtpConfig),
-            Self::Unspecified => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IntegrationChange<'a> {
     pub(crate) provider: IntegrationProvider,
-    pub(crate) action: StepUpAction,
     pub(crate) credential_ref: &'a str,
     pub(crate) revision: i64,
-    pub(crate) connection_digest: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -133,16 +115,10 @@ impl<'a> ManagedConnection<'a> {
 
 impl<'a> IntegrationChange<'a> {
     pub(crate) fn new(
-        raw: i32,
+        provider: IntegrationProvider,
         credential_ref: &'a str,
         revision: i64,
-        connection: Option<ManagedConnection<'_>>,
     ) -> Result<Self, ApiError> {
-        let provider =
-            IntegrationProvider::try_from(raw).map_err(|_| invalid("provider", "invalid"))?;
-        let action = provider
-            .step_up()
-            .ok_or_else(|| invalid("provider", "invalid"))?;
         if !is_identifier(credential_ref, 48) {
             return Err(invalid("credentialRef", "invalid"));
         }
@@ -151,16 +127,8 @@ impl<'a> IntegrationChange<'a> {
         }
         Ok(Self {
             provider,
-            action,
             credential_ref,
             revision,
-            connection_digest: connection.map(|input| {
-                let encoded = Zeroizing::new(match input {
-                    ManagedConnection::Storage(input) => input.encode_to_vec(),
-                    ManagedConnection::Smtp(input) => input.encode_to_vec(),
-                });
-                Sha256::digest(encoded.as_slice()).into()
-            }),
         })
     }
 

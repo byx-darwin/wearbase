@@ -25,6 +25,7 @@ service IamService {
 }
 
 service SecurityService {
+  // Retired. Returns step_up_disabled. Policies can no longer be enabled.
   rpc VerifyStepUp(VerifyStepUpRequest) returns (VerifyStepUpResponse);
   rpc ListStepUpPolicies(ListStepUpPoliciesRequest) returns (ListStepUpPoliciesResponse);
   rpc SetStepUpPolicy(SetStepUpPolicyRequest) returns (StepUpPolicyItem);
@@ -304,6 +305,7 @@ message ReviewIncidentRequest {
   // Explicit "approve" or "reject", never default a missing decision.
   string decision = 4;
   optional string review_note = 5;
+  // Legacy field. Decisions are authorized by the admin session.
   string code = 6;
 }
 

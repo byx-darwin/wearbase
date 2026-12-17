@@ -45,24 +45,16 @@ import type {
   ReviewRequest,
   ReviewResponse,
   SetRolePermissionsRequest,
-  RoleGrantScope,
-  RoleRpcScope,
   Role,
   SetRolePermissionsResponse,
   StartLoginRequest,
   StartLoginResponse,
-  ListStepUpPoliciesResponse,
   GetRateLimitRuleRequest,
   ListRateLimitRulesResponse,
   RateLimitDefaultItem,
   RateLimitRuleItem,
   SetDefaultRateLimitRuleRequest,
   SetRateLimitRuleRequest,
-  SetStepUpPolicyRequest,
-  StepUpOperation,
-  StepUpPolicyItem,
-  VerifyStepUpRequest,
-  VerifyStepUpResponse,
   VerifyTotpRequest,
   VerifyTotpResponse,
 } from "./types";
@@ -122,18 +114,6 @@ function isAuditEvent(value: unknown): boolean {
     ((outcome === "AUDIT_OUTCOME_SUCCEEDED" && businessCode === 200) ||
       (outcome === "AUDIT_OUTCOME_REJECTED" && typeof businessCode === "number" &&
         Number.isInteger(businessCode) && businessCode >= 40000));
-}
-
-const stepUpOperations = [
-  "ASSIGN_ROLE", "SET_ROLE_PERMISSIONS", "SET_OSS_CONFIG", "SET_COS_CONFIG", "SET_AWS_SMS_CONFIG",
-  "SET_AMAZON_SES_CONFIG", "SET_ALIYUN_SMS_CONFIG", "SET_TENCENT_SMS_CONFIG", "SET_SMTP_CONFIG",
-] as const satisfies readonly StepUpOperation[];
-
-function isStepUpPolicy(value: unknown): value is StepUpPolicyItem {
-  return isObject(value) && stepUpOperations.some((operation) => value.operation === operation) &&
-    typeof value.required === "boolean" && typeof value.ttlSeconds === "number" &&
-    Number.isInteger(value.ttlSeconds) && value.ttlSeconds >= 30 && value.ttlSeconds <= 600 &&
-    typeof value.revision === "string" && /^[1-9]\d{0,18}$/.test(value.revision);
 }
 
 function isRateLimitRule(value: unknown): value is RateLimitRuleItem {
@@ -455,8 +435,8 @@ export const api = {
     });
   },
 
-  beginTotpReplacement(challenge: string, code: string): Promise<BeginTotpReplacementResponse> {
-    const body: BeginTotpReplacementRequest = { challenge, code };
+  beginTotpReplacement(challenge: string): Promise<BeginTotpReplacementResponse> {
+    const body: Omit<BeginTotpReplacementRequest, "code"> = { challenge };
     return request<BeginTotpReplacementResponse>("/AuthService/BeginTotpReplacement", {
       body,
       manual: true,
@@ -470,8 +450,8 @@ export const api = {
     });
   },
 
-  confirmTotpReplacement(ticket: string, code: string): Promise<ConfirmTotpReplacementResponse> {
-    const body: ConfirmTotpReplacementRequest = { ticket, code };
+  confirmTotpReplacement(ticket: string): Promise<ConfirmTotpReplacementResponse> {
+    const body: Omit<ConfirmTotpReplacementRequest, "code"> = { ticket };
     return request<ConfirmTotpReplacementResponse>("/AuthService/ConfirmTotpReplacement", {
       body,
       manual: true,
@@ -686,7 +666,7 @@ export const api = {
     });
   },
 
-  reviewIncident(body: ReviewIncidentRequest): Promise<IncidentSummary> {
+  reviewIncident(body: Omit<ReviewIncidentRequest, "code">): Promise<IncidentSummary> {
     return request<IncidentSummary>("/AuditService/ReviewIncident", {
       body, manual: true,
       validate(data) {
@@ -751,55 +731,6 @@ export const api = {
       validate(data) {
         if (!isDefaultRateLimitRule(data) || data.revision === "0" || data.revision === params.expectedRevision
           || data.maxRequests !== params.maxRequests || data.windowSeconds !== params.windowSeconds) {
-          throw invalidResponse();
-        }
-      },
-    });
-  },
-
-  listStepUpPolicies(options: ManualOptions = {}): Promise<ListStepUpPoliciesResponse> {
-    return request<ListStepUpPoliciesResponse>("/SecurityService/ListStepUpPolicies", {
-      body: {},
-      manual: options.manual === true,
-      validate: (data) => {
-        if (!isObject(data) || !Array.isArray(data.items) || data.items.length > stepUpOperations.length ||
-            !data.items.every(isStepUpPolicy)) {
-          throw invalidResponse();
-        }
-        const actual = new Set(data.items.map((item) => item.operation));
-        if (actual.size !== data.items.length || !actual.has("ASSIGN_ROLE") || !actual.has("SET_ROLE_PERMISSIONS")) {
-          throw invalidResponse();
-        }
-      },
-    });
-  },
-
-  setStepUpPolicy(params: SetStepUpPolicyRequest): Promise<StepUpPolicyItem> {
-    return request<StepUpPolicyItem>("/SecurityService/SetStepUpPolicy", {
-      body: params,
-      manual: true,
-      validate: (data) => {
-        if (!isStepUpPolicy(data) || data.operation !== params.operation) {
-          throw invalidResponse();
-        }
-      },
-    });
-  },
-
-  verifyStepUp(params: { code: string } & (
-    { assignRole: NonNullable<VerifyStepUpRequest["assignRole"]>; setRolePermissions?: never; integrationConfig?: never } |
-    { setRolePermissions: Omit<NonNullable<VerifyStepUpRequest["setRolePermissions"]>, "grantScope" | "rpcScope"> & {
-      grantScope?: RoleGrantScope; rpcScope?: RoleRpcScope
-    }; assignRole?: never; integrationConfig?: never } |
-    { integrationConfig: NonNullable<VerifyStepUpRequest["integrationConfig"]>; assignRole?: never; setRolePermissions?: never }
-  )): Promise<VerifyStepUpResponse> {
-    return request<VerifyStepUpResponse>("/SecurityService/VerifyStepUp", {
-      body: params,
-      manual: true,
-      validate: (data) => {
-        if (!isObject(data) || typeof data.stepUpToken !== "string" ||
-            !/^[\da-f]{32}$/.test(data.stepUpToken) || typeof data.expiresAt !== "string" ||
-            !Number.isFinite(Date.parse(data.expiresAt))) {
           throw invalidResponse();
         }
       },

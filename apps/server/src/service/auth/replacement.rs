@@ -108,7 +108,7 @@ pub(crate) async fn confirm(
     let ticket = ReplacementTicket::open(&request.ticket, &session, now)?;
     state
         .store
-        .confirm_totp_replacement(&session, &ticket, &request.code, now, event)
+        .confirm_totp_replacement(&session, &ticket, now, event)
         .await?;
     Ok(v1::ConfirmTotpReplacementResponse {})
 }

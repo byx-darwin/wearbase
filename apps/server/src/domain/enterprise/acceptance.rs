@@ -598,7 +598,7 @@ async fn test_rotate_employee_authenticator(
     )
     .await?;
     let request = json!({
-        "challenge":reauth.challenge,"code":current_totp(employee.secret.expose_secret(), browser)?
+        "challenge":reauth.challenge
     });
     rejected(
         browser
@@ -618,7 +618,7 @@ async fn test_rotate_employee_authenticator(
     let new_secret = SecretString::from(string_field(&pending, "secret")?);
     let request = v1::ConfirmTotpReplacementRequest {
         ticket: string_field(&pending, "ticket")?,
-        code: current_totp(new_secret.expose_secret(), browser)?,
+        ..Default::default()
     };
     let (first, second) = tokio::join!(
         browser.pb_with_csrf(CONFIRM, request.clone(), &employee.cookie, &employee.csrf),

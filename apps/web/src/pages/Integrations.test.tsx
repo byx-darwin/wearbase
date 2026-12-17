@@ -110,33 +110,29 @@ describe("Integration operations", () => {
     expect(screen.queryByText("保存配置")).not.toBeInTheDocument();
   });
 
-  it("submits the exact provider config shown for verification", async () => {
+  it("submits the exact provider config shown for confirmation", async () => {
     const fetch = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(json({ provider: "OSS", credentialRefs: ["test-oss"] }))
-      .mockResolvedValueOnce(Response.json({ code: 40303, msg: "step_up_required" }, { status: 403 }))
-      .mockResolvedValueOnce(json({ stepUpToken: "a".repeat(32), expiresAt: "2030-01-01T00:00:00Z" }))
       .mockResolvedValueOnce(json({ provider: "OSS", credentialRefs: ["test-oss"], credentialRef: "test-oss", revision: "1" }));
     open("storage", ["storage:configure"]);
     fireEvent.change(await screen.findByLabelText("凭据引用"), { target: { value: "test-oss" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("test-oss")).toBeInTheDocument();
-    fireEvent.change(within(dialog).getByRole("textbox", { name: "6 位验证码" }), { target: { value: "012345" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "验证并保存" }));
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认保存" }));
     await screen.findByText("配置已保存。");
     const change = { provider: "OSS", credentialRef: "test-oss", expectedRevision: "0" };
-    expect(fetch).toHaveBeenNthCalledWith(3, "/api/admin/v1/SecurityService/VerifyStepUp", expect.objectContaining({
-      body: JSON.stringify({ code: "012345", integrationConfig: change }),
-    }));
-    expect(fetch).toHaveBeenNthCalledWith(4, "/api/admin/v1/StorageService/SetProviderConfig", expect.objectContaining({
-      body: JSON.stringify({ ...change, stepUpToken: "a".repeat(32) }),
+    expect(fetch).toHaveBeenNthCalledWith(2, "/api/admin/v1/StorageService/SetProviderConfig", expect.objectContaining({
+      body: JSON.stringify(change),
     }));
   });
 
   it.each([
     ["OSS", "cn-shenzhen"],
     ["COS", "ap-guangzhou"],
-  ])("saves console-managed %s and binds the same draft to verification", async (provider, region) => {
+  ])("saves console-managed %s once after reviewing the draft", async (provider, region) => {
     const target = {
       region, bucket: provider === "COS" ? "fixture-bucket-1250000000" : "fixture-bucket", objectPrefix: "health/",
     };
@@ -145,14 +141,7 @@ describe("Integration operations", () => {
       if (String(url).endsWith("/GetProviderConfig")) {
         return json({ provider: body.provider, managedStorageAllowed: true });
       }
-      if (String(url).endsWith("/VerifyStepUp")) {
-        return body.code === "123456"
-          ? json({ stepUpToken: "b".repeat(32), expiresAt: "2030-01-01T00:00:00Z" })
-          : Response.json({ code: 40104, msg: "invalid_totp_code" }, { status: 401 });
-      }
-      return body.stepUpToken
-        ? json({ provider, credentialRef: "console-managed", revision: "1", managedStorageAllowed: true, managedStorage: target })
-        : Response.json({ code: 40303, msg: "step_up_required" }, { status: 403 });
+      return json({ provider, credentialRef: "console-managed", revision: "1", managedStorageAllowed: true, managedStorage: target });
     });
     open("storage", ["storage:configure"]);
     fireEvent.change(await screen.findByLabelText("存储提供方"), { target: { value: provider } });
@@ -185,13 +174,8 @@ describe("Integration operations", () => {
     expect(accessKey).toHaveValue("");
     expect(secretKey).toHaveValue("");
     expect(token).toHaveValue("");
-    const code = within(dialog).getByRole("textbox", { name: "6 位验证码" });
-    const verify = within(dialog).getByRole("button", { name: "验证并保存" });
-    fireEvent.change(code, { target: { value: "012345" } });
-    fireEvent.click(verify);
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("验证码不正确或已过期");
-    fireEvent.change(code, { target: { value: "123456" } });
-    fireEvent.click(verify);
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认保存" }));
 
     await screen.findByText("配置已保存。");
     expect(screen.getByLabelText(/^Access Key ID/)).toHaveValue("");
@@ -205,9 +189,6 @@ describe("Integration operations", () => {
     };
     expect(writes.map(([, init]) => JSON.parse(init?.body as string))).toEqual([
       change,
-      { code: "012345", integrationConfig: change },
-      { code: "123456", integrationConfig: change },
-      { ...change, stepUpToken: "b".repeat(32) },
     ]);
   });
 
@@ -221,28 +202,23 @@ describe("Integration operations", () => {
       if (String(url).endsWith("/GetProviderConfig")) {
         return json(body.provider === "OSS" ? current : { provider: "COS", managedStorageAllowed: true });
       }
-      return Response.json({ code: 40303, msg: "step_up_required" }, { status: 403 });
+      throw new Error("cancelled drafts must not be sent");
     });
     open("storage", ["storage:configure"]);
 
     fireEvent.change(await screen.findByRole("textbox", { name: "存储桶" }), { target: { value: "new-bucket" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     let dialog = await screen.findByRole("dialog");
-    const [, init] = fetch.mock.calls[1]!;
-    expect(JSON.parse(init?.body as string)).toEqual({
-      provider: "OSS", credentialRef: "console-managed", expectedRevision: "1",
-      storageConnection: { region: "cn-shenzhen", bucket: "new-bucket", objectPrefix: "tests/" },
-    });
+    expect(dialog).toHaveTextContent("new-bucket");
+    expect(fetch).toHaveBeenCalledTimes(1);
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
 
     fireEvent.change(screen.getByLabelText(/^Access Key ID/), { target: { value: "replacement-id" } });
     fireEvent.change(screen.getByLabelText(/^Secret Access Key/), { target: { value: "replacement-secret" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     dialog = await screen.findByRole("dialog");
-    const [, rotation] = fetch.mock.calls[2]!;
-    expect(JSON.parse(rotation?.body as string).storageConnection.credentials).toEqual({
-      accessKeyId: "replacement-id", secretAccessKey: "replacement-secret",
-    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(dialog).not.toHaveTextContent("replacement-secret");
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(screen.getByLabelText(/^Access Key ID/)).toHaveValue("");
     expect(screen.getByLabelText(/^Secret Access Key/)).toHaveValue("");
@@ -268,6 +244,7 @@ describe("Integration operations", () => {
     open("storage", ["storage:configure"]);
     fireEvent.change(await screen.findByRole("textbox", { name: "存储桶" }), { target: { value: "invalid-bucket" } });
     fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认保存" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
   });
 
@@ -458,18 +435,14 @@ describe("Integration operations", () => {
     expect(await screen.findByText(label)).toBeInTheDocument();
   });
 
-  it("binds the deployment SMTP credential reference to TOTP verification", async () => {
+  it("binds the deployment SMTP credential reference to confirmation", async () => {
     const change = { provider: "SMTP", credentialRef: "test-smtp", expectedRevision: "0" };
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       const body = JSON.parse(init?.body as string);
       if (String(url).endsWith("/GetChannelConfig")) {
         return json({ provider: body.provider, credentialRefs: ["test-smtp"] });
       }
-      if (String(url).endsWith("/VerifyStepUp")) {
-        return json({ stepUpToken: "a".repeat(32), expiresAt: "2030-01-01T00:00:00Z" });
-      }
-      return body.stepUpToken ? json({ provider: "SMTP", credentialRef: "test-smtp", revision: "1" })
-        : Response.json({ code: 40303, msg: "step_up_required" }, { status: 403 });
+      return json({ provider: "SMTP", credentialRef: "test-smtp", revision: "1" });
     });
     open("notification", ["notification:configure"]);
     fireEvent.change(await screen.findByLabelText("通知渠道"), { target: { value: "SMTP" } });
@@ -481,27 +454,21 @@ describe("Integration operations", () => {
     fireEvent.click(config.getByRole("button", { name: "保存配置" }));
     const dialog = within(await screen.findByRole("dialog"));
     expect(dialog.getByText("test-smtp")).toBeInTheDocument();
-    fireEvent.change(dialog.getByRole("textbox", { name: "6 位验证码" }), { target: { value: "012345" } });
-    fireEvent.click(dialog.getByRole("button", { name: "验证并保存" }));
+    expect(dialog.queryByRole("textbox", { name: /验证码/ })).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "确认保存" }));
     await screen.findByText("配置已保存。");
-    expect(fetch).toHaveBeenCalledWith("/api/admin/v1/SecurityService/VerifyStepUp", expect.objectContaining({
-      body: JSON.stringify({ code: "012345", integrationConfig: change }),
-    }));
     expect(fetch).toHaveBeenLastCalledWith("/api/admin/v1/NotificationService/SetChannelConfig", expect.objectContaining({
-      body: JSON.stringify({ ...change, stepUpToken: "a".repeat(32) }),
+      body: JSON.stringify(change),
     }));
   });
 
-  it("saves console SMTP with TOTP and clears the write-only credential fields", async () => {
+  it("saves console SMTP after confirmation and clears the write-only credential fields", async () => {
     const settings = { host: "smtp.example.test", port: 465, sender: "mail@example.test",
       allowedTestEmails: ["success@smtp.example.test"] };
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       const body = JSON.parse(init?.body as string);
       if (String(url).endsWith("/GetChannelConfig")) return json({ provider: body.provider, managedSmtpAllowed: true });
-      if (String(url).endsWith("/VerifyStepUp")) return json({ stepUpToken: "a".repeat(32), expiresAt: "2030-01-01T00:00:00Z" });
-      return body.stepUpToken
-        ? json({ provider: "SMTP", credentialRef: "console-managed", revision: "1", managedSmtpAllowed: true, managedSmtp: settings })
-        : Response.json({ code: 40303, msg: "step_up_required" }, { status: 403 });
+      return json({ provider: "SMTP", credentialRef: "console-managed", revision: "1", managedSmtpAllowed: true, managedSmtp: settings });
     });
     open("notification", ["notification:configure"]);
     fireEvent.change(await screen.findByLabelText("通知渠道"), { target: { value: "SMTP" } });
@@ -517,16 +484,16 @@ describe("Integration operations", () => {
     const dialog = within(await screen.findByRole("dialog"));
     expect(dialog.getByText(settings.host)).toBeInTheDocument();
     expect(dialog.queryByText("fixture-password")).not.toBeInTheDocument();
-    fireEvent.change(dialog.getByRole("textbox", { name: "6 位验证码" }), { target: { value: "012345" } });
-    fireEvent.click(dialog.getByRole("button", { name: "验证并保存" }));
+    expect(dialog.queryByRole("textbox", { name: /验证码/ })).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "确认保存" }));
     await form.findByText("配置已保存。");
     expect(form.getByLabelText("SMTP 账号")).toHaveValue("");
     expect(form.getByLabelText("SMTP 密码")).toHaveValue("");
-    expect(fetch).toHaveBeenCalledWith("/api/admin/v1/SecurityService/VerifyStepUp", expect.objectContaining({
-      body: JSON.stringify({ code: "012345", integrationConfig: {
+    expect(fetch).toHaveBeenCalledWith("/api/admin/v1/NotificationService/SetChannelConfig", expect.objectContaining({
+      body: JSON.stringify({
         provider: "SMTP", credentialRef: "console-managed", expectedRevision: "0",
         smtpConnection: { settings, credentials: { username: "mail-fixture", password: "fixture-password" } },
-      } }),
+      }),
     }));
   });
 

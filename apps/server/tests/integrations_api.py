@@ -47,24 +47,13 @@ class IntegrationApiTest(unittest.TestCase):
         }, {"Cookie": f"wb_login_nonce={nonce}"})
         challenge = complete["challenge"]
         _, binding = self.post("AuthService/BeginTotpBinding", {"challenge": challenge})
-        if time.time() % 30 > 27:
-            time.sleep(3)
         instant = time.time()
         secret = binding["secret"]
         response, _ = self.post("AuthService/VerifyTotp", {
             "challenge": challenge,
-            "code": admin_api.totp_code(secret, instant - 30),
-        })
-        return session_headers(self.cookies_of(response)), secret, instant
-
-    def verify_write(self, request, headers, secret, instant):
-        _, grant = self.post("SecurityService/VerifyStepUp", {
             "code": admin_api.totp_code(secret, instant),
-            "integrationConfig": request,
-        }, headers)
-        token = grant["stepUpToken"]
-        self.assertTrue(token)
-        return token
+        })
+        return session_headers(self.cookies_of(response))
 
     def save_template(self, provider, name, headers, **attributes):
         _, template = self.post("NotificationService/SaveTemplate", {
@@ -110,7 +99,7 @@ class IntegrationApiTest(unittest.TestCase):
         _, cookies = self.login("reviewer-code")
         self.post("NotificationService/ListProviders", {}, session_headers(cookies),
                   http_status=403, business_code=40302)
-        headers, _, _ = self.bind_admin()
+        headers = self.bind_admin()
         _, storage = self.post("StorageService/ListProviders", {}, headers)
         _, notifications = self.post("NotificationService/ListProviders", {}, headers)
         self.assertEqual(storage, {"providers": ["OSS", "COS"]})
@@ -118,7 +107,7 @@ class IntegrationApiTest(unittest.TestCase):
 
     def test_should_fail_closed_for_sms_challenges_outside_local_carrier_fixture(self):
         self.start_server(RATE_LIMIT="1000")
-        headers, _, _ = self.bind_admin()
+        headers = self.bind_admin()
         _, scenes = self.post("NotificationService/ListSmsScenes", {}, headers)
         self.assertFalse(scenes.get("fixtureTestsAvailable"))
         self.post("NotificationService/StartSmsSceneTest", {}, headers, http_status=503, business_code=50301)
@@ -130,10 +119,9 @@ class IntegrationApiTest(unittest.TestCase):
         check = "NotificationService/VerifySmsSceneTest"
         self.post(start, {}, http_status=401, business_code=40101)
         self.post(check, {}, http_status=401, business_code=40101)
-        headers, secret, instant = self.bind_admin()
+        headers = self.bind_admin()
         update = {"provider": "ALIYUN_SMS", "credentialRef": "fixture", "expectedRevision": "0"}
-        grant = self.verify_write(update, headers, secret, instant)
-        self.post("NotificationService/SetChannelConfig", {**update, "stepUpToken": grant}, headers)
+        self.post("NotificationService/SetChannelConfig", update, headers)
         self.post("NotificationService/SaveTemplate", {"expectedRevision": "0", "template": {
             "provider": "ALIYUN_SMS", "templateId": "otp", "providerTemplateId": "SMS_123456",
             "text": "验证码 {{code}}", "variables": ["code"],
@@ -155,7 +143,7 @@ class IntegrationApiTest(unittest.TestCase):
 
     def test_should_persist_sms_scene_metadata_with_eligible_template_and_audit(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
-        headers, _, _ = self.bind_admin()
+        headers = self.bind_admin()
         self.post("NotificationService/ListSmsScenes", {}, http_status=401, business_code=40101)
         _, reviewer = self.login("reviewer-code")
         self.post("NotificationService/ListSmsScenes", {}, session_headers(reviewer),
@@ -191,7 +179,7 @@ class IntegrationApiTest(unittest.TestCase):
         _, cookies = self.login("reviewer-code")
         self.post("StorageService/GetTopology", {}, session_headers(cookies),
                   http_status=403, business_code=40302)
-        headers, _, _ = self.bind_admin()
+        headers = self.bind_admin()
         self.post("StorageService/SaveTopology", {
             "expectedRevision": "0", "bucket": {"provider": "OSS", "name": "archive-fixture", "region": "cn-shenzhen"},
         }, {"Cookie": headers["Cookie"], "Origin": ORIGIN}, http_status=401, business_code=40101)
@@ -241,7 +229,7 @@ class IntegrationApiTest(unittest.TestCase):
 
     def test_should_save_and_use_console_storage_without_restarting(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
-        headers, secret, instant = self.bind_admin()
+        headers = self.bind_admin()
         _, initial = self.post("StorageService/GetProviderConfig", {"provider": "OSS"}, headers)
         self.assertTrue(initial.get("managedStorageAllowed"))
         self.assertNotIn("managedStorage", initial)
@@ -256,15 +244,7 @@ class IntegrationApiTest(unittest.TestCase):
                 },
             },
         }
-        _, error = self.post("StorageService/SetProviderConfig", draft, headers,
-                             http_status=403, business_code=40303)
-        self.assertIsNone(error)
-        grant = self.verify_write(draft, headers, secret, instant)
-        changed = {**draft, "storageConnection": {**draft["storageConnection"],
-                   "bucket": "changed-target-test"}, "stepUpToken": grant}
-        self.post("StorageService/SetProviderConfig", changed, headers,
-                  http_status=403, business_code=40303)
-        _, saved = self.post("StorageService/SetProviderConfig", {**draft, "stepUpToken": grant}, headers)
+        _, saved = self.post("StorageService/SetProviderConfig", draft, headers)
         self.assertEqual(saved["credentialRef"], "console-managed")
         self.assertEqual(saved["managedStorage"], {
             "region": "cn-shenzhen", "bucket": "console-oss-test", "objectPrefix": "tests/",
@@ -278,9 +258,9 @@ class IntegrationApiTest(unittest.TestCase):
         self.assertEqual((written["result"]["status"], read["result"]["status"]), ("SUCCEEDED", "SUCCEEDED"))
         self.assertEqual(read["content"], "Y29uc29sZQ==")
 
-    def test_should_require_totp_to_save_console_smtp_without_returning_credentials(self):
+    def test_should_save_console_smtp_without_step_up_or_returning_credentials(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
-        headers, secret, instant = self.bind_admin()
+        headers = self.bind_admin()
         _, initial = self.post("NotificationService/GetChannelConfig", {"provider": "SMTP"}, headers)
         self.assertTrue(initial.get("managedSmtpAllowed"))
         draft = {
@@ -294,27 +274,19 @@ class IntegrationApiTest(unittest.TestCase):
         save = "NotificationService/SetChannelConfig"
         self.post(save, {**draft, "smtpConnection": {"settings": draft["smtpConnection"]["settings"]}},
                   headers, http_status=400, business_code=40001)
-        self.post(save, draft, headers, http_status=403, business_code=40303)
-        grant = self.verify_write(draft, headers, secret, instant)
-        altered = {**draft["smtpConnection"], "credentials": {"username": "different", "password": "different"}}
-        self.post(save, {**draft, "smtpConnection": altered, "stepUpToken": grant},
-                  headers, http_status=403, business_code=40303)
-        _, saved = self.post(save, {**draft, "stepUpToken": grant}, headers)
+        _, saved = self.post(save, draft, headers)
         self.assertEqual(saved["managedSmtp"], draft["smtpConnection"]["settings"])
         self.assertNotIn("smtp-fixture-user", json.dumps(saved))
         self.assertNotIn("smtp-fixture-password", json.dumps(saved))
 
     def test_should_distinguish_smtp_acceptance_from_mail_delivery(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
-        headers, secret, instant = self.bind_admin()
+        headers = self.bind_admin()
         provider = "SMTP"
         _, cfg = self.post("NotificationService/GetChannelConfig", {"provider": provider}, headers)
         self.assertIn("fixture", cfg["credentialRefs"])
         config = {"provider": provider, "credentialRef": "fixture", "expectedRevision": "0"}
-        self.post("NotificationService/SetChannelConfig", config, headers,
-                  http_status=403, business_code=40303)
-        grant = self.verify_write(config, headers, secret, instant)
-        self.post("NotificationService/SetChannelConfig", {**config, "stepUpToken": grant}, headers)
+        self.post("NotificationService/SetChannelConfig", config, headers)
         self.save_template(provider, "smtp-preview", headers,
                            subject="Hello {{name}}", text="Hello {{name}}", html="<p>Hello {{name}}</p>",
                            variables=["name"])
@@ -340,15 +312,13 @@ class IntegrationApiTest(unittest.TestCase):
 
     def test_should_limit_domestic_sms_to_designated_test_numbers(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
-        headers, secret, instant = self.bind_admin()
+        headers = self.bind_admin()
         for provider, cloud_template in (("ALIYUN_SMS", "SMS_123456"), ("TENCENT_SMS", "123456")):
             with self.subTest(provider=provider):
                 _, cfg = self.post("NotificationService/GetChannelConfig", {"provider": provider}, headers)
                 self.assertIn("fixture", cfg["credentialRefs"])
                 draft = {"provider": provider, "credentialRef": "fixture", "expectedRevision": "0"}
-                grant = self.verify_write(draft, headers, secret, instant)
-                self.post("NotificationService/SetChannelConfig", {**draft, "stepUpToken": grant}, headers)
-                instant += 30
+                self.post("NotificationService/SetChannelConfig", draft, headers)
                 _, template = self.post("NotificationService/SaveTemplate", {
                     "expectedRevision": "0",
                     "template": {"provider": provider, "templateId": "verify", "providerTemplateId": cloud_template,
@@ -391,18 +361,14 @@ class IntegrationApiTest(unittest.TestCase):
 
     def test_should_configure_render_and_verify_both_provider_simulators(self):
         self.start_server(WEARBASE_INTEGRATION_FIXTURES="true", RATE_LIMIT="1000")
-        headers, secret, instant = self.bind_admin()
+        headers = self.bind_admin()
 
         sms = {"provider": "AWS_SMS", "credentialRef": "fixture", "expectedRevision": "0"}
         email = {**sms, "provider": "AMAZON_SES"}
         route = "NotificationService/SetChannelConfig"
         _, initial = self.post("NotificationService/GetChannelConfig", {"provider": "AWS_SMS"}, headers)
         self.assertIn("fixture", initial["credentialRefs"])
-        self.post(route, sms, headers, http_status=403, business_code=40303)
-        sms_token = self.verify_write(sms, headers, secret, instant)
-        self.post(route, {**email, "stepUpToken": sms_token}, headers,
-                  http_status=403, business_code=40303)
-        response, saved = self.post(route, {**sms, "stepUpToken": sms_token}, headers)
+        response, saved = self.post(route, sms, headers)
         self.assertEqual(saved["credentialRef"], "fixture")
         self.assertEqual(str(saved["revision"]), "1")
         _, audit = self.post("AuditService/ListEvents", {
@@ -411,10 +377,9 @@ class IntegrationApiTest(unittest.TestCase):
         self.assertEqual(len(audit["items"]), 1)
         self.assertEqual(audit["items"][0]["method"], "AUDIT_METHOD_SET_NOTIFICATION_CONFIG")
         self.assertEqual(audit["items"][0]["outcome"], "AUDIT_OUTCOME_SUCCEEDED")
-        self.assertNotIn(sms_token, json.dumps(audit))
+        self.assertNotIn(headers["Cookie"], json.dumps(audit))
 
-        email_token = self.verify_write(email, headers, secret, instant + 30)
-        _, saved = self.post(route, {**email, "stepUpToken": email_token}, headers)
+        _, saved = self.post(route, email, headers)
         self.assertEqual(str(saved["revision"]), "1")
 
         self.save_template("AWS_SMS", "sms-test", headers, text="Hello {{name}}")

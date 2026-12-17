@@ -13,7 +13,6 @@ use crate::{
         integration::{
             ChannelConfig, IntegrationChange, IntegrationFamily, ResultStatus, TestResult, send,
         },
-        step_up::StepUpTarget,
     },
     proto::admin::v1::{IntegrationProvider, IntegrationTemplate},
     service::Clock,
@@ -78,8 +77,7 @@ impl SqlStore {
             let config = Self::select_integration_config(change.provider).await?;
             let revision = change.next_revision(config.revision)?;
             let audit = write.audit;
-            self.consume_sensitive_write(StepUpTarget::IntegrationConfig(change), auth, write)
-                .await?;
+            self.consume_sensitive_write(write).await?;
             let provider = i32::from(change.provider);
             let (storage, smtp) = if change.provider == IntegrationProvider::Smtp {
                 (None, managed_ciphertext.as_deref())

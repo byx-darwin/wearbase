@@ -1,11 +1,11 @@
-//! Configures sensitive-operation verification and issues single-use grants.
+//! Compatibility endpoints for v1 clients. Business writes never require TOTP.
 
-use super::{AppState, Principal, iam, rfc3339};
+use super::{AppState, Principal};
 use crate::{
     domain::{
         ApiError, BusinessCode, FieldError, Permission,
         audit::AuditWrite,
-        step_up::{StepUpAction, StepUpPolicy, StepUpTarget},
+        step_up::{StepUpAction, StepUpPolicy},
     },
     proto::admin::v1,
     store::WriteAuth,
@@ -93,6 +93,9 @@ pub(crate) async fn set_step_up_policy_with_audit(
     let required = request
         .required
         .ok_or_else(|| invalid_field("required", "required"))?;
+    if required {
+        return Err(invalid_field("required", "step_up_disabled"));
+    }
     if !(30..=600).contains(&request.ttl_seconds) {
         return Err(invalid_field("ttlSeconds", "out_of_range"));
     }
@@ -117,72 +120,15 @@ pub(crate) async fn set_step_up_policy_with_audit(
         .map(policy_item)
 }
 
-/// Verifies an enrolled authenticator for exactly one protected operation.
+/// Retired v1 RPC. Never inspect a login code or issue operation grants.
 ///
 /// # Errors
-/// Rejects malformed operations, missing permissions, stale revisions and
-/// invalid, expired or previously used TOTP codes.
-pub async fn verify_step_up(
-    state: &AppState,
-    principal: &Principal,
-    session_token: &str,
-    request: &v1::VerifyStepUpRequest,
+/// Always returns the existing disabled-policy error.
+pub fn verify_step_up(
+    _state: &AppState,
+    _principal: &Principal,
+    _session_token: &str,
+    _request: &v1::VerifyStepUpRequest,
 ) -> Result<v1::VerifyStepUpResponse, ApiError> {
-    let permissions;
-    let target = match (
-        &request.assign_role,
-        &request.set_role_permissions,
-        &request.integration_config,
-    ) {
-        (Some(input), None, None) => {
-            require(principal, Permission::UserRoleAssign)?;
-            StepUpTarget::AssignRole(iam::role_assignment(
-                &input.user_id,
-                &input.role_id,
-                input.expected_revision,
-            )?)
-        }
-        (None, Some(input), None) => {
-            require(principal, Permission::RolePermissionWrite)?;
-            permissions = iam::parse_role_permissions(&input.role_id, &input.permissions)?;
-            StepUpTarget::SetRolePermissions(iam::role_permissions_change(
-                &input.role_id,
-                &permissions,
-                input.expected_revision,
-                input.grant_scope.as_ref(),
-                input.rpc_scope.as_ref(),
-            )?)
-        }
-        (None, None, Some(input)) => {
-            let connection = crate::domain::integration::ManagedConnection::from_inputs(
-                input.storage_connection.as_ref(),
-                input.smtp_connection.as_ref(),
-            )?;
-            let change = crate::domain::integration::IntegrationChange::new(
-                input.provider,
-                &input.credential_ref,
-                input.expected_revision,
-                connection,
-            )?;
-            let required = [change.action.permission()];
-            require(principal, change.action.permission())?;
-            let auth = write_auth(principal, session_token, &required);
-            super::integration::prepare_config_change(state, &auth, change, connection).await?;
-            StepUpTarget::IntegrationConfig(change)
-        }
-        _ => return Err(invalid_field("operation", "exactly_one_required")),
-    };
-    if request.code.len() != 6 || !request.code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(crate::domain::totp::Check::StepUp.reject(state.now(), "malformed"));
-    }
-    let required = [target.operation().permission()];
-    let auth = write_auth(principal, session_token, &required);
-    let grant = state
-        .store
-        .verify_step_up(target, &auth, &request.code, state.clock.as_ref())
-        .await?;
-    Ok(v1::VerifyStepUpResponse {
-        step_up_token: grant.token,
-        expires_at: rfc3339(grant.expires_at),
-    })
+    Err(invalid_field("operation", "step_up_disabled"))
 }

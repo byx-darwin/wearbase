@@ -23,7 +23,6 @@ import { DiffView } from "../components/DiffView";
 import { EmptyState } from "../components/EmptyState";
 import { Field } from "../components/Field";
 import { ListState } from "../components/ListState";
-import { StepUpDialog } from "../components/StepUpDialog";
 import { PageHeader } from "../components/PageHeader";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { StatusBadge } from "../components/StatusBadge";
@@ -99,8 +98,6 @@ export function Users() {
   const [assignState, setAssignState] = useState<AssignState | null>(null);
   const [pending, setPending] = useState<PendingAssign | null>(null);
   const [confirmation, setConfirmation] = useState<AssignConfirmation | null>(null);
-  const [stepUp, setStepUp] = useState<AssignRoleRequest | null>(null);
-  const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [assignError, setAssignError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -129,7 +126,6 @@ export function Users() {
   function openAssign(user: User) {
     const frozen = sessionId ? getPendingWrite(sessionId, "assign", user.userId) : undefined;
     setConfirmation(null);
-    closeStepUp();
     if (frozen && frozen.kind === "assign") {
       setAssignState({ user, roleId: frozen.roleId });
       setPending({ roleId: frozen.roleId, phase: frozen.phase });
@@ -145,14 +141,9 @@ export function Users() {
   function closeAssign() {
     setAssignState(null);
     setConfirmation(null);
-    closeStepUp();
     setAssignError(null);
   }
 
-  function closeStepUp() {
-    setStepUp(null);
-    setStepUpError(null);
-  }
 
   function resolvePending(userId: string) {
     if (sessionId) {
@@ -234,25 +225,12 @@ export function Users() {
       setForbidden(true);
       setAssignState(null);
       setConfirmation(null);
-      closeStepUp();
       if (assignState && sessionId) {
         clearPendingWrite(sessionId, "assign", assignState.user.userId);
       }
       setPending(null);
       queryClient.removeQueries({ queryKey: usersKey });
       void refresh();
-      return;
-    }
-    if (err.isStepUpRequired()) {
-      setConfirmation(null);
-        setStepUpError(assignment.stepUpToken ? "本次验证已失效，请重新输入验证码。" : null);
-      setStepUp({
-        userId: assignment.userId,
-        roleId: assignment.roleId,
-        expectedRevision: assignment.expectedRevision,
-        confirmationToken: assignment.confirmationToken,
-        stepUpToken: undefined,
-      });
       return;
     }
     if (err.isConfirmationRequired()) {
@@ -326,32 +304,6 @@ export function Users() {
     await submitAssign({ ...confirmation.assignment, confirmationToken: confirmation.preview.confirmationToken });
   }
 
-  async function handleStepUp(code: string) {
-    if (!stepUp || busy) {
-      return;
-    }
-    const assignment = stepUp;
-    const { userId, roleId, expectedRevision } = assignment;
-    setBusy(true);
-    setStepUpError(null);
-    try {
-      const grant = await api.verifyStepUp({ code, assignRole: { userId, roleId, expectedRevision } });
-      closeStepUp();
-      await submitAssign({ ...assignment, stepUpToken: grant.stepUpToken });
-    } catch (err) {
-      if (err instanceof ApiError && err.isStepUpDisabled()) {
-        closeStepUp();
-        setAssignError("此操作已关闭二次验证，请重新确认。");
-      } else if (err instanceof ApiError && (err.isPermissionDenied() || err.isRevisionConflict())) {
-        closeStepUp();
-        await handleWriteError(err, assignment);
-      } else {
-        setStepUpError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <>
@@ -499,7 +451,7 @@ export function Users() {
         }} /> : null}
 
       <Dialog
-        open={assignState !== null && confirmation === null && stepUp === null}
+        open={assignState !== null && confirmation === null}
         title="分配角色"
         onClose={closeAssign}
         busy={busy || checking}
@@ -600,18 +552,6 @@ export function Users() {
       >
         {confirmation ? <DiffView diff={confirmation.preview.diff} /> : null}
       </ConfirmDialog>
-      {assignState && stepUp ? (
-        <StepUpDialog
-          title="验证角色分配"
-          confirmLabel="验证并分配"
-          busy={busy}
-          error={stepUpError}
-          onVerify={(code) => void handleStepUp(code)}
-          onCancel={closeStepUp}
-        >
-          <p>为 <strong>{assignState.user.displayName}</strong> 添加 <strong>{roleName(roles, stepUp.roleId)}</strong>。</p>
-        </StepUpDialog>
-      ) : null}
     </>
   );
 }

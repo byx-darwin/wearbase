@@ -22,7 +22,6 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DiffView } from "../components/DiffView";
 import { EmptyState } from "../components/EmptyState";
 import { ListState } from "../components/ListState";
-import { StepUpDialog } from "../components/StepUpDialog";
 import { RateLimitAlert } from "../components/RateLimitNotice";
 import { ForbiddenPage } from "./errors/ForbiddenPage";
 import "./role-api-scope.css";
@@ -61,7 +60,7 @@ const permissionGroups = [
   { label: "申请审批", prefix: "access" },
   { label: "审计记录", prefix: "audit" },
   { label: "限流配置", prefix: "rate-limit" },
-  { label: "二次验证", prefix: "security" },
+  { label: "安全策略", prefix: "security" },
 ];
 
 function samePermissions(a: string[], b: string[]): boolean {
@@ -116,8 +115,6 @@ export function Roles() {
   const [editState, setEditState] = useState<EditState | null>(null);
   const [pending, setPending] = useState<PendingSave | null>(null);
   const [confirmation, setConfirmation] = useState<PermissionConfirmation | null>(null);
-  const [stepUp, setStepUp] = useState<SetRolePermissionsRequest | null>(null);
-  const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -149,14 +146,9 @@ export function Roles() {
     return <ForbiddenPage />;
   }
 
-  function closeStepUp() {
-    setStepUp(null);
-    setStepUpError(null);
-  }
 
   function openEdit(role: Role) {
     setSelectedId(role.roleId);
-    closeStepUp();
     const frozen = sessionId ? getPendingWrite(sessionId, "permissions", role.roleId) : undefined;
     setConfirmation(null);
     if (frozen && frozen.kind === "permissions") {
@@ -172,7 +164,6 @@ export function Roles() {
 
   // 离开编辑后保留待核对意图，重开同一目标时先核对。
   function closeEdit() {
-    closeStepUp();
     setEditState(null);
     setConfirmation(null);
     setSaveError(null);
@@ -265,7 +256,6 @@ export function Roles() {
       return;
     }
     if (err.isPermissionDenied()) {
-      closeStepUp();
       setForbidden(true);
       setEditState(null);
       setConfirmation(null);
@@ -275,12 +265,6 @@ export function Roles() {
       setPending(null);
       queryClient.removeQueries({ queryKey: rolesKey });
       void refresh();
-      return;
-    }
-    if (err.isStepUpRequired()) {
-      setConfirmation(null);
-      setStepUpError(request.stepUpToken ? "本次验证已失效，请重新输入验证码。" : null);
-      setStepUp({ ...request, stepUpToken: undefined });
       return;
     }
     if (err.isConfirmationRequired()) {
@@ -356,32 +340,6 @@ export function Roles() {
     await submitSave({ ...confirmation.request, confirmationToken: confirmation.preview.confirmationToken });
   }
 
-  async function verifyPermissionChange(code: string) {
-    if (!stepUp || busy) return;
-    const { roleId, permissions, expectedRevision, grantScope, rpcScope } = stepUp;
-    setStepUpError(null);
-    setBusy(true);
-    try {
-      const grant = await api.verifyStepUp({ code, setRolePermissions: {
-        roleId, permissions, expectedRevision, ...(grantScope ? { grantScope } : {}),
-        ...(rpcScope ? { rpcScope } : {}),
-      } });
-      closeStepUp();
-      await submitSave({ ...stepUp, stepUpToken: grant.stepUpToken });
-    } catch (err) {
-      if (err instanceof ApiError && err.isStepUpDisabled()) {
-        closeStepUp();
-        setSaveError("此操作已关闭二次验证，请重新确认。");
-      } else if (err instanceof ApiError && (err.isPermissionDenied() || err.isRevisionConflict())) {
-        closeStepUp();
-        await handleWriteError(err, stepUp);
-      } else {
-        setStepUpError(err instanceof ApiError ? err.userMessage() : "验证失败，请重试。");
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <>
@@ -545,18 +503,6 @@ export function Roles() {
       >
         {confirmation ? <DiffView diff={confirmation.preview.diff} /> : null}
       </ConfirmDialog>
-      {editState && stepUp ? (
-        <StepUpDialog
-          title="验证角色权限变更"
-          confirmLabel="验证并保存"
-          busy={busy}
-          error={stepUpError}
-          onVerify={(code) => void verifyPermissionChange(code)}
-          onCancel={closeStepUp}
-        >
-          <p>确认修改 <strong>{editState.role.name}</strong> 的权限。</p>
-        </StepUpDialog>
-      ) : null}
     </>
   );
 }

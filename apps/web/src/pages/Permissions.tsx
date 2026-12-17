@@ -49,8 +49,8 @@ const permissionMenus = [
   { menu: "限流配置", directory: "安全运营", permissions: [
     ["rate-limit:manage", "内置操作", "管理默认、接口和个人请求额度。"],
   ] },
-  { menu: "二次验证策略", directory: "安全运营", permissions: [
-    ["security:policy:manage", "内置操作", "管理敏感操作的二次验证策略。"],
+  { menu: "登录验证", directory: "安全运营", permissions: [
+    ["security:policy:manage", "内置操作", "查看登录验证说明，兼容旧版策略接口。"],
   ] },
 ];
 

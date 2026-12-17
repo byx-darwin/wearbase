@@ -185,7 +185,6 @@ pub(crate) async fn set_role_permissions_with_audit(
     };
     let write = SensitiveWrite {
         confirmation,
-        step_up_token: step_up_token(request.step_up_token.as_deref()),
         clock: state.clock.as_ref(),
         audit,
     };
@@ -198,13 +197,12 @@ pub(crate) async fn set_role_permissions_with_audit(
     }
 }
 
-/// Assigns a role to a user after business confirmation (when configured) and
-/// operation-specific verification of the administrator's TOTP.
+/// Assigns a role to a user after business confirmation (when configured).
 ///
 /// # Errors
 ///
 /// Returns `permission_denied`, `not_found`, `revision_conflict`,
-/// `confirmation_required`, or `step_up_required`.
+/// `confirmation_required`.
 pub async fn assign_role(
     state: &AppState,
     principal: &Principal,
@@ -259,7 +257,6 @@ pub(crate) async fn assign_role_with_audit(
             &auth,
             SensitiveWrite {
                 confirmation,
-                step_up_token: step_up_token(request.step_up_token.as_deref()),
                 clock: state.clock.as_ref(),
                 audit,
             },
@@ -353,17 +350,6 @@ pub(crate) fn role_permissions_change<'a>(
         grant_scope: crate::domain::role_grants::GrantScopeChange::parse(grant_scope)?,
         rpc_scope: crate::domain::role_grants::GrantScopeChange::parse_rpcs(rpc_scope)?,
     })
-}
-
-pub(super) fn step_up_token(candidate: Option<&str>) -> &str {
-    candidate
-        .filter(|token| {
-            token.len() == 32
-                && token
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
-        .unwrap_or_default()
 }
 
 pub(crate) fn role_assignment_auth<'a>(

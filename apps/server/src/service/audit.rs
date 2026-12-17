@@ -28,7 +28,7 @@ pub(crate) trait AuditedInput {
 
 impl AuditedInput for v1::ReviewIncidentRequest {
     fn submitted_confirmation(&self) -> bool {
-        !self.code.is_empty()
+        false
     }
 }
 

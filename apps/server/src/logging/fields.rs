@@ -310,10 +310,7 @@ struct TotpFields(serde_json::Map<String, Value>);
 impl Visit for TotpFields {
     fn record_str(&mut self, field: &Field, value: &str) {
         let allowed = match field.name() {
-            "operation" => matches!(
-                value,
-                "login" | "enroll" | "incident_review" | "step_up" | "old_device" | "new_device"
-            ),
+            "operation" => matches!(value, "login" | "enroll"),
             "reason" => matches!(
                 value,
                 "malformed"

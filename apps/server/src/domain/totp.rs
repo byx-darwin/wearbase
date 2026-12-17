@@ -156,15 +156,11 @@ impl TotpVerifier {
     }
 }
 
-/// Only login and incident review have a server-issued correlation ID here.
+/// Only login and enrollment have a server-issued correlation ID here.
 #[derive(Clone, Copy)]
 pub(crate) enum Check<'a> {
     Login(&'a str),
     Enroll(&'a str),
-    Incident(&'a str),
-    StepUp,
-    OldDevice,
-    NewDevice,
 }
 
 impl Check<'_> {
@@ -172,10 +168,6 @@ impl Check<'_> {
         let (operation, id) = match self {
             Self::Login(id) => ("login", id),
             Self::Enroll(id) => ("enroll", id),
-            Self::Incident(id) => ("incident_review", id),
-            Self::StepUp => ("step_up", ""),
-            Self::OldDevice => ("old_device", ""),
-            Self::NewDevice => ("new_device", ""),
         };
         let request_id =
             (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id);
@@ -336,7 +328,7 @@ mod tests {
         let secret = BASE32_NOPAD.encode(b"12345678901234567890");
         let start = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let code = TotpVerifier::current_code(&secret, start).unwrap();
-        let check = Check::Incident("fixture");
+        let check = Check::Login("fixture");
         for second in 0..PERIOD_SECONDS {
             let now = start + time::Duration::seconds(second);
             let step = check.verify(&secret, &code, now, None).unwrap();

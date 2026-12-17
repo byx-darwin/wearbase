@@ -88,18 +88,6 @@ async function auditMutation(method: AuditMethod, request: Request, cookies: Rec
   return response;
 }
 
-function consumeStepUp(operation: MockStepUpOperation, sessionId: string, change: string, token?: string): boolean {
-  const policy = state.stepUpPolicies[operation];
-  if (!policy.required) return true;
-  const grant = token ? state.stepUps[token] : undefined;
-  if (!token || !grant || grant.sessionId !== sessionId || grant.operation !== operation ||
-      grant.change !== change || grant.policyRevision !== policy.revision || grant.expiresAt <= Date.now()) {
-    return false;
-  }
-  delete state.stepUps[token];
-  return true;
-}
-
 function nextRequestId(): string {
   const id = `req-${state.nextRequestSeq}`;
   state.nextRequestSeq += 1;
@@ -707,10 +695,6 @@ export const handlers = [
           { permissions: [...role.permissions] }, { permissions: nextPermissions },
         );
       }
-      const change = JSON.stringify([role.roleId, role.revision, nextPermissions]);
-      if (!consumeStepUp("SET_ROLE_PERMISSIONS", auth.sessionId, change, body.stepUpToken)) {
-        return errorJson(403, 40303, "step_up_required");
-      }
       delete state.pendingConfirmations[pending.token];
       role.permissions = nextPermissions;
       role.revision += 1;
@@ -755,7 +739,7 @@ export const handlers = [
       }>(request);
       const { operation, required, ttlSeconds, expectedRevision } = body;
       if ((operation !== "ASSIGN_ROLE" && operation !== "SET_ROLE_PERMISSIONS") ||
-          typeof required !== "boolean" || typeof ttlSeconds !== "number" ||
+          required !== false || typeof ttlSeconds !== "number" ||
           !Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > 600) {
         return errorJson(400, 40001, "invalid_field");
       }
@@ -766,54 +750,12 @@ export const handlers = [
       return okJson(updated);
     })),
 
-  http.post("/api/admin/v1/SecurityService/VerifyStepUp", async ({ request, cookies }) => {
-    const guard = scenarioGuard();
-    if (guard) return guard;
-    const body = await readBody<{
-      code?: string;
-      assignRole?: { userId: string; roleId: string; expectedRevision: string };
-      setRolePermissions?: { roleId: string; permissions: string[]; expectedRevision: string };
-    }>(request);
-    const { assignRole, setRolePermissions } = body;
-    if (!!assignRole === !!setRolePermissions) return errorJson(400, 40001, "invalid_field");
-    const operation = assignRole ? "ASSIGN_ROLE" : "SET_ROLE_PERMISSIONS";
-    const auth = requireSession(cookies, assignRole ? "user:role:assign" : "role:permission:write");
+  http.post("/api/admin/v1/SecurityService/VerifyStepUp", ({ cookies }) => {
+    const auth = requireSession(cookies);
     if (!("sessionId" in auth)) return auth;
-    const role = state.roles[assignRole?.roleId ?? setRolePermissions?.roleId ?? ""];
-    if (!role) return errorJson(404, 40401, "not_found");
-    let change: string;
-    if (assignRole) {
-      const user = state.users[assignRole.userId];
-      if (!user) return errorJson(404, 40401, "not_found");
-      if (assignRole.expectedRevision !== String(user.revision)) return errorJson(409, 40902, "revision_conflict");
-      if (!role.permissions.every((permission) => auth.permissions.includes(permission))) {
-        return errorJson(403, 40302, "permission_denied");
-      }
-      change = JSON.stringify([user.userId, role.roleId, user.revision]);
-    } else if (setRolePermissions) {
-      if (setRolePermissions.expectedRevision !== String(role.revision)) return errorJson(409, 40902, "revision_conflict");
-      const permissions = normalizedPermissions(role.roleId, setRolePermissions.permissions);
-      if (!canChangeRestrictedPermissions(role.roleId, auth.permissions, role.permissions, permissions)) {
-        return errorJson(403, 40302, "permission_denied");
-      }
-      change = JSON.stringify([role.roleId, role.revision, permissions]);
-    } else {
-      return errorJson(400, 40001, "invalid_field");
-    }
-    const policy = state.stepUpPolicies[operation];
-    if (!policy.required) return errorJson(400, 40001, "invalid_field", {
+    return errorJson(400, 40001, "invalid_field", {
       fields: [{ field: "operation", reason: "step_up_disabled" }],
     });
-    if (body.code !== VALID_TOTP_CODE || !state.users[auth.userId]?.totpBound) {
-      return errorJson(401, 40104, "invalid_totp_code");
-    }
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const expiresAt = Date.now() + policy.ttlSeconds * 1000;
-    state.stepUps[token] = {
-      sessionId: auth.sessionId, operation, change, expiresAt, policyRevision: policy.revision,
-    };
-    return okJson({ stepUpToken: token, expiresAt: new Date(expiresAt).toISOString() });
   }),
 
   http.post("/api/admin/v1/IamService/AssignRole", ({ request, cookies }) =>
@@ -867,10 +809,6 @@ export const handlers = [
           { roleIds: before },
           { roleIds: after },
         );
-      }
-      const change = JSON.stringify([user.userId, role.roleId, user.revision]);
-      if (!consumeStepUp("ASSIGN_ROLE", auth.sessionId, change, body.stepUpToken)) {
-        return errorJson(403, 40303, "step_up_required");
       }
       delete state.pendingConfirmations[body.confirmationToken];
       user.roleIds = after;

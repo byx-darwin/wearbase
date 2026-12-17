@@ -44,12 +44,12 @@ describe("Incident review", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it.each([["批准验证", "approve", "approved"], ["拒绝补丁", "reject", "rejected"]])(
-    "binds %s to the inspected patch and requires a fresh code", async (button, decision, status) => {
+    "binds %s to the inspected patch without requesting a second code", async (button, decision, status) => {
       const fetch = await open();
       expect(screen.getByText(detail.patch).querySelector("img")).toBeNull();
       const submit = screen.getByRole("button", { name: button });
-      expect(submit).toBeDisabled();
-      fireEvent.change(screen.getByLabelText("验证码"), { target: { value: "123456" } });
+      expect(submit).toBeEnabled();
+      expect(screen.queryByLabelText("验证码")).toBeNull();
       fireEvent.change(screen.getByLabelText("审批意见"), { target: { value: "同意复核" } });
       const updated = { ...incident, status, revision: "6" };
       fetch.mockResolvedValueOnce(ok(updated)).mockResolvedValueOnce(ok({ items: [updated] }));
@@ -59,7 +59,7 @@ describe("Incident review", () => {
       expect(path).toBe("/api/admin/v1/AuditService/ReviewIncident");
       expect(JSON.parse(String(options?.body))).toEqual({
         id: incident.id, expectedRevision: incident.revision, patchSha256: detail.patchSha256,
-        decision, reviewNote: "同意复核", code: "123456",
+        decision, reviewNote: "同意复核",
       });
       fetch.mockResolvedValueOnce(ok({ items: [{
         eventId: "3", requestId: "review", actorUserId: "admin", method: "AUDIT_METHOD_REVIEW_INCIDENT",
@@ -95,7 +95,7 @@ describe("Incident review", () => {
     const fetch = await open();
     fetch.mockResolvedValueOnce(Response.json({ code: 40902, msg: "revision_conflict" }, { status: 409 }))
       .mockResolvedValueOnce(ok({ items: [] }));
-    fireEvent.change(screen.getByLabelText("验证码"), { target: { value: "123456" } });
+    expect(screen.queryByLabelText("验证码")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "批准验证" }));
     await screen.findByText(/事件已变更/);
     expect(screen.queryByRole("dialog")).toBeNull();

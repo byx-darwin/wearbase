@@ -262,11 +262,6 @@ export class ApiError extends Error {
     return typeof value === "number" ? value : undefined;
   }
 
-  isStepUpDisabled(): boolean {
-    return this.isInvalidField() &&
-      this.fieldErrors().some(({ field, reason }) => field === "operation" && reason === "step_up_disabled");
-  }
-
   fieldErrors(): FieldError[] {
     if (Array.isArray(this.data)) {
       return this.data as FieldError[];

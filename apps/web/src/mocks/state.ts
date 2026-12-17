@@ -68,7 +68,6 @@ export interface MockState {
   sessions: Record<string, { sessionId: string; userId: string; expiresAt: string }>;
   pendingConfirmations: Record<string, PendingConfirmation>;
   stepUpPolicies: Record<MockStepUpOperation, StepUpPolicyItem>;
-  stepUps: Record<string, { sessionId: string; operation: MockStepUpOperation; change: string; policyRevision: string; expiresAt: number }>;
   nextChallengeSeq: number;
   nextSessionSeq: number;
   nextRequestSeq: number;
@@ -225,10 +224,9 @@ export function seedState(): MockState {
     sessions: {},
     pendingConfirmations: {},
     stepUpPolicies: {
-      ASSIGN_ROLE: { operation: "ASSIGN_ROLE", required: true, ttlSeconds: 120, revision: "1" },
-      SET_ROLE_PERMISSIONS: { operation: "SET_ROLE_PERMISSIONS", required: true, ttlSeconds: 120, revision: "1" },
+      ASSIGN_ROLE: { operation: "ASSIGN_ROLE", required: false, ttlSeconds: 120, revision: "1" },
+      SET_ROLE_PERMISSIONS: { operation: "SET_ROLE_PERMISSIONS", required: false, ttlSeconds: 120, revision: "1" },
     },
-    stepUps: {},
     nextChallengeSeq: 1,
     nextSessionSeq: 1,
     nextRequestSeq: 1,

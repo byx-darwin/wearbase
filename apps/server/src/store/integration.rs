@@ -13,7 +13,6 @@ use crate::{
         integration::{
             ChannelConfig, IntegrationChange, IntegrationFamily, ResultStatus, TestResult, send,
         },
-        step_up::StepUpTarget,
     },
     proto::admin::v1::{IntegrationProvider, IntegrationTemplate, StorageTopology},
     service::Clock,
@@ -91,13 +90,7 @@ impl Store {
                         .map_or(0, |config| config.revision),
                 )?;
                 let audit = write.audit;
-                consume_sensitive_write(
-                    &mut state,
-                    StepUpTarget::IntegrationConfig(change),
-                    auth,
-                    write,
-                    now,
-                )?;
+                consume_sensitive_write(&mut state, write, now)?;
                 let config = ChannelConfig {
                     credential_ref: change.credential_ref.to_owned(),
                     revision,

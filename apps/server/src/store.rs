@@ -20,7 +20,6 @@ use crate::{
         role_grants::{self, ActorScope, GrantScopeChange},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
-            StepUpTarget,
         },
         totp::Check,
     },
@@ -327,7 +326,6 @@ pub struct ConfirmationConsume<'a> {
 /// Credentials and clock used together inside a sensitive write.
 pub(crate) struct SensitiveWrite<'a> {
     pub(crate) confirmation: Option<ConfirmationConsume<'a>>,
-    pub(crate) step_up_token: &'a str,
     pub(crate) clock: &'a dyn crate::service::Clock,
     pub(crate) audit: Option<&'a AuditWrite>,
 }
@@ -337,7 +335,6 @@ impl fmt::Debug for SensitiveWrite<'_> {
         formatter
             .debug_struct("SensitiveWrite")
             .field("has_confirmation", &self.confirmation.is_some())
-            .field("has_step_up", &!self.step_up_token.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -538,37 +535,9 @@ impl MemoryAudit {
 
 fn consume_sensitive_write(
     state: &mut State,
-    target: StepUpTarget<'_>,
-    auth: &WriteAuth<'_>,
     write: SensitiveWrite<'_>,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
-    if let Some(confirmation) = &write.confirmation {
-        state.confirmations.check(
-            confirmation.token,
-            confirmation.session,
-            confirmation.method,
-            confirmation.target,
-            confirmation.change,
-            confirmation.revision,
-            now,
-        )?;
-    }
-    let policy = read_step_up_policy(state, target.operation())?;
-    if policy.required {
-        state
-            .confirmations
-            .consume(
-                write.step_up_token,
-                auth.session_token,
-                target.operation().grant_method(),
-                target.target(),
-                &target.grant_change(policy),
-                target.revision(),
-                now,
-            )
-            .map_err(|_| ApiError::new(BusinessCode::StepUpRequired))?;
-    }
     if let Some(confirmation) = write.confirmation {
         state.confirmations.consume(
             confirmation.token,
@@ -1165,13 +1134,7 @@ impl MemoryStore {
         let audit = write.audit;
         authorize_inner(&state, auth, now)?;
         check_role_permissions(&state, change, auth)?;
-        consume_sensitive_write(
-            &mut state,
-            StepUpTarget::SetRolePermissions(change),
-            auth,
-            write,
-            now,
-        )?;
+        consume_sensitive_write(&mut state, write, now)?;
         let role = state
             .roles
             .get_mut(change.role_id)
@@ -1239,13 +1202,7 @@ impl MemoryStore {
         let audit = write.audit;
         authorize_inner(&state, auth, now)?;
         check_role_assignment(&state, assignment, auth)?;
-        consume_sensitive_write(
-            &mut state,
-            StepUpTarget::AssignRole(assignment),
-            auth,
-            write,
-            now,
-        )?;
+        consume_sensitive_write(&mut state, write, now)?;
         let role_has_rpc_scope = state
             .roles
             .get(assignment.role_id)
@@ -1308,55 +1265,6 @@ impl MemoryStore {
             state.audit.append(event);
         }
         Ok(requested)
-    }
-
-    async fn verify_step_up(
-        &self,
-        target: StepUpTarget<'_>,
-        auth: &WriteAuth<'_>,
-        code: &str,
-        clock: &dyn crate::service::Clock,
-    ) -> Result<Confirmation, ApiError> {
-        let mut state = self.lock().await;
-        let now = clock.now_utc();
-        authorize_inner(&state, auth, now)?;
-        match target {
-            StepUpTarget::AssignRole(assignment) => {
-                check_role_assignment(&state, assignment, auth)?;
-            }
-            StepUpTarget::SetRolePermissions(change) => {
-                check_role_permissions(&state, change, auth)?;
-            }
-            StepUpTarget::IntegrationConfig(change) => {
-                change.next_revision(
-                    state
-                        .integrations
-                        .configs
-                        .get(&change.provider)
-                        .map_or(0, |config| config.revision),
-                )?;
-            }
-        }
-        let policy = read_step_up_policy(&state, target.operation())?;
-        policy.verify_enabled()?;
-        let step = state
-            .totp
-            .get(auth.operator_user_id)
-            .ok_or_else(|| Check::StepUp.reject(now, "missing_binding"))?
-            .fresh_step(code, now, Check::StepUp)?;
-        state.confirmations.prune(now);
-        let grant = state.confirmations.issue(
-            auth.session_token,
-            target.operation().grant_method(),
-            target.target(),
-            &target.grant_change(policy),
-            target.revision(),
-            now + time::Duration::seconds(i64::from(policy.ttl_seconds)),
-        )?;
-        if let Some(binding) = state.totp.get_mut(auth.operator_user_id) {
-            binding.last_step = Some(step);
-        }
-        Ok(grant)
     }
 
     /// Returns the active TOTP binding for a user, if any.
@@ -2220,19 +2128,6 @@ impl Store {
                     .collect())
             }
             Self::Sql(store) => store.list_audit_events(query, auth, clock).await,
-        }
-    }
-
-    pub(crate) async fn verify_step_up(
-        &self,
-        target: StepUpTarget<'_>,
-        auth: &WriteAuth<'_>,
-        code: &str,
-        clock: &dyn crate::service::Clock,
-    ) -> Result<Confirmation, ApiError> {
-        match self {
-            Self::Memory(store) => store.verify_step_up(target, auth, code, clock).await,
-            Self::Sql(store) => store.verify_step_up(target, auth, code, clock).await,
         }
     }
 

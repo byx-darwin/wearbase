@@ -1,10 +1,7 @@
-//! Operation policy and the exact change covered by a verification grant.
+//! Legacy v1 policy metadata and exact inputs for role confirmation.
 
 use crate::{
-    domain::{
-        ApiError, BusinessCode, FieldError, Permission, integration::IntegrationChange,
-        role_grants::GrantScopeChange,
-    },
+    domain::{ApiError, BusinessCode, Permission, role_grants::GrantScopeChange},
     proto::admin::v1::StepUpOperation,
 };
 
@@ -62,33 +59,6 @@ impl StepUpAction {
             Self::SetSmtpConfig => StepUpOperation::SetSmtpConfig,
         }
     }
-
-    pub(crate) fn permission(self) -> Permission {
-        match self {
-            Self::AssignRole => Permission::UserRoleAssign,
-            Self::SetRolePermissions => Permission::RolePermissionWrite,
-            Self::SetOssConfig | Self::SetCosConfig => Permission::StorageConfigure,
-            Self::SetAwsSmsConfig
-            | Self::SetAmazonSesConfig
-            | Self::SetAliyunSmsConfig
-            | Self::SetTencentSmsConfig
-            | Self::SetSmtpConfig => Permission::NotificationConfigure,
-        }
-    }
-
-    pub(crate) fn grant_method(self) -> &'static str {
-        match self {
-            Self::AssignRole => "step_up.iam.assign_role",
-            Self::SetRolePermissions => "step_up.iam.set_role_permissions",
-            Self::SetOssConfig => "step_up.storage.oss.config",
-            Self::SetCosConfig => "step_up.storage.cos.config",
-            Self::SetAwsSmsConfig => "step_up.notification.aws_sms.config",
-            Self::SetAmazonSesConfig => "step_up.notification.amazon_ses.config",
-            Self::SetAliyunSmsConfig => "step_up.notification.aliyun_sms.config",
-            Self::SetTencentSmsConfig => "step_up.notification.tencent_sms.config",
-            Self::SetSmtpConfig => "step_up.notification.smtp.config",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +73,7 @@ impl StepUpPolicy {
     pub(crate) const fn initial(operation: StepUpAction) -> Self {
         Self {
             operation,
-            required: true,
+            required: false,
             ttl_seconds: 120,
             revision: 1,
         }
@@ -116,16 +86,6 @@ impl StepUpPolicy {
         expected
             .checked_add(1)
             .ok_or_else(|| ApiError::new(BusinessCode::InternalError))
-    }
-
-    pub(crate) fn verify_enabled(self) -> Result<(), ApiError> {
-        if self.required {
-            return Ok(());
-        }
-        Err(ApiError::invalid_field(vec![FieldError {
-            field: "operation",
-            reason: "step_up_disabled",
-        }]))
     }
 }
 
@@ -196,59 +156,5 @@ impl RolePermissionsChange<'_> {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum StepUpTarget<'a> {
-    AssignRole(RoleAssignment<'a>),
-    SetRolePermissions(RolePermissionsChange<'a>),
-    IntegrationConfig(IntegrationChange<'a>),
-}
-
-impl<'a> StepUpTarget<'a> {
-    pub(crate) fn operation(self) -> StepUpAction {
-        match self {
-            Self::AssignRole(_) => StepUpAction::AssignRole,
-            Self::SetRolePermissions(_) => StepUpAction::SetRolePermissions,
-            Self::IntegrationConfig(change) => change.action,
-        }
-    }
-
-    pub(crate) fn target(self) -> &'a str {
-        match self {
-            Self::AssignRole(change) => change.user_id,
-            Self::SetRolePermissions(change) => change.role_id,
-            Self::IntegrationConfig(change) => change.provider.as_str_name(),
-        }
-    }
-
-    pub(crate) fn revision(self) -> i64 {
-        match self {
-            Self::AssignRole(change) => change.revision,
-            Self::SetRolePermissions(change) => change.revision,
-            Self::IntegrationConfig(change) => change.revision,
-        }
-    }
-
-    pub(crate) fn grant_change(self, policy: StepUpPolicy) -> String {
-        let change = match self {
-            Self::AssignRole(assignment) => assignment.change(),
-            Self::SetRolePermissions(edit) => edit.change(),
-            Self::IntegrationConfig(edit) => {
-                let mut value = format!(
-                    "{}:{}:{}",
-                    edit.provider.as_str_name(),
-                    edit.credential_ref,
-                    edit.revision
-                );
-                if let Some(digest) = edit.connection_digest {
-                    value.push(':');
-                    value.push_str(&hex::encode(digest));
-                }
-                value
-            }
-        };
-        format!("{}:{change}", policy.revision)
     }
 }

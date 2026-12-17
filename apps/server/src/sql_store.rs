@@ -32,7 +32,6 @@ use crate::{
         role_grants::{self, ActorScope, GrantScopeChange},
         step_up::{
             RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction, StepUpPolicy,
-            StepUpTarget,
         },
         totp::Check,
     },
@@ -626,8 +625,7 @@ impl SqlStore {
             self.lock_sensitive_write().await?;
             self.authorize_locked(auth, write.clock.now_utc()).await?;
             self.check_role_permissions(change, auth).await?;
-            self.consume_sensitive_write(StepUpTarget::SetRolePermissions(change), auth, write)
-                .await?;
+            self.consume_sensitive_write(write).await?;
             let updated = db::query!(
                 "UPDATE roles SET revision = {new_revision} WHERE id = {role_id} AND revision = \
                  {expected_revision}"
@@ -833,8 +831,7 @@ impl SqlStore {
             self.lock_sensitive_write().await?;
             self.authorize_locked(auth, write.clock.now_utc()).await?;
             self.check_role_assignment(assignment, auth).await?;
-            self.consume_sensitive_write(StepUpTarget::AssignRole(assignment), auth, write)
-                .await?;
+            self.consume_sensitive_write(write).await?;
             let updated = db::query!(
                 "UPDATE users SET revision = {new_revision} WHERE id = {user_id} AND revision = \
                  {revision}"
@@ -935,8 +932,7 @@ impl SqlStore {
         let name = operation.wire().as_str_name();
         let unavailable = |_| ApiError::new(BusinessCode::ServiceUnavailable);
         let row = db::query!(
-            "SELECT required, ttl_seconds, revision FROM admin_step_up_policies WHERE operation = \
-             {name}"
+            "SELECT ttl_seconds, revision FROM admin_step_up_policies WHERE operation = {name}"
         )
         .use_write_connection()
         .select_one()
@@ -945,9 +941,8 @@ impl SqlStore {
         .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
         Ok(StepUpPolicy {
             operation,
-            required: row
-                .try_get("required")
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
+            // Existing deployments may have enabled policies. They no longer apply.
+            required: false,
             ttl_seconds: row
                 .try_get("ttl_seconds")
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
@@ -955,43 +950,6 @@ impl SqlStore {
                 .try_get("revision")
                 .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
         })
-    }
-
-    pub(crate) async fn verify_step_up(
-        &self,
-        target: StepUpTarget<'_>,
-        auth: &WriteAuth<'_>,
-        code: &str,
-        clock: &dyn crate::service::Clock,
-    ) -> Result<Confirmation, ApiError> {
-        use laravel::db;
-        laravel::db::transaction(async |_tx| {
-            self.lock_sensitive_write().await?;
-            self.authorize_locked(auth, clock.now_utc()).await?;
-            match target {
-                StepUpTarget::AssignRole(assignment) => self.check_role_assignment(assignment, auth).await?,
-                StepUpTarget::SetRolePermissions(change) => self.check_role_permissions(change, auth).await?,
-                StepUpTarget::IntegrationConfig(change) => {
-                    change.next_revision(Self::select_integration_config(change.provider).await?.revision)?;
-                }
-            }
-            let policy = self.step_up_policy(target.operation()).await?;
-            policy.verify_enabled()?;
-            let binding = self.totp_binding(auth.operator_user_id).await?
-                .ok_or_else(|| Check::StepUp.reject(clock.now_utc(), "missing_binding"))?;
-            let now = clock.now_utc();
-            let step = binding.fresh_step(code, now, Check::StepUp)?;
-            self.record_totp_step(auth.operator_user_id, step, now, Check::StepUp).await?;
-            let now_unix = now.unix_timestamp();
-            db::query!(
-                "DELETE FROM admin_confirmations WHERE token IN (SELECT token FROM                  admin_confirmations WHERE method LIKE 'step_up.%' AND expires_at <=                  {now_unix} LIMIT 100)"
-            ).delete().await.map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-            Ok(self.issue_confirmation(
-                auth.session_token, target.operation().grant_method(), target.target(),
-                &target.grant_change(policy), target.revision(),
-                now + time::Duration::seconds(i64::from(policy.ttl_seconds)),
-            ).await?)
-        }).await.map_err(|error| recover_api_error(&error))
     }
 
     async fn check_role_permissions(
@@ -1039,33 +997,12 @@ impl SqlStore {
         Ok(())
     }
 
-    async fn consume_sensitive_write(
-        &self,
-        target: StepUpTarget<'_>,
-        auth: &WriteAuth<'_>,
-        write: SensitiveWrite<'_>,
-    ) -> Result<(), ApiError> {
+    async fn consume_sensitive_write(&self, write: SensitiveWrite<'_>) -> Result<(), ApiError> {
         if let Some(confirmation) = write.confirmation {
             self.consume_write_token(
                 &confirmation,
                 write.clock.now_utc(),
                 BusinessCode::ConfirmationRequired,
-            )
-            .await?;
-        }
-        let policy = self.step_up_policy(target.operation()).await?;
-        if policy.required {
-            self.consume_write_token(
-                &ConfirmationConsume {
-                    token: write.step_up_token,
-                    session: auth.session_token,
-                    method: target.operation().grant_method(),
-                    target: target.target(),
-                    change: &target.grant_change(policy),
-                    revision: target.revision(),
-                },
-                write.clock.now_utc(),
-                BusinessCode::StepUpRequired,
             )
             .await?;
         }

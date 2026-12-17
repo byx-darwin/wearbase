@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use super::{SqlStore, recover_api_error};
 use crate::{
-    domain::{ApiError, audit::AuditWrite, confirmation::credential_digest, totp::Check},
+    domain::{ApiError, audit::AuditWrite, confirmation::credential_digest},
     proto::admin::v1,
     store::{
         SessionRecord,
@@ -53,10 +53,7 @@ impl SqlStore {
             }
             self.lock_totp_binding(user_id).await?;
             let binding = self.totp_binding(user_id).await?.ok_or_else(expired)?;
-            let step = binding.fresh_step(&request.code, now, Check::OldDevice)?;
             let response = ReplacementTicket::issue(&binding, session, expires_at)?;
-            self.record_totp_step(user_id, step, now, Check::OldDevice)
-                .await?;
             Ok(response)
         })
         .await
@@ -70,7 +67,6 @@ impl SqlStore {
         &self,
         session: &SessionRecord,
         ticket: &ReplacementTicket,
-        code: &str,
         now: OffsetDateTime,
         event: Option<&AuditWrite>,
     ) -> Result<(), ApiError> {
@@ -79,15 +75,11 @@ impl SqlStore {
             let user_id = &session.user_id;
             self.lock_totp_binding(user_id).await?;
             let binding = self.totp_binding(user_id).await?.ok_or_else(expired)?;
-            let replacement = ticket.verify(&binding, code, now)?;
+            let replacement = ticket.verify(&binding, now)?;
             let secret = laravel::crypt::encrypt_string(replacement.secret.expose_secret())
                 .map_err(unavailable)?;
-            let step = replacement
-                .last_step
-                .and_then(|step| i64::try_from(step).ok())
-                .ok_or_else(ApiError::internal)?;
             db::query!(
-                "UPDATE totp_bindings SET secret = {secret}, last_step = {step} WHERE user_id = \
+                "UPDATE totp_bindings SET secret = {secret}, last_step = NULL WHERE user_id = \
                  {user_id}"
             )
             .update()

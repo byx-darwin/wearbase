@@ -18,14 +18,14 @@ Astryx 是 WearBase 管理平台的界面与交互基础。日常开发从[平�
 | 人员和部门 | `IamService.ListUsers/UpdateUser` 查询及更新姓名、部门和启停状态。成功登录更新最后登录时间。停用在一次数据库事务内吊销会话，角色和企业身份保留。 `AccessService.ListDepartments/SaveDepartment` 维护层级和成员数，保护仍有引用的部门。 |
 | 实例初始化和企业身份 | 部署管理员选定企业微信、钉钉或飞书并初始化首位管理员。 `AuthService.StartLogin/CompleteEnterpriseLogin` 处理企业授权与身份校验，验证器通过 `BeginTotpBinding/VerifyTotp` 完成首次绑定或后续登录。企业平台仍由部署配置选择。 |
 | 开通和审批 | `AccessService.ListDepartments/Apply/GetApplication/ListApplications/Review` 使用企业核验凭证。已配置目录时可选部门，批准时写入新用户。审批列表可按状态、姓名或编号筛选，详情随列表展开。现有审批与角色分配守卫继续生效。 |
-| 个人详情 | `AuthService.StartTotpReplacement/VerifyTotpReplacementIdentity/BeginTotpReplacement/ConfirmTotpReplacement` 对同一企业身份重验，核对旧动态码并确认新设备。 `ProfileService.GetEmail/SendEmailCode/ConfirmEmail` 经 SMTP 验证个人邮箱。当前 SMTP 使用既有测试通道与收件白名单。 |
-| 角色和权限字典 | `IamService.ListRoles/ListPermissions/AssignRole/SetRolePermissions` 继续使用版本校验、变更预览、服务器权限上限、二次验证和审计。内置管理员可为角色限制可授予角色和实际 RPC；保存后受影响的人员重新登录。登录、退出、个人安全恢复及公共申请凭证继续使用各自的校验。 |
+| 个人详情 | `AuthService.StartTotpReplacement/VerifyTotpReplacementIdentity/BeginTotpReplacement/ConfirmTotpReplacement` 对同一企业身份重验，扫码保存后确认更换，下次登录验证新设备。 `ProfileService.GetEmail/SendEmailCode/ConfirmEmail` 经 SMTP 验证个人邮箱。当前 SMTP 使用既有测试通道与收件白名单。 |
+| 角色和权限字典 | `IamService.ListRoles/ListPermissions/AssignRole/SetRolePermissions` 继续使用版本校验、变更预览、服务器权限上限和审计。内置管理员可为角色限制可授予角色和实际 RPC；保存后受影响的人员重新登录。登录、退出、个人安全恢复及公共申请凭证继续使用各自的校验。 |
 | 菜单规则和 API 资源 | `IamService.ListMenuRules/SaveMenuRule` 查询、保存和恢复内置菜单的名称、排序及导航可见性。保存使用版本校验并写入审计，菜单规则入口保留在主导航，直接访问页面仍须满足原授权。 `IamService.ListApiResources` 返回实际 JSON 和 Protobuf 入口及角色接口范围信息。 |
 | 存储桶与命名位置 | `StorageService.ListProviders/GetTopology/SaveTopology` 管理支持的供应商、桶和位置。桶和位置均有稳定 ID，引用中的桶受删除保护。 `GetProviderConfig/SetProviderConfig` 维护同一供应商的连接凭据。首屏没有测试读写操作入口，既有受保护深链接仍可访问。 |
 | 短信模板和验证码场景 | `NotificationService.ListProviders/ListTemplates/SaveTemplate/PreviewTemplate/ListSmsScenes/SaveSmsScene` 使用实际供应商、模板和持久化场景。场景绑定含单个 `code` 变量的国内短信模板，保存有效期、重发间隔和失败次数。 \`StartSmsSceneTest/VerifySmsSceneTest\` 供本地承运商夹具使用，记录摘要和尝试状态，校验成功后凭证立即失效。已有阿里云、腾讯云和 SMTP 连接及测试结果可查看。 |
 | 审计与限流 | `AuditService.ListEvents` 按请求 ID 等条件查询真实审计。 `RateLimitService.ListRules/GetRule/SetDefaultRule/SetRule` 管理全局默认值、接口覆盖、恢复默认和个人额度。修改全局默认后，继承项重新计数，单接口覆盖及个人计数沿用现有窗口。JSON 和 Protobuf 共用 Redis 计数，个人额度由当前服务端会话识别。 |
 
-角色权限编辑支持委派范围及已注册受保护 RPC 的调用范围，差异预览和逐笔 TOTP 覆盖两种配置。角色接口范围的设置会使受影响成员重新登录。
+角色权限编辑支持委派范围及已注册受保护 RPC 的调用范围，差异预览和确认 覆盖两种配置。角色接口范围的设置会使受影响成员重新登录。
 
 ## 升级边界
 

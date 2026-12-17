@@ -330,7 +330,7 @@ message VerifyTotpReplacementIdentityResponse {
 
 message BeginTotpReplacementRequest {
   string challenge = 1;
-  // Six-digit code from the currently enrolled authenticator.
+  // Legacy field. Omit on write. Only login consumes an authenticator code.
   string code = 2;
 }
 
@@ -343,7 +343,7 @@ message BeginTotpReplacementResponse {
 
 message ConfirmTotpReplacementRequest {
   string ticket = 1;
-  // Six-digit code from the newly provisioned authenticator.
+  // Legacy field. Omit on write. Only login consumes an authenticator code.
   string code = 2;
 }
 

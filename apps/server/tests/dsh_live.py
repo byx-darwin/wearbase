@@ -55,7 +55,7 @@ class DshLive(agent_ops.IncidentTest):
         self.assertRegex(version, r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
         self.post("ingest", dict(event_id=key, category="server.restart", summary="restart", version=version))
         self.wait_status("awaiting_review")
-        headers, secret = pg.PgAcceptanceTest._bind_step_up_admin(self, self.address)
+        headers, _, _ = pg.PgAcceptanceTest._bind_admin(self, self.address)
         base = "/api/admin/v1/AuditService/"
 
         def call(method, data):
@@ -69,7 +69,7 @@ class DshLive(agent_ops.IncidentTest):
         self.assertEqual(agent_ops.digest(detail["patch"]), detail["patchSha256"])
         call("ReviewIncident", dict(id=key, expectedRevision=detail["incident"]["revision"],
                                     decision="approve", patchSha256=detail["patchSha256"],
-                                    code=pg.totp_code(secret, time.time()), reviewNote="fixture"))
+                                    reviewNote="fixture"))
         self.wait_status("prepared")
         result = call("GetIncident", {"id": key})
         self.assertEqual(result["reviewerId"], "admin")

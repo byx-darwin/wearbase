@@ -116,7 +116,7 @@ fn config_view(
     })
 }
 
-pub(super) async fn prepare_config_change(
+async fn prepare_config_change(
     state: &AppState,
     auth: &WriteAuth<'_>,
     change: IntegrationChange<'_>,
@@ -200,17 +200,12 @@ async fn set_config(
         request.storage_connection.as_ref(),
         request.smtp_connection.as_ref(),
     )?;
-    let change = IntegrationChange::new(
-        request.provider,
-        &request.credential_ref,
-        request.expected_revision,
-        connection,
-    )?;
+    let change =
+        IntegrationChange::new(provider, &request.credential_ref, request.expected_revision)?;
     let auth = write_auth(principal, session, &required);
     let managed_ciphertext = prepare_config_change(state, &auth, change, connection).await?;
     let write = SensitiveWrite {
         confirmation: None,
-        step_up_token: super::iam::step_up_token(request.step_up_token.as_deref()),
         clock: state.clock.as_ref(),
         audit,
     };

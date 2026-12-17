@@ -96,12 +96,7 @@ describe("Roles sensitive write pending reconciliation", () => {
           diff: { target: "viewer", before: { permissions: ["user:read"] }, after: { permissions: ["user:read"] } },
         },
       }))
-      .mockRejectedValueOnce(new ApiError(403, 40303, "step_up_required"))
       .mockResolvedValueOnce({ revision: "2", permissions: ["user:read"] });
-    const stepUpToken = "a".repeat(32);
-    const verify = vi.spyOn(api, "verifyStepUp").mockResolvedValue({
-      stepUpToken, expiresAt: "2030-01-01T00:02:00Z",
-    });
     const reverify = vi.spyOn(api, "getSession");
     renderRoles();
     fireEvent.focus(window);
@@ -111,16 +106,13 @@ describe("Roles sensitive write pending reconciliation", () => {
     fireEvent.click(editors[0]);
     fireEvent.click(await screen.findByRole("button", { name: "保存" }));
     fireEvent.click(await screen.findByRole("button", { name: "确认修改" }));
-    const code = await screen.findByRole("textbox", { name: "6 位验证码" });
-    fireEvent.change(code, { target: { value: "123456" } });
-    fireEvent.click(screen.getByRole("button", { name: "验证并保存" }));
     await screen.findByText("权限已更新");
     const change = { roleId: "viewer", permissions: ["user:read"], expectedRevision: "1" };
-    expect(verify).toHaveBeenCalledWith({ code: "123456", setRolePermissions: change });
-    expect(commit).toHaveBeenLastCalledWith({ ...change, confirmationToken: "initial-preview", stepUpToken });
+    expect(commit).toHaveBeenCalledTimes(2);
+    expect(commit).toHaveBeenLastCalledWith({ ...change, confirmationToken: "initial-preview" });
   });
 
-  it("should display the grant scope in the preview and keep it bound through TOTP and save", async () => {
+  it("should display the grant scope in the preview and keep it bound through save", async () => {
     const role = { ...VIEWER_ROLE, canEditGrantScope: true };
     const scoped = { inherited: false, roleIds: ["viewer"] };
     const rpcScope = { inherited: false, rpcNames: ["IamService/ListUsers"] };
@@ -147,15 +139,10 @@ describe("Roles sensitive write pending reconciliation", () => {
           },
         },
       }))
-      .mockRejectedValueOnce(new ApiError(403, 40303, "step_up_required"))
       .mockImplementationOnce(async () => {
         saved = true;
         return { revision: "2", permissions: ["user:read"], grantScope: scoped, rpcScope };
       });
-    const ticket = "b".repeat(32);
-    const verify = vi.spyOn(api, "verifyStepUp").mockResolvedValue({
-      stepUpToken: ticket, expiresAt: "2030-01-01T00:02:00Z",
-    });
     renderRoles();
     fireEvent.click((await screen.findAllByRole("button", { name: "编辑权限" }))[0]);
     fireEvent.change(screen.getByRole("combobox", { name: "角色授予范围" }), { target: { value: "limited" } });
@@ -167,16 +154,11 @@ describe("Roles sensitive write pending reconciliation", () => {
     fireEvent.click(await screen.findByRole("button", { name: "保存" }));
     expect(await screen.findByText("可授予角色", { selector: ".card-row__label" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "确认修改" }));
-    fireEvent.change(await screen.findByRole("textbox", { name: "6 位验证码" }), { target: { value: "123456" } });
-    fireEvent.click(screen.getByRole("button", { name: "验证并保存" }));
     await screen.findByText("权限已更新");
-    expect(verify).toHaveBeenCalledWith({
-      code: "123456",
-      setRolePermissions: { roleId: "viewer", expectedRevision: "1", permissions: ["user:read"], grantScope: scoped, rpcScope },
-    });
+    expect(commit).toHaveBeenCalledTimes(2);
     expect(commit).toHaveBeenLastCalledWith({
       roleId: "viewer", expectedRevision: "1", permissions: ["user:read"], grantScope: scoped, rpcScope,
-      confirmationToken: "grant-scope-preview", stepUpToken: ticket,
+      confirmationToken: "grant-scope-preview",
     });
   });
 

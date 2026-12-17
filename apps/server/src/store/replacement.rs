@@ -11,7 +11,6 @@ use super::{ChallengePurpose, ChallengeRecord, SessionRecord, Store, TotpBinding
 use crate::{
     domain::{
         ApiError, BusinessCode, TotpSecret, audit::AuditWrite, confirmation::credential_digest,
-        totp::Check,
     },
     proto::admin::v1,
 };
@@ -72,7 +71,6 @@ impl ReplacementTicket {
     pub(crate) fn verify(
         &self,
         binding: &TotpBinding,
-        code: &str,
         now: OffsetDateTime,
     ) -> Result<TotpBinding, ApiError> {
         let current = credential_digest(binding.secret.expose_secret())?;
@@ -81,10 +79,9 @@ impl ReplacementTicket {
         {
             return Err(expired());
         }
-        let step = Check::NewDevice.verify(&self.secret, code, now, None)?;
         Ok(TotpBinding {
             secret: SecretString::from(self.secret.clone()),
-            last_step: Some(step),
+            last_step: None,
         })
     }
 }
@@ -148,10 +145,8 @@ impl Store {
                 let mut state = store.lock().await;
                 check_memory_session(&state, session, now)?;
                 check_challenge(state.challenges.get(&request.challenge), session, now)?;
-                let binding = state.totp.get_mut(&session.user_id).ok_or_else(expired)?;
-                let step = binding.fresh_step(&request.code, now, Check::OldDevice)?;
+                let binding = state.totp.get(&session.user_id).ok_or_else(expired)?;
                 let response = ReplacementTicket::issue(binding, session, expires_at)?;
-                binding.last_step = Some(step);
                 state.challenges.remove(&request.challenge);
                 Ok(response)
             }
@@ -167,7 +162,6 @@ impl Store {
         &self,
         session: &SessionRecord,
         ticket: &ReplacementTicket,
-        code: &str,
         now: OffsetDateTime,
         event: Option<&AuditWrite>,
     ) -> Result<(), ApiError> {
@@ -176,7 +170,7 @@ impl Store {
                 let mut state = store.lock().await;
                 check_memory_session(&state, session, now)?;
                 let binding = state.totp.get(&session.user_id).ok_or_else(expired)?;
-                let replacement = ticket.verify(binding, code, now)?;
+                let replacement = ticket.verify(binding, now)?;
                 let keys = state
                     .sessions
                     .values()
@@ -192,7 +186,7 @@ impl Store {
             }
             Self::Sql(store) => {
                 store
-                    .confirm_totp_replacement(session, ticket, code, now, event)
+                    .confirm_totp_replacement(session, ticket, now, event)
                     .await
             }
         }

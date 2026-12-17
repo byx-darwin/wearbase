@@ -299,7 +299,7 @@ class AdminApiTest(unittest.TestCase):
         _, filtered = self.request("POST", route, {"search": "directory", "status": "REJECTED"}, headers)
         self.assertEqual(filtered["data"].get("items", []), [])
 
-    def test_should_rotate_authenticator_only_after_reauthentication_and_both_codes(self):
+    def test_should_rotate_authenticator_after_enterprise_reauthentication_without_extra_codes(self):
         self.start_server()
         prefix = "/api/admin/v1/AuthService/"
         origin = "https://admin.example.test"
@@ -335,13 +335,12 @@ class AdminApiTest(unittest.TestCase):
         call("VerifyTotpReplacementIdentity", callback, reauth_browser, 401)
         old_code = totp_code(old_secret, now)
         call("VerifyTotp", {"challenge": challenge, "code": old_code}, status=401)
-        call("BeginTotpReplacement", {"challenge": challenge, "code": ""}, browser, 401)
-        _, pending = call("BeginTotpReplacement", {"challenge": challenge, "code": old_code}, browser)
-        call("BeginTotpReplacement", {"challenge": challenge, "code": old_code}, browser, 401)
-        call("ConfirmTotpReplacement", {"ticket": pending["ticket"], "code": ""}, browser, 401)
+        _, pending = call("BeginTotpReplacement", {"challenge": challenge}, browser)
+        call("BeginTotpReplacement", {"challenge": challenge}, browser, 401)
+        call("ConfirmTotpReplacement", {"ticket": "wrong"}, browser, 401)
         current_login = login_challenge()
         call("VerifyTotp", {"challenge": current_login, "code": totp_code(old_secret, now + 30)})
-        device = {"ticket": pending["ticket"], "code": totp_code(pending["secret"], now - 30)}
+        device = {"ticket": pending["ticket"]}
         confirmed, _ = call("ConfirmTotpReplacement", device, browser)
         request_id = confirmed.getheader("X-Request-Id")
         self.assertTrue(request_id)
@@ -503,7 +502,7 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(response.status, 401)
         self.assertEqual(invalid_proof, unauthenticated)
 
-    def test_should_require_role_step_up_even_without_a_diff_preview(self):
+    def test_should_assign_role_without_step_up_or_a_diff_preview(self):
         self.start_server(SENSITIVE_CONFIRMATION="false")
         _, cookies = self.login("admin-code")
         headers = {
@@ -511,14 +510,13 @@ class AdminApiTest(unittest.TestCase):
             "X-CSRF-Token": cookies["XSRF-TOKEN"],
             "Origin": "https://admin.example.test",
         }
-        response, denied = self.request(
+        response, assigned = self.request(
             "POST", "/api/admin/v1/IamService/AssignRole",
             {"userId": "admin_reviewer", "roleId": "viewer", "expectedRevision": "1"}, headers,
         )
-        self.assertEqual(response.status, 403, denied)
-        self.assertEqual(denied, {"code": 40303, "msg": "step_up_required"})
+        self.assertEqual(response.status, 200, assigned)
 
-    def test_should_require_step_up_for_permission_changes_and_allow_explicit_policy_updates(self):
+    def test_should_change_permissions_without_step_up_and_reject_reactivation(self):
         self.start_server(SENSITIVE_CONFIRMATION="false")
         _, cookies = self.login("admin-code")
         headers = {
@@ -528,19 +526,17 @@ class AdminApiTest(unittest.TestCase):
         }
         operation = {"roleId": "viewer", "permissions": ["user:read", "role:read"], "expectedRevision": "1"}
         write = "/api/admin/v1/IamService/SetRolePermissions"
-        response, denied = self.request("POST", write, operation, headers)
-        self.assertEqual(response.status, 403, denied)
-        self.assertEqual(denied["code"], 40303)
 
         security = "/api/admin/v1/SecurityService/"
         response, policy_data = self.request("POST", security + "ListStepUpPolicies", {}, headers)
         self.assertEqual(response.status, 200, policy_data)
         policies = {item["operation"]: item for item in policy_data["data"]["items"]}
-        self.assertTrue(policies["ASSIGN_ROLE"]["required"])
-        self.assertTrue(policies["SET_ROLE_PERMISSIONS"]["required"])
+        self.assertFalse(any(item["required"] for item in policies.values()))
         policy = {"operation": "SET_ROLE_PERMISSIONS", "ttlSeconds": 45,
                   "expectedRevision": policies["SET_ROLE_PERMISSIONS"]["revision"]}
         response, invalid = self.request("POST", security + "SetStepUpPolicy", policy, headers)
+        self.assertEqual(response.status, 400, invalid)
+        response, invalid = self.request("POST", security + "SetStepUpPolicy", {**policy, "required": True}, headers)
         self.assertEqual(response.status, 400, invalid)
         response, saved = self.request("POST", security + "SetStepUpPolicy", {**policy, "required": False}, headers)
         self.assertEqual(response.status, 200, saved)

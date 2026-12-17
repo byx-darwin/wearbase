@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use super::{SqlStore, recover_api_error};
 use crate::{
-    domain::{ApiError, BusinessCode, audit::AuditWrite, totp::Check},
+    domain::{ApiError, BusinessCode, audit::AuditWrite},
     proto::admin::v1::{
         IncidentDetail, IncidentSummary, ListIncidentsRequest, ListIncidentsResponse,
         ReviewIncidentRequest,
@@ -155,7 +155,7 @@ impl SqlStore {
         db::transaction(async |_tx| {
             self.authorize_incident(auth, clock, "AuditService/ReviewIncident")
                 .await?;
-            // Lock the exact reviewed revision before consuming the one-time code.
+            // Lock the exact reviewed revision before applying the decision.
             let row = db::query!(
                 "SELECT id, category, summary, request_id, version, occurrences, created_at, \
                  updated_at,
@@ -182,15 +182,7 @@ impl SqlStore {
             {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
             }
-            let check = Check::Incident(&audit.event.request_id);
-            let binding = self
-                .totp_binding(auth.operator_user_id)
-                .await?
-                .ok_or_else(|| check.reject(clock.now_utc(), "missing_binding"))?;
             let now = clock.now_utc();
-            let step = binding.fresh_step(&request.code, now, check)?;
-            self.record_totp_step(auth.operator_user_id, step, now, check)
-                .await?;
             let timestamp = now.unix_timestamp();
             let note = request.review_note.as_deref().unwrap_or_default().trim();
             let count = db::query!(

@@ -871,7 +871,7 @@ pub(crate) async fn verify_step_up(app: Inject<AppState>, request: Request) -> R
         Ok(principal) => principal,
         Err(err) => return error(err),
     };
-    match service::security::verify_step_up(&app, &principal, &session.token, &body).await {
+    match service::security::verify_step_up(&app, &principal, &session.token, &body) {
         Ok(response) => success(
             json!({"stepUpToken": response.step_up_token, "expiresAt": response.expires_at}),
         ),

@@ -563,8 +563,7 @@ async fn dispatch_inner(
             check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
             let response =
-                service::security::verify_step_up(state, &principal, &session.token, &request)
-                    .await?;
+                service::security::verify_step_up(state, &principal, &session.token, &request)?;
             Ok(PbOutcome::ok(&response, request_id))
         }
 

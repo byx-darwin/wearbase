@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../api";
 import { ApiError } from "../../api/errors";
 import { integrationApi, type ActiveProvider } from "../../api/integrations";
 import { useSessionQueryKey } from "../../auth/queryKeys";
@@ -9,7 +8,7 @@ import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { Field } from "../../components/Field";
 import { ListState } from "../../components/ListState";
-import { StepUpDialog } from "../../components/StepUpDialog";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import type { IntegrationConfig, IntegrationConfigChange, ManagedSmtpConfig, ManagedStorageConfig, StorageCredentials } from "../../generated";
 import { IntegrationError, providerNames } from "./ResultLookup";
 
@@ -79,7 +78,6 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
       : Boolean(target.region && target.bucket && target.objectPrefix && (!pairRequired || havePair) && (changedTarget || havePair))
     : Boolean(credentialRef && credentialRef !== current?.credentialRef);
   const formDisabled = busy || needsRefresh || confirmation !== null;
-  const confirmError = error instanceof ApiError ? error.userMessage() : error ? "验证失败，请重试。" : null;
 
   function clearManagedDraft() {
     setTargetDraft(undefined);
@@ -109,8 +107,8 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
     }
   }
 
-  async function write(change: IntegrationConfigChange, stepUpToken?: string) {
-    const updated = await integrationApi.setConfig(provider, { ...change, stepUpToken });
+  async function write(change: IntegrationConfigChange) {
+    const updated = await integrationApi.setConfig(provider, { ...change, stepUpToken: undefined });
     await queryClient.cancelQueries({ queryKey, exact: true });
     queryClient.setQueryData<IntegrationConfig>(queryKey, updated);
     resetDraft();
@@ -146,31 +144,19 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
         credentials: haveSmtpPair ? smtpCredentials : undefined,
       } : undefined,
     };
-    setBusy(true);
     setError(null);
     setNotice("");
-    try {
-      await write(change);
-    } catch (failure) {
-      if (failure instanceof ApiError && failure.isStepUpRequired()) {
-        setConfirmation(change);
-        setCredentials(emptyCredentials);
-        setSmtpCredentials(emptySmtpCredentials);
-      } else {
-        handleError(failure);
-      }
-    } finally {
-      setBusy(false);
-    }
+    setConfirmation(change);
+    setCredentials(emptyCredentials);
+    setSmtpCredentials(emptySmtpCredentials);
   }
 
-  async function verify(code: string) {
+  async function confirmSave() {
     if (!confirmation || busy || blocked) return;
     setBusy(true);
     setError(null);
     try {
-      const grant = await api.verifyStepUp({ code, integrationConfig: confirmation });
-      await write(confirmation, grant.stepUpToken);
+      await write(confirmation);
     } catch (failure) {
       handleError(failure);
     } finally {
@@ -261,8 +247,9 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
               <Button type="submit" loading={busy} disabled={blocked || formDisabled || !changed}>保存配置</Button>
             )}
             {confirmation ? (
-              <StepUpDialog title="验证配置变更" confirmLabel="验证并保存" busy={busy} error={confirmError}
-                onVerify={(code) => void verify(code)} onCancel={cancelConfirmation}>
+              <ConfirmDialog open title="确认配置变更" confirmLabel="确认保存" busy={busy}
+                onConfirm={() => void confirmSave()} onCancel={cancelConfirmation}>
+                <IntegrationError error={error} />
                 {confirmedMail ? <SmtpSummary settings={confirmedMail} /> : confirmedTarget ? (
                   <dl className="integration-result">
                     <div><dt>存储提供方</dt><dd>{providerNames[provider]}</dd></div>
@@ -271,7 +258,7 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
                     <div><dt>对象前缀</dt><dd>{confirmedTarget.objectPrefix}</dd></div>
                   </dl>
                 ) : <p>为 {providerNames[provider]} 使用凭据引用 <strong>{confirmation.credentialRef}</strong>。</p>}
-              </StepUpDialog>
+              </ConfirmDialog>
             ) : null}
           </div>
         </form>
