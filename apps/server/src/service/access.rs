@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, Permission},
+    domain::{ApiError, BusinessCode, FieldError, Permission, audit::AuditWrite},
     proto::admin::v1,
     service::{AppState, Principal},
     store::{ApplicationListQuery, ConfirmationConsume, WriteAuth},
@@ -51,7 +51,7 @@ pub(crate) async fn apply_in_department(
 
     let outcome = state
         .store
-        .apply(&subject, &display_name, department_id)
+        .apply(&subject, &display_name, department_id, now)
         .await?;
 
     Ok(v1::ApplyResponse {
@@ -197,9 +197,7 @@ pub(crate) async fn list_applications(
 /// is presented).
 #[allow(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "review mirrors the proto RPC signature and combines authorization, preview, and \
-              commit"
+    reason = "review mirrors the proto RPC signature"
 )]
 pub async fn review(
     state: &AppState,
@@ -213,6 +211,45 @@ pub async fn review(
     confirmation_token: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<v1::ReviewResponse, ApiError> {
+    review_with_audit(
+        state,
+        principal,
+        session_token,
+        &v1::ReviewRequest {
+            application_id: application_id.to_owned(),
+            decision: decision as i32,
+            role_id: role_id.map(str::to_owned),
+            note: note.map(str::to_owned),
+            expected_revision,
+            confirmation_token: confirmation_token.map(str::to_owned),
+        },
+        now,
+        None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "preview and commit share the same normalized request"
+)]
+pub(crate) async fn review_with_audit(
+    state: &AppState,
+    principal: &Principal,
+    session_token: &str,
+    request: &v1::ReviewRequest,
+    now: OffsetDateTime,
+    audit: Option<&AuditWrite>,
+) -> Result<v1::ReviewResponse, ApiError> {
+    let application_id = request.application_id.as_str();
+    let decision = v1::ReviewDecision::try_from(request.decision).unwrap_or_default();
+    let role_id = request.role_id.as_deref().filter(|value| !value.is_empty());
+    let note = request.note.as_deref().filter(|value| !value.is_empty());
+    let expected_revision = request.expected_revision;
+    let confirmation_token = request
+        .confirmation_token
+        .as_deref()
+        .filter(|value| !value.is_empty());
     if !principal.can(Permission::AccessReview) {
         return Err(ApiError::new(BusinessCode::PermissionDenied));
     }
@@ -270,7 +307,7 @@ pub async fn review(
         if let Some(token) = confirmation_token {
             match state
                 .store
-                .review(
+                .review_with_audit(
                     application_id,
                     decision,
                     role_id,
@@ -286,6 +323,7 @@ pub async fn review(
                         revision: expected_revision,
                     }),
                     now,
+                    audit,
                 )
                 .await
             {
@@ -317,7 +355,7 @@ pub async fn review(
 
     let outcome = state
         .store
-        .review(
+        .review_with_audit(
             application_id,
             decision,
             role_id,
@@ -326,6 +364,7 @@ pub async fn review(
             &auth,
             None,
             now,
+            audit,
         )
         .await?;
     Ok(review_response(&outcome))

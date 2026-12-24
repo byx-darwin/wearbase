@@ -187,6 +187,7 @@ async fn dispatch_audited(
     }
     let outcome = match operation {
         SensitiveOperation::AssignRole => apply_audited!(service::iam::assign_role_with_audit),
+        SensitiveOperation::ReviewApplication => apply_audited!(service::access::review_with_audit),
         SensitiveOperation::ReviewIncident => apply_audited!(service::ops_admin::review),
         SensitiveOperation::UpdateUser => apply_audited!(service::user_directory::update),
         SensitiveOperation::SaveDepartment => apply_audited!(service::departments::save),
@@ -424,34 +425,6 @@ async fn dispatch_inner(
             let response = service::access::list_applications(state, &principal, &request).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
-        "AccessService/Review" => {
-            let request: v1::ReviewRequest = decode(body)?;
-            let session = resolve_session(state, metadata, now).await?;
-            check_write_binding(state, metadata, &session)?;
-            let principal = principal_for(state, &session).await?;
-            let role_id = request.role_id.as_deref().filter(|role| !role.is_empty());
-            let note = request.note.as_deref().filter(|note| !note.is_empty());
-            let confirmation_token = request
-                .confirmation_token
-                .as_deref()
-                .filter(|token| !token.is_empty());
-            let decision = v1::ReviewDecision::try_from(request.decision).unwrap_or_default();
-            let response = service::access::review(
-                state,
-                &principal,
-                &session.token,
-                &request.application_id,
-                decision,
-                role_id,
-                note,
-                request.expected_revision,
-                confirmation_token,
-                now,
-            )
-            .await?;
-            Ok(PbOutcome::ok(&response, request_id))
-        }
-
         // ── IamService ───────────────────────────────────────────────────
         "IamService/ListUsers" => {
             let request: v1::ListUsersRequest = decode(body)?;

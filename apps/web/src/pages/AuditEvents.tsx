@@ -28,6 +28,7 @@ export const methodLabels: Record<AuditMethod, string> = {
   AUDIT_METHOD_SAVE_SMS_SCENE: "保存短信验证码场景",
   AUDIT_METHOD_SET_NOTIFICATION_CONFIG: "保存通知渠道配置",
   AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT: "更换登录验证器",
+  AUDIT_METHOD_REVIEW_APPLICATION: "审批开通申请",
   AUDIT_METHOD_REVIEW_INCIDENT: "审批事件补丁",
   AUDIT_METHOD_UPDATE_USER: "变更用户资料",
   AUDIT_METHOD_SAVE_DEPARTMENT: "保存组织部门",

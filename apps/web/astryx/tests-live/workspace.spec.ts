@@ -71,7 +71,15 @@ test(`approve, edit and disable a new applicant at ${width}px`, async ({ page })
     document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )).toBe(0);
   await page.screenshot({ path: test.info().outputPath(`workbench-${width}.png`) });
-  await page.goto('/admin/access/review');
+  const navigate = async (path: string) => {
+    const toggle = page.getByRole('button', { name: '打开导航' });
+    if (await toggle.isVisible()) await toggle.click();
+    await page.locator(`nav a[href="${path}"]:visible`).first().click();
+  };
+  const count = page.locator('.wb-dashboard__metric').filter({ hasText: '用户总数' }).locator('dd');
+  await expect(count).toHaveText(/^\d+$/);
+  const before = Number(await count.textContent());
+  await navigate('/admin/access/review');
   const application = page.getByRole('button', { name: /联调员工/ });
   await expect(page.getByText(applicationId, { exact: true })).toBeVisible();
   await application.click();
@@ -92,7 +100,8 @@ test(`approve, edit and disable a new applicant at ${width}px`, async ({ page })
   const applicant = (await listUsers()).find(user => user.displayName === '联调员工');
   if (!applicant?.userId) throw new Error('Approved user should exist in the live API');
   expect(applicant).toMatchObject({ departmentId, roleIds: [] });
-  await page.goto('/admin/users');
+  await navigate('/admin/users');
+  await expect(page.getByRole('heading', { name: '用户管理', exact: true }).first()).toBeVisible();
   await expect(page.getByText('联调员工', { exact: true }).filter({ visible: true })).toBeVisible();
   const editRow = page.getByRole('button', { name: '编辑 联调员工', exact: true });
   const editCard = page.locator('.card-rows .card-row').filter({ hasText: '联调员工' })
@@ -108,6 +117,10 @@ test(`approve, edit and disable a new applicant at ${width}px`, async ({ page })
   const saved = (await listUsers()).find(user => user.userId === applicant.userId);
   expect(saved).toMatchObject({ displayName: '联调员工（已更新）', status: 'DISABLED', departmentId, roleIds: [] });
   await page.screenshot({ path: test.info().outputPath(`disabled-${width}.png`) });
+  await navigate('/admin');
+  await expect(count).toHaveText(String(before + 1));
+  await expect(page.getByText('审批开通申请', { exact: true })).toBeVisible();
+  await expect(page.getByText('变更用户资料', { exact: true })).toBeVisible();
   expect(demoRequests).toEqual([]);
   await expect.poll(() => page.evaluate(async () =>
     'serviceWorker' in navigator ? (await navigator.serviceWorker.getRegistrations()).length : 0,

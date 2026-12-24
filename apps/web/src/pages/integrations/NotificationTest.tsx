@@ -3,7 +3,7 @@ import { Eye, Pencil, Plus, RefreshCw } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../api/errors";
 import { integrationApi, validProviderTemplateId, type NotificationProvider } from "../../api/integrations";
-import { useSessionQueryKey } from "../../auth/queryKeys";
+import { useRefreshAfterWrite, useSessionQueryKey } from "../../auth/queryKeys";
 import { useRateLimit } from "../../auth/ratelimit";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
@@ -269,8 +269,8 @@ export function NotificationTest({ provider, canManage, canSend, tabs, providerC
 }) {
   const queryClient = useQueryClient();
   const { blocked } = useRateLimit();
+  const refreshAfterWrite = useRefreshAfterWrite();
   const queryKey = useSessionQueryKey(["notification-templates", provider]);
-  const scenesKey = useSessionQueryKey(["sms-scenes"]);
   const query = useQuery({ queryKey, queryFn: () => integrationApi.listTemplates(provider), retry: false });
   const [selected, setSelected] = useState<string>();
   const [editor, setEditor] = useState<{ id?: string }>();
@@ -297,7 +297,7 @@ export function NotificationTest({ provider, canManage, canSend, tabs, providerC
     });
     setEditor(undefined);
     setNotice("模板已保存。");
-    void queryClient.invalidateQueries({ queryKey: scenesKey });
+    if (isSms) refreshAfterWrite("sms-scenes");
   }
 
   const onRetry = () => { void refresh().catch(setReadError); };

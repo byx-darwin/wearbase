@@ -4,7 +4,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react"
 import { api } from "../api";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
 import type { Application, Role } from "../api/types";
-import { useSessionQueryKey } from "../auth/queryKeys";
+import { useRefreshAfterWrite, useSessionQueryKey } from "../auth/queryKeys";
 import { useRateLimit } from "../auth/ratelimit";
 import { hasPermission, useSession } from "../auth/session";
 import { isConfirmationExpired } from "../lib/confirmation";
@@ -68,6 +68,7 @@ export function Review() {
   const canAssign = hasPermission(session, "user:role:assign");
   const canReadRoles = hasPermission(session, "role:read");
 
+  const refreshAfterWrite = useRefreshAfterWrite();
   const rolesKey = useSessionQueryKey(["roles"]);
   // 角色下拉需要 role:read（独立于 access:review / user:role:assign）。
   const rolesQuery = useAllPages<Role>(
@@ -219,6 +220,11 @@ export function Review() {
     };
   }
 
+  function refreshDecision(approved: boolean) {
+    refreshAfterWrite("access-applications", "audit-events", "dashboard-recent-audit");
+    if (approved) refreshAfterWrite("users", "departments");
+  }
+
   // 核对权威状态：写入结果未明、确认过期、冲突或读取失败时，只读重读并按最新状态展示。
   // 先废弃旧确认凭据并关闭旧差异弹窗，用冻结目标单飞读取，避免重复读取与过期差异残留。
   async function reconcile(explicitId?: string, manual = false) {
@@ -234,6 +240,7 @@ export function Review() {
       const fresh = await fetchApplication(id, manual);
       showApplication(fresh);
       if (fresh.status !== "PENDING") {
+        refreshDecision(fresh.status === "APPROVED");
         setResultKind("success");
         setResultMessage(describeOutcome(fresh));
       } else {
@@ -320,8 +327,8 @@ export function Review() {
             ? "申请已批准，角色未分配。"
             : "申请已拒绝。",
       );
+      refreshDecision(base.decision === "APPROVE");
       await reconcileAfterSave(base.applicationId);
-      void queryClient.invalidateQueries({ queryKey: listKey });
     } catch (err) {
       await handleWriteError(err, base);
     } finally {

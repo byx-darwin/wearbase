@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
 import type { AssignRoleRequest, Role, User } from "../api/types";
-import { useSessionQueryKey } from "../auth/queryKeys";
+import { useRefreshAfterWrite, useSessionQueryKey } from "../auth/queryKeys";
 import { useRateLimit } from "../auth/ratelimit";
 import { hasPermission, useSession } from "../auth/session";
 import { isConfirmationExpired } from "../lib/confirmation";
@@ -66,6 +66,7 @@ export function Users() {
   const canReadRoles = hasPermission(session, "role:read");
   const { blocked } = useRateLimit();
 
+  const refreshAfterWrite = useRefreshAfterWrite();
   const usersKey = useSessionQueryKey(["users"]);
   const rolesKey = useSessionQueryKey(["roles"]);
 
@@ -272,6 +273,7 @@ export function Users() {
     setAssignError(null);
     try {
       await api.assignRole(assignment);
+      refreshAfterWrite("audit-events", "dashboard-recent-audit");
       // 写入已成功：冻结为「已保存」待核对态，并立即只读核对权威状态。
       const targetUserId = assignment.userId;
       const targetRoleId = assignment.roleId;
@@ -446,6 +448,7 @@ export function Users() {
         onSaved={() => {
           setEditing(undefined);
           setNotice({ kind: "success", text: "用户资料已保存" });
+          refreshAfterWrite("audit-events", "dashboard-recent-audit");
           void usersQuery.refetchManual();
           void directory.refetch();
         }} /> : null}

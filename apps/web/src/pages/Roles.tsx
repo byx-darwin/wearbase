@@ -5,7 +5,7 @@ import { api } from "../api";
 import { listApiResources } from "../api/catalog";
 import { ApiError, type ConfirmationRequiredData } from "../api/errors";
 import type { PermissionInfo, Role, RoleGrantScope, RoleRpcScope, SetRolePermissionsRequest } from "../api/types";
-import { useSessionQueryKey } from "../auth/queryKeys";
+import { useRefreshAfterWrite, useSessionQueryKey } from "../auth/queryKeys";
 import { useRateLimit } from "../auth/ratelimit";
 import { hasPermission, useSession } from "../auth/session";
 import { isConfirmationExpired } from "../lib/confirmation";
@@ -98,6 +98,7 @@ export function Roles() {
   const canReadPermissions = hasPermission(session, "permission:read");
   const { blocked } = useRateLimit();
 
+  const refreshAfterWrite = useRefreshAfterWrite();
   const rolesKey = useSessionQueryKey(["roles"]);
   const permissionsKey = useSessionQueryKey(["permissions"]);
 
@@ -308,6 +309,7 @@ export function Roles() {
     setSaveError(null);
     try {
       await api.setRolePermissions(request);
+      refreshAfterWrite("audit-events", "dashboard-recent-audit");
       const targetRoleId = request.roleId;
       const intended = [...request.permissions];
       if (sessionId) {

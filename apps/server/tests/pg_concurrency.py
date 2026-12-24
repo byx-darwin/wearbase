@@ -915,6 +915,12 @@ class PgUpgradeTest(unittest.TestCase):
             WHERE u.id = 'upgrade-user' ORDER BY r.id, rp.permission_code;
             SELECT subject, display_name, status, revision FROM access_applications WHERE id = 'upgrade-request';
         """
+        has_audit = fetch(database.dsn, "SELECT to_regclass('admin_audit_events') IS NOT NULL;") == "t"
+        if has_audit:
+            run_psql(database.dsn, """
+                INSERT INTO admin_audit_events (request_id, actor_user_id, method, occurred_at, outcome, business_code)
+                VALUES ('old-role', 'upgrade-user', 'AUDIT_METHOD_ASSIGN_ROLE', 1, 'AUDIT_OUTCOME_SUCCEEDED', 200);
+            """)
         before = fetch(database.dsn, snapshot)
         self.assertEqual(len(before.splitlines()), 2)
         applied = "SELECT count(*) FROM migrations;"
@@ -938,6 +944,14 @@ class PgUpgradeTest(unittest.TestCase):
             """), "a" * 32 + "|4|approved|2|0|t|t")
         self.assertGreater(int(fetch(database.dsn, applied)), initial_count, "baseline has no pending migrations")
         self.assertEqual(fetch(database.dsn, snapshot), before)
+        if has_audit:
+            self.assertEqual(fetch(database.dsn, """
+                SELECT actor_user_id, method, business_code FROM admin_audit_events WHERE request_id = 'old-role';
+            """), "upgrade-user|AUDIT_METHOD_ASSIGN_ROLE|200")
+        run_psql(database.dsn, """
+            INSERT INTO admin_audit_events (request_id, actor_user_id, method, occurred_at, outcome, business_code)
+            VALUES ('new-review', 'upgrade-user', 'AUDIT_METHOD_REVIEW_APPLICATION', 2, 'AUDIT_OUTCOME_SUCCEEDED', 200);
+        """)
         self.assertEqual(fetch(database.dsn, """
             SELECT grantable_role_ids IS NULL AND allowed_rpcs IS NULL FROM roles WHERE id = 'upgrade-role';
         """), "t")
@@ -1202,6 +1216,7 @@ class PgAcceptanceTest(unittest.TestCase):
             "name": "测试验证码", "provider": "ALIYUN_SMS", "templateId": "fixture-otp",
             "ttlSeconds": 300, "resendSeconds": 60, "maxAttempts": 2,
         }})
+        self.assertTrue(sms("ListSmsScenes", {}).get("fixtureTestsAvailable"))
         target = "13800000000"
         payload = {"sceneId": scene["id"], "target": target}
         issued = sms("StartSmsSceneTest", payload)
@@ -1226,6 +1241,11 @@ class PgAcceptanceTest(unittest.TestCase):
             f"SELECT attempts FROM admin_sms_scene_challenges WHERE id = {sql_literal(challenge_id)};"), "0")
         sms("StartSmsSceneTest", {**payload, "target": "13900000000"}, 503)
         sms("StartSmsSceneTest", {**payload, "target": "13900000000"}, 429)
+        run_psql(self.database.dsn, """
+            DELETE FROM role_permissions WHERE role_id='admin' AND permission_code='notification:test';
+        """)
+        self.assertFalse(sms("ListSmsScenes", {}).get("fixtureTestsAvailable"))
+        sms("StartSmsSceneTest", payload, 403)
 
     def test_should_persist_sms_scene_metadata_and_distinct_audit(self):
         root = "/api/admin/v1/NotificationService/"
@@ -1311,6 +1331,94 @@ class PgAcceptanceTest(unittest.TestCase):
             session_headers={"Cookie": "wb_session=user-directory-session"})
         self.assertEqual(response.status, 401)
 
+    def test_should_order_reapplications_and_audit_initial_role_atomically(self):
+        dsn = self.database.dsn
+
+        def call(method, body, headers=None, status=200):
+            response, raw = http_request("POST", "/api/admin/v1/" + method, body, headers)
+            self.assertEqual(response.status, status, envelope(raw).get("msg"))
+            return response, envelope(raw).get("data", {})
+
+        def proof():
+            response, start = call("AuthService/StartLogin", {"purpose": "APPLY"})
+            _, profile = call("AuthService/CompleteEnterpriseLogin",
+                {"state": start["state"], "code": "reviewer-code"},
+                {"Cookie": "wb_login_nonce=" + cookies_of(response)["wb_login_nonce"]})
+            return profile["applicationProof"]
+
+        def apply(status=200):
+            _, result = call("AccessService/Apply", {"applicationProof": proof(), "displayName": "New member"},
+                             status=status)
+            return result.get("applicationId")
+
+        first = apply()
+        self.assertEqual(apply(), first)
+        response, _ = call("AccessService/Review", {"applicationId": first, "decision": "REJECT", "expectedRevision": "1"})
+        _, events = call("AuditService/ListEvents", {"requestId": response.getheader("X-Request-Id")})
+        self.assertEqual([row["method"] for row in events["items"]], ["AUDIT_METHOD_REVIEW_APPLICATION"])
+        run_psql(dsn, "UPDATE access_applications SET created_at = NULL WHERE status = 'REJECTED'")
+        second = apply()
+        _, latest = call("AccessService/GetApplication", {"applicationProof": proof()}, {"Cookie": ""})
+        self.assertEqual(latest["applicationId"], second)
+        _, listing = call("AccessService/ListApplications", {"pageSize": 1})
+        self.assertEqual(listing["items"][0]["applicationId"], second)
+        self.assertTrue(listing["items"][0].get("submittedAt"))
+        approve = tag_bytes(1, second.encode()) + tag_varint(2, 1) + tag_bytes(3, b"viewer") + tag_varint(5, 1)
+        review = "/pb/admin/v1/AccessService/Review"
+        run_psql(dsn, """ALTER TABLE admin_audit_events ADD CONSTRAINT fail_application_audit
+            CHECK (method <> 'AUDIT_METHOD_REVIEW_APPLICATION' OR business_code <> 200) NOT VALID""")
+        try:
+            self.assertEqual(pb_request(review, approve)[0].status, 503)
+            self.assertEqual(fetch(dsn, "SELECT count(*) FROM users WHERE subject='admin_reviewer'"), "0")
+            self.assertEqual(fetch(dsn, "SELECT count(*) FROM user_roles WHERE user_id='admin_reviewer'"), "0")
+            self.assertEqual(fetch(dsn, "SELECT revision FROM access_applications WHERE status='PENDING'"), "1")
+        finally:
+            run_psql(dsn, "ALTER TABLE admin_audit_events DROP CONSTRAINT fail_application_audit")
+        response, _ = pb_request(review, approve)
+        self.assertEqual(response.status, 200)
+        request_id = response.getheader("X-Request-Id")
+        self.assertTrue(request_id)
+        _, events = call("AuditService/ListEvents", {"requestId": request_id})
+        self.assertEqual([(row["method"], row["businessCode"]) for row in events["items"]],
+                         [("AUDIT_METHOD_REVIEW_APPLICATION", 200)])
+        _, users = call("IamService/ListUsers", {})
+        user = next(row for row in users["items"] if row["userId"] == "admin_reviewer")
+        self.assertEqual((user["revision"], user["roleIds"]), ("2", ["viewer"]))
+        apply(409)
+        change = {"userId": "admin_reviewer", "displayName": "New member", "status": "DISABLED"}
+        call("IamService/UpdateUser", {**change, "expectedRevision": "1"}, status=409)
+        call("IamService/UpdateUser", {**change, "expectedRevision": "2"})
+        apply(409)
+
+    def test_should_reject_stale_provisioning_but_allow_closing_legacy_application(self):
+        dsn = self.database.dsn
+        run_psql(dsn, """
+            UPDATE users SET status='DISABLED' WHERE id='uA';
+            INSERT INTO access_applications(id, subject, display_name, status, revision)
+            SELECT 'legacy', subject, 'Legacy', 'PENDING', 1 FROM users WHERE id='uA';
+        """)
+        route = "/api/admin/v1/AccessService/Review"
+        decision = {"applicationId": "legacy", "expectedRevision": "1"}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        process, address = start_server(self.database, directory.name, REVIEW_CONFIRMATION="true")
+        self.addCleanup(self.stop_quota_process, process)
+        for server in (address, SERVER_ADDRESS):
+            response, raw = http_request("POST", route, {**decision, "decision": "APPROVE", "roleId": "viewer"},
+                                         address=server)
+            self.assertEqual((response.status, envelope(raw)["code"]), (409, 40902))
+        self.assertEqual(fetch(dsn, "SELECT count(*) FROM admin_confirmations"), "0")
+        self.assertEqual(fetch(dsn, "SELECT status FROM users WHERE id='uA'"), "DISABLED")
+        self.assertEqual(fetch(dsn, "SELECT status FROM access_applications WHERE id='legacy'"), "PENDING")
+        reject = {**decision, "decision": "REJECT"}
+        response, raw = http_request("POST", route, reject, address=address)
+        self.assertEqual((response.status, envelope(raw)["code"]), (409, 40901))
+        preview_id = sql_literal(response.getheader("X-Request-Id"))
+        self.assertEqual(fetch(dsn, f"SELECT count(*) FROM admin_audit_events WHERE request_id={preview_id}"), "0")
+        reject["confirmationToken"] = envelope(raw)["data"]["confirmationToken"]
+        self.assertEqual(http_request("POST", route, reject, address=address)[0].status, 200)
+        self.assertEqual(fetch(dsn, "SELECT status FROM access_applications WHERE id='legacy'"), "REJECTED")
+
     def test_should_list_and_provision_departments_through_json_and_protobuf(self):
         base = "/api/admin/v1/"
         response, raw = http_request("POST", base + "AccessService/SaveDepartment", {"name": "Operations"})
@@ -1341,6 +1449,10 @@ class PgAcceptanceTest(unittest.TestCase):
                                    tag_bytes(1, b"dept-app-1") + tag_varint(2, 1) + tag_varint(5, 1))
         self.assertEqual(response.status, 409)
         self.assertEqual(pb_business(raw)["code"], 40902)
+        conflict_id = sql_literal(response.getheader("X-Request-Id"))
+        self.assertEqual(fetch(self.database.dsn, f"""
+            SELECT method, actor_user_id, business_code FROM admin_audit_events WHERE request_id={conflict_id}
+        """), "AUDIT_METHOD_REVIEW_APPLICATION|admin|40902")
         self.assertEqual(fetch(self.database.dsn,
             "SELECT revision FROM access_applications WHERE id = 'dept-app-1'"), "2")
         self.assertEqual(fetch(self.database.dsn, "SELECT department_id FROM users WHERE id = 'dept-fixture'"), department_id)

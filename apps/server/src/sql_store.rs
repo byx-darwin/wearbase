@@ -84,6 +84,60 @@ impl SqlStore {
 
     // ── Applications ───────────────────────────────────────────────────────
 
+    // Called under the same write lock as account management and approval.
+    // Admission checks that filter out disabled users cannot be used here.
+    async fn ensure_new_subject(subject: &str) -> Result<(), ApiError> {
+        use laravel::db;
+        if db::query!("SELECT id FROM users WHERE subject = {subject} OR id = {subject} LIMIT 1")
+            .use_write_connection()
+            .select_one()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?
+            .is_some()
+        {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        Ok(())
+    }
+
+    // Only called inside the approval transaction. Creating the user starts
+    // revision 1, assigning an initial role advances it to 2.
+    async fn provision_user(
+        existing: ApplicationRecord,
+        role: Option<&str>,
+    ) -> Result<(), ApiError> {
+        use laravel::db;
+        let subject = existing.subject;
+        let display_name = existing.display_name;
+        let department_id = existing.department_id;
+        let user_revision = if role.is_some() { 2_i64 } else { 1 };
+        let inserted = db::query!(
+            "INSERT INTO users (id, subject, display_name, status, revision, department_id) \
+             VALUES ({subject}, {subject}, {display_name}, 'ACTIVE', {user_revision}, \
+             {department_id}) ON CONFLICT DO NOTHING"
+        )
+        .insert()
+        .await
+        .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+        if inserted.rows_affected() != 1 {
+            return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        if let Some(role) = role {
+            let added = db::query!(
+                "INSERT INTO user_roles (user_id, role_id) VALUES ({subject}, {role}) ON CONFLICT \
+                 DO NOTHING"
+            )
+            .insert()
+            .await
+            .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
+            if added.rows_affected() != 1 {
+                return Err(ApiError::new(BusinessCode::RevisionConflict));
+            }
+            Self::revoke_scoped_recipient_sessions(&subject, role).await?;
+        }
+        Ok(())
+    }
+
     /// Records a pending application, or returns the existing pending record.
     ///
     /// The partial unique index on `(subject) WHERE status = 'PENDING'` makes this
@@ -105,6 +159,7 @@ impl SqlStore {
         let id = crate::domain::totp::random_hex(16)?;
         db::transaction(async |_tx| {
             self.lock_sensitive_write().await?;
+            Self::ensure_new_subject(subject).await?;
             if let Some(department) = department_id
                 && !self.department_exists(department).await?
             {
@@ -112,8 +167,10 @@ impl SqlStore {
             }
             db::query!(
                 "INSERT INTO access_applications (id, subject, display_name, department_id, \
-                 status, revision)
-                 VALUES ({id}, {subject}, {display_name}, {department_id}, 'PENDING', 1)
+                 status, revision, created_at, updated_at)
+                 VALUES ({id}, {subject}, {display_name}, {department_id}, 'PENDING', 1,
+                         statement_timestamp() AT TIME ZONE 'UTC', statement_timestamp() AT TIME \
+                 ZONE 'UTC')
                  ON CONFLICT (subject) WHERE status = 'PENDING' DO NOTHING"
             )
             .insert()
@@ -171,7 +228,7 @@ impl SqlStore {
         let offset = i64::try_from(query.offset).map_err(|_| ApiError::internal())?;
         let rows = db::query!(
             "SELECT id, subject, display_name, status, role_id, note, revision, department_id,
-                    EXTRACT(EPOCH FROM created_at)::bigint AS submitted_seconds
+                    FLOOR(EXTRACT(EPOCH FROM created_at))::bigint AS submitted_seconds
              FROM access_applications
              WHERE (CAST({status} AS text) IS NULL OR status = {status})
                AND (strpos(lower(display_name), {query.search}) > 0
@@ -208,7 +265,8 @@ impl SqlStore {
         use laravel::db;
         let row = db::query!(
             "SELECT id, subject, display_name, status, role_id, note, revision, department_id \
-             FROM access_applications WHERE subject = {subject} ORDER BY created_at DESC LIMIT 1"
+             FROM access_applications WHERE subject = {subject}
+             ORDER BY (status = 'PENDING') DESC, created_at DESC NULLS LAST, id DESC LIMIT 1"
         )
         .select_one()
         .await
@@ -268,6 +326,9 @@ impl SqlStore {
             }
             if application.revision != expected_revision {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
+            }
+            if decision == ReviewDecision::Approve {
+                Self::ensure_new_subject(&application.subject).await?;
             }
             if decision == ReviewDecision::Approve
                 && let Some(role_id) = role_id
@@ -329,7 +390,7 @@ impl SqlStore {
         clippy::too_many_arguments,
         reason = "review mirrors the proto RPC signature with confirmation binding"
     )]
-    pub async fn review(
+    pub(crate) async fn review(
         &self,
         application_id: &str,
         decision: ReviewDecision,
@@ -339,6 +400,7 @@ impl SqlStore {
         auth: &WriteAuth<'_>,
         confirmation: Option<ConfirmationConsume<'_>>,
         now: OffsetDateTime,
+        audit: Option<&AuditWrite>,
     ) -> Result<ReviewOutcome, ApiError> {
         use laravel::db;
         let status = match decision {
@@ -374,6 +436,9 @@ impl SqlStore {
             if existing.revision != expected_revision {
                 return Err(ApiError::new(BusinessCode::RevisionConflict).into());
             }
+            if decision == ReviewDecision::Approve {
+                Self::ensure_new_subject(&existing.subject).await?;
+            }
 
             // Approve-with-role re-checks the role and the operator's live
             // grantable scope here, inside the same transaction.
@@ -406,8 +471,10 @@ impl SqlStore {
 
             let updated = db::query!(
                 "UPDATE access_applications SET status = {status_name}, role_id = {role}, note = \
-                 {note}, revision = {new_revision} WHERE id = {application_id} AND status = \
-                 'PENDING' AND revision = {expected_revision}"
+                 {note}, revision = {new_revision}, updated_at = statement_timestamp() AT TIME \
+                 ZONE 'UTC'
+                 WHERE id = {application_id} AND status = 'PENDING' AND revision = \
+                 {expected_revision}"
             )
             .update()
             .await
@@ -417,31 +484,11 @@ impl SqlStore {
             }
 
             if decision == ReviewDecision::Approve {
-                let subject = existing.subject.clone();
-                let display_name = existing.display_name.clone();
-                let department_id = existing.department_id;
-                db::query!(
-                    "INSERT INTO users (id, subject, display_name, status, revision, \
-                     department_id) VALUES ({subject}, {subject}, {display_name}, 'ACTIVE', 1, \
-                     {department_id}) ON CONFLICT (id) DO NOTHING"
-                )
-                .insert()
-                .await
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-                if role_assigned {
-                    let added = db::query!(
-                        "INSERT INTO user_roles (user_id, role_id) VALUES ({subject}, {role}) ON \
-                         CONFLICT DO NOTHING"
-                    )
-                    .insert()
-                    .await
-                    .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-                    if added.rows_affected() > 0 {
-                        Self::revoke_scoped_recipient_sessions(&subject, role).await?;
-                    }
-                }
+                Self::provision_user(existing, role_id.filter(|_| role_assigned)).await?;
             }
-
+            if let Some(event) = audit {
+                self.append_audit(&event.event).await?;
+            }
             Ok(ReviewOutcome {
                 status,
                 role_assigned,

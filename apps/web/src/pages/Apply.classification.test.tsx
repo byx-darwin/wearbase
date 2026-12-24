@@ -58,6 +58,16 @@ describe("Apply write error classification (B1)", () => {
     clearApplicationProof();
   });
 
+  it("should retire the spent proof and explain an existing account", async () => {
+    const submit = vi.spyOn(globalThis, "fetch").mockResolvedValue(errorResponse(409, 40902, "revision_conflict"));
+    renderApply();
+    await submitAs("已开通员工");
+    expect(await screen.findByText(/已有账号/)).toBeInTheDocument();
+    expect(getApplicationProof()).toBeNull();
+    expect(screen.queryByRole("button", { name: "提交申请" })).not.toBeInTheDocument();
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("should keep the proof and enter read-only pending when 503 carries 40001/invalid_field", async () => {
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")

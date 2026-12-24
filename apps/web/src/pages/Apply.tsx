@@ -112,14 +112,17 @@ export function Apply() {
         return;
       }
 
-      const proofRejected = err instanceof ApiError && err.isApplicationProofRejected();
+      const existingAccount = kind === "revision_conflict";
+      const proofRejected = existingAccount || (err instanceof ApiError && err.isApplicationProofRejected());
       if (!finish(proofRejected ? { displayName: trimmed, status: "none", ownerSubjectId: subjectId } : null) ||
           !isCurrentProof()) return;
 
       if (proofRejected) clearApplicationProof();
       if (!mounted.current) return;
       setErrorRequestId(requestId);
-      if (kind === "invalid_field" && err instanceof ApiError) {
+      if (existingAccount) {
+        setError("该企业身份已有账号，请直接登录。账号已停用时，请联系管理员。");
+      } else if (kind === "invalid_field" && err instanceof ApiError) {
         const fields = Object.fromEntries(err.fieldErrors().map(({ field, reason }) => [field, reason]));
         setFieldErrors(fields);
         if (Object.keys(fields).length === 0) setError(err.userMessage());

@@ -105,7 +105,7 @@ function isAuditEvent(value: unknown): boolean {
   return isAuditId(eventId) && typeof requestId === "string" &&
     /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
     (actorUserId === undefined || typeof actorUserId === "string") &&
-    (method === "AUDIT_METHOD_REVIEW_INCIDENT" || method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
+    (method === "AUDIT_METHOD_REVIEW_APPLICATION" || method === "AUDIT_METHOD_REVIEW_INCIDENT" || method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
       method === "AUDIT_METHOD_SET_STEP_UP_POLICY" || method === "AUDIT_METHOD_SET_STORAGE_CONFIG" ||
       method === "AUDIT_METHOD_SAVE_DEPARTMENT" || method === "AUDIT_METHOD_SAVE_MENU_RULE" ||
       method === "AUDIT_METHOD_SAVE_SMS_SCENE" || method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG" ||

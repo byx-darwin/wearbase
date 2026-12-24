@@ -25,10 +25,13 @@ pub(crate) async fn list(
 ) -> Result<ListSmsScenesResponse, ApiError> {
     let required = template_access(principal)?;
     let auth = write_auth(principal, session, &required);
-    state
+    let mut response = state
         .store
         .list_sms_scenes(&auth, state.clock.as_ref())
-        .await
+        .await?;
+    response.fixture_tests_available =
+        principal.can(Permission::NotificationTest) && state.integrations.sms_test_key().is_some();
+    Ok(response)
 }
 
 pub(crate) async fn save(

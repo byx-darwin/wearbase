@@ -50,6 +50,14 @@ impl AuditedInput for v1::SaveMenuRuleRequest {
     }
 }
 
+impl AuditedInput for v1::ReviewRequest {
+    fn submitted_confirmation(&self) -> bool {
+        self.confirmation_token
+            .as_ref()
+            .is_some_and(|token| !token.is_empty())
+    }
+}
+
 impl AuditedInput for v1::AssignRoleRequest {
     fn submitted_confirmation(&self) -> bool {
         self.confirmation_token

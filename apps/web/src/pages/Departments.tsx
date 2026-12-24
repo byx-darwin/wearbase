@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { ApiError } from "../api/errors";
-import { useSessionQueryKey } from "../auth/queryKeys";
+import { useRefreshAfterWrite, useSessionQueryKey } from "../auth/queryKeys";
 import { hasPermission, useSession } from "../auth/session";
 import { Alert } from "../components/Alert";
 import { Button } from "../components/Button";
@@ -25,6 +25,7 @@ export function Departments() {
   const { session } = useSession();
   const canRead = DIRECTORY_READ.some(permission => hasPermission(session, permission));
   const canManage = hasPermission(session, "department:manage");
+  const refreshAfterWrite = useRefreshAfterWrite();
   const key = useSessionQueryKey(["departments"]);
   const directory = useQuery({
     queryKey: key,
@@ -59,6 +60,7 @@ export function Departments() {
       });
       setEdit(undefined);
       setChanged(true);
+      refreshAfterWrite("audit-events", "dashboard-recent-audit");
       await directory.refetch();
     } catch (cause) {
       setError(cause instanceof ApiError && cause.isRevisionConflict()

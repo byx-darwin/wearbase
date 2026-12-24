@@ -18,6 +18,7 @@ pub(crate) enum SensitiveOperation {
     SaveDepartment,
     SaveMenuRule,
     UpdateUser,
+    ReviewApplication,
     ReviewIncident,
 }
 
@@ -31,6 +32,7 @@ impl SensitiveOperation {
             "StorageService/SaveTopology" => Some(Self::SaveStorageTopology),
             "NotificationService/SetChannelConfig" => Some(Self::SetNotificationConfig),
             "NotificationService/SaveSmsScene" => Some(Self::SaveSmsScene),
+            "AccessService/Review" => Some(Self::ReviewApplication),
             "AuditService/ReviewIncident" => Some(Self::ReviewIncident),
             "IamService/UpdateUser" => Some(Self::UpdateUser),
             "IamService/SaveMenuRule" => Some(Self::SaveMenuRule),
@@ -49,6 +51,7 @@ impl SensitiveOperation {
             Self::SetStorageConfig | Self::SaveStorageTopology => AuditMethod::SetStorageConfig,
             Self::SetNotificationConfig => AuditMethod::SetNotificationConfig,
             Self::SaveSmsScene => AuditMethod::SaveSmsScene,
+            Self::ReviewApplication => AuditMethod::ReviewApplication,
             Self::ReviewIncident => AuditMethod::ReviewIncident,
             Self::UpdateUser => AuditMethod::UpdateUser,
             Self::SaveDepartment => AuditMethod::SaveDepartment,

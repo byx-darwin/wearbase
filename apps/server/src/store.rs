@@ -42,6 +42,8 @@ pub struct MemoryStore {
 #[derive(Debug)]
 struct State {
     applications: HashMap<String, ApplicationRecord>,
+    // Insertion order breaks ties when several submissions use the same clock tick.
+    submissions: Vec<(String, OffsetDateTime)>,
     departments: HashMap<String, crate::proto::admin::v1::DepartmentItem>,
     users: HashMap<String, UserRecord>,
     roles: HashMap<String, RoleRecord>,
@@ -600,6 +602,14 @@ impl Default for MemoryStore {
     }
 }
 
+fn ensure_new_subject(state: &State, subject: &str) -> Result<(), ApiError> {
+    if state.users.contains_key(subject) || state.users.values().any(|user| user.subject == subject)
+    {
+        return Err(ApiError::new(BusinessCode::RevisionConflict));
+    }
+    Ok(())
+}
+
 fn provision_user(
     state: &mut State,
     subject: &str,
@@ -611,30 +621,26 @@ fn provision_user(
         .as_ref()
         .and_then(|id| state.roles.get(id))
         .is_some_and(|role| role.allowed_rpcs.is_some());
-    let user = state
-        .users
-        .entry(subject.to_owned())
-        .or_insert_with(|| UserRecord {
-            id: subject.to_owned(),
-            subject: subject.to_owned(),
-            display_name,
-            department_id,
-            last_login_at: None,
-            status: "ACTIVE".to_owned(),
-            role_ids: Vec::new(),
-            revision: 1,
-        });
-    if let Some(role) = granted
-        && !user.role_ids.contains(&role)
-    {
+    let mut user = UserRecord {
+        id: subject.to_owned(),
+        subject: subject.to_owned(),
+        display_name,
+        department_id,
+        last_login_at: None,
+        status: "ACTIVE".to_owned(),
+        role_ids: Vec::new(),
+        revision: 1,
+    };
+    if let Some(role) = granted {
         user.role_ids.push(role);
-        user.revision = user.revision.saturating_add(1);
+        user.revision += 1;
         if scoped_role && !user.role_ids.iter().any(|id| id == role_grants::ADMIN_ROLE) {
             state
                 .sessions
                 .retain(|_, session| session.user_id != subject);
         }
     }
+    state.users.insert(subject.to_owned(), user);
 }
 
 impl MemoryStore {
@@ -712,6 +718,7 @@ impl MemoryStore {
         Self {
             inner: Arc::new(Mutex::new(State {
                 applications: HashMap::new(),
+                submissions: Vec::new(),
                 departments: HashMap::new(),
                 users,
                 roles,
@@ -750,8 +757,10 @@ impl MemoryStore {
         subject: &str,
         display_name: &str,
         department_id: Option<&str>,
+        now: OffsetDateTime,
     ) -> Result<ApplyOutcome, crate::domain::ApiError> {
         let mut state = self.lock().await;
+        ensure_new_subject(&state, subject)?;
         if let Some(existing) = state
             .applications
             .values()
@@ -779,6 +788,7 @@ impl MemoryStore {
             note: None,
             revision: 1,
         };
+        state.submissions.push((id.clone(), now));
         state.applications.insert(id.clone(), application);
         Ok(ApplyOutcome {
             application_id: id,
@@ -793,10 +803,12 @@ impl MemoryStore {
 
     /// Looks up the application owned by a subject.
     pub async fn application_by_subject(&self, subject: &str) -> Option<ApplicationRecord> {
-        self.lock()
-            .await
-            .applications
-            .values()
+        let state = self.lock().await;
+        state
+            .submissions
+            .iter()
+            .rev()
+            .filter_map(|(id, _)| state.applications.get(id))
             .find(|app| app.subject == subject)
             .cloned()
     }
@@ -822,7 +834,7 @@ impl MemoryStore {
         clippy::too_many_arguments,
         reason = "review mirrors the proto RPC signature with confirmation binding"
     )]
-    pub async fn review(
+    async fn review(
         &self,
         application_id: &str,
         decision: ReviewDecision,
@@ -832,6 +844,7 @@ impl MemoryStore {
         auth: &WriteAuth<'_>,
         confirmation: Option<ConfirmationConsume<'_>>,
         now: OffsetDateTime,
+        audit: Option<&AuditWrite>,
     ) -> Result<ReviewOutcome, ApiError> {
         let mut state = self.lock().await;
         authorize_inner(&state, auth, now)?;
@@ -855,17 +868,8 @@ impl MemoryStore {
         if application.revision != expected_revision {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
-
-        if let Some(confirmation) = confirmation {
-            state.confirmations.consume(
-                confirmation.token,
-                confirmation.session,
-                confirmation.method,
-                confirmation.target,
-                confirmation.change,
-                confirmation.revision,
-                now,
-            )?;
+        if decision == ReviewDecision::Approve {
+            ensure_new_subject(&state, &application.subject)?;
         }
 
         // A role granted on approval must exist and stay inside the operator's
@@ -885,6 +889,18 @@ impl MemoryStore {
         } else {
             false
         };
+
+        if let Some(confirmation) = confirmation {
+            state.confirmations.consume(
+                confirmation.token,
+                confirmation.session,
+                confirmation.method,
+                confirmation.target,
+                confirmation.change,
+                confirmation.revision,
+                now,
+            )?;
+        }
 
         let (subject, display_name, department_id, granted, revision) = {
             let application = state
@@ -916,6 +932,9 @@ impl MemoryStore {
             );
         }
 
+        if let Some(event) = audit {
+            state.audit.append(event);
+        }
         Ok(ReviewOutcome {
             status,
             role_assigned,
@@ -1082,6 +1101,9 @@ impl MemoryStore {
         }
         if application.revision != expected_revision {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
+        }
+        if decision == ReviewDecision::Approve {
+            ensure_new_subject(&state, &application.subject)?;
         }
         if decision == ReviewDecision::Approve
             && let Some(role_id) = role_id
@@ -1649,9 +1671,10 @@ impl Store {
         subject: &str,
         display_name: &str,
         department_id: Option<&str>,
+        now: OffsetDateTime,
     ) -> Result<ApplyOutcome, ApiError> {
         match self {
-            Self::Memory(store) => store.apply(subject, display_name, department_id).await,
+            Self::Memory(store) => store.apply(subject, display_name, department_id, now).await,
             Self::Sql(store) => store.apply(subject, display_name, department_id).await,
         }
     }
@@ -1671,21 +1694,19 @@ impl Store {
         match self {
             Self::Memory(store) => {
                 let state = store.lock().await;
-                let mut applications = state
-                    .applications
-                    .values()
-                    .filter(|app| {
+                Ok(state
+                    .submissions
+                    .iter()
+                    .rev()
+                    .filter_map(|(id, submitted)| Some((state.applications.get(id)?, *submitted)))
+                    .filter(|(app, _)| {
                         query.status.is_none_or(|status| status == app.status)
                             && (app.display_name.to_lowercase().contains(query.search)
                                 || app.id.to_ascii_lowercase().contains(query.search))
                     })
-                    .collect::<Vec<_>>();
-                applications.sort_unstable_by(|left, right| right.id.cmp(&left.id));
-                Ok(applications
-                    .into_iter()
                     .skip(query.offset)
                     .take(query.limit)
-                    .map(|application| (application.clone(), None))
+                    .map(|(app, submitted)| (app.clone(), Some(submitted)))
                     .collect())
             }
             Self::Sql(store) => store.list_applications(query).await,
@@ -1719,6 +1740,36 @@ impl Store {
         confirmation: Option<ConfirmationConsume<'_>>,
         now: OffsetDateTime,
     ) -> Result<ReviewOutcome, ApiError> {
+        self.review_with_audit(
+            application_id,
+            decision,
+            role_id,
+            note,
+            expected_revision,
+            auth,
+            confirmation,
+            now,
+            None,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "review mirrors the proto RPC signature with confirmation binding"
+    )]
+    pub(crate) async fn review_with_audit(
+        &self,
+        application_id: &str,
+        decision: ReviewDecision,
+        role_id: Option<&str>,
+        note: Option<&str>,
+        expected_revision: i64,
+        auth: &WriteAuth<'_>,
+        confirmation: Option<ConfirmationConsume<'_>>,
+        now: OffsetDateTime,
+        audit: Option<&AuditWrite>,
+    ) -> Result<ReviewOutcome, ApiError> {
         match self {
             Self::Memory(store) => {
                 store
@@ -1731,6 +1782,7 @@ impl Store {
                         auth,
                         confirmation,
                         now,
+                        audit,
                     )
                     .await
             }
@@ -1745,6 +1797,7 @@ impl Store {
                         auth,
                         confirmation,
                         now,
+                        audit,
                     )
                     .await
             }

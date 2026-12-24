@@ -782,11 +782,23 @@ async fn test_role_grant_scope(
     );
     let user = data(browser.session(&viewer.cookie).await?).await?;
     let viewer_id = string_field(&user, "userId")?;
+    let directory = data(
+        browser
+            .json("IamService/ListUsers", json!({}), admin_session, admin_csrf)
+            .await?,
+    )
+    .await?;
+    let member = directory["items"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["userId"] == viewer_id))
+        .ok_or_else(|| anyhow::anyhow!("approved member missing from directory"))?;
+    let revision = string_field(member, "revision")?;
+    assert_eq!(revision, "2");
     rejected(
         browser
             .json(
                 "IamService/AssignRole",
-                json!({"userId":viewer_id,"roleId":"viewer","expectedRevision":"1"}),
+                json!({"userId":viewer_id,"roleId":"viewer","expectedRevision":revision}),
                 &viewer.cookie,
                 &viewer.csrf,
             )

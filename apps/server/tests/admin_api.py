@@ -263,6 +263,15 @@ class AdminApiTest(unittest.TestCase):
         response, body = request("AccessService/Review", {"applicationId": application_id,
                                  "decision": "APPROVE", "expectedRevision": "1"}, headers(reviewer))
         self.assertEqual(response.status, 200, body)
+        approved_id = response.getheader("X-Request-Id")
+        response, _ = request("AccessService/Review", "bad input", headers(reviewer))
+        self.assertEqual(response.status, 400)
+        for request_id, code in [(approved_id, 200), (response.getheader("X-Request-Id"), 40001)]:
+            self.assertTrue(request_id)
+            _, result = request("AuditService/ListEvents", {"requestId": request_id}, headers(admin))
+            self.assertEqual([(row["method"], row["actorUserId"], row["businessCode"])
+                              for row in result["data"]["items"]],
+                             [("AUDIT_METHOD_REVIEW_APPLICATION", "admin_reviewer", code)])
         response, body = request("IamService/ListUsers", {}, headers(admin))
         self.assertEqual(response.status, 200, body)
         fixture = next(row for row in body["data"]["items"] if row["displayName"] == "Department Fixture")
@@ -294,6 +303,7 @@ class AdminApiTest(unittest.TestCase):
         items = listing["data"].get("items", [])
         self.assertEqual([item["applicationId"] for item in items], [applied["data"]["applicationId"]])
         self.assertEqual(items[0]["displayName"], "Directory Fixture")
+        self.assertTrue(items[0].get("submittedAt"))
         self.assertNotIn("subject", items[0])
         self.assertNotIn("note", items[0])
         _, filtered = self.request("POST", route, {"search": "directory", "status": "REJECTED"}, headers)
@@ -392,6 +402,10 @@ class AdminApiTest(unittest.TestCase):
             {"applicationId": application["data"]["applicationId"], "decision": "APPROVE", "roleId": "viewer",
              "expectedRevision": "1"}, reviewer_browser)
         self.assertEqual((response.status, denied["code"]), (403, 40302))
+        _, result = self.request("POST", "/api/admin/v1/AuditService/ListEvents",
+                                 {"requestId": response.getheader("X-Request-Id")}, admin_browser)
+        self.assertEqual([(row["actorUserId"], row["businessCode"]) for row in result["data"]["items"]],
+                         [("admin_reviewer", 40302)])
 
     def test_should_apply_a_role_rpc_allowlist_on_authenticated_requests(self):
         self.start_server(SENSITIVE_CONFIRMATION="false")
@@ -457,6 +471,52 @@ class AdminApiTest(unittest.TestCase):
                     "data": {"fields": [{"field": "body", "reason": "too_large"}]},
                 })
                 self.assertTrue(response.getheader("X-Request-Id"))
+
+    def test_should_track_latest_application_and_protect_existing_accounts(self):
+        self.start_server(SENSITIVE_CONFIRMATION="false", RATE_LIMIT="1000")
+        _, admin = self.login("admin-code")
+        auth = {"Cookie": f"wb_session={admin['wb_session']}", "X-CSRF-Token": admin["XSRF-TOKEN"],
+                "Origin": "https://admin.example.test"}
+
+        def post(rpc, payload, headers=None, status=200):
+            response, result = self.request("POST", "/api/admin/v1/" + rpc, payload, headers)
+            self.assertEqual(response.status, status, result.get("msg"))
+            return response, result
+
+        def proof():
+            response, start = post("AuthService/StartLogin", {"purpose": "APPLY"})
+            nonce = self.cookies_of(response)["wb_login_nonce"]
+            _, result = post("AuthService/CompleteEnterpriseLogin",
+                {"state": start["data"]["state"], "code": "fixture-code"}, {"Cookie": f"wb_login_nonce={nonce}"})
+            return result["data"]["applicationProof"]
+
+        def apply(status=200):
+            _, result = post("AccessService/Apply", {"applicationProof": proof(), "displayName": "Latest"}, status=status)
+            if status == 409:
+                self.assertEqual(result["code"], 40902)
+                return None
+            return result["data"]["applicationId"]
+
+        first = apply()
+        self.assertEqual(apply(), first)
+        post("AccessService/Review", {"applicationId": first, "decision": "REJECT", "expectedRevision": "1"}, auth)
+        second = apply()
+        self.assertNotEqual(first, second)
+        _, latest = post("AccessService/GetApplication", {"applicationProof": proof()})
+        self.assertEqual(latest["data"]["applicationId"], second)
+        _, page = post("AccessService/ListApplications", {"pageSize": 1}, auth)
+        self.assertEqual(page["data"]["items"][0]["applicationId"], second)
+        _, page = post("AccessService/ListApplications", {"pageSize": 1, "pageToken": page["data"]["nextPageToken"]}, auth)
+        self.assertEqual(page["data"]["items"][0]["applicationId"], first)
+        post("AccessService/Review", {"applicationId": second, "decision": "APPROVE",
+              "expectedRevision": "1", "roleId": "viewer"}, auth)
+        apply(409)
+        _, users = post("IamService/ListUsers", {}, auth)
+        user = next(row for row in users["data"]["items"] if row["displayName"] == "Latest")
+        self.assertEqual(user["revision"], "2")
+        post("IamService/UpdateUser", {"userId": user["userId"], "status": "DISABLED",
+              "displayName": "Latest", "expectedRevision": "2"}, auth)
+        apply(409)
 
     def test_should_allow_correcting_display_name_without_spending_proof(self):
         self.start_server()

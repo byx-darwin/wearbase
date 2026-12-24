@@ -45,8 +45,7 @@ function SignIn({ session }: { session: typeof REVIEWER_SESSION }) {
   return null;
 }
 
-function renderReview(session = REVIEWER_SESSION) {
-  const queryClient = new QueryClient();
+function renderReview(session = REVIEWER_SESSION, queryClient = new QueryClient()) {
   return render(
     <QueryClientProvider client={queryClient}>
       <RateLimitProvider>
@@ -146,6 +145,33 @@ describe("Review confirmation expiry", () => {
     fireEvent.click(confirm);
     // 重复点击只提交一次（首次无令牌 + 一次带令牌确认）。
     await waitFor(() => expect(reviewSpy).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("Review cache consistency", () => {
+  it.each(["success", "lost-response"])("refreshes only the reviewing session after %s", async (result) => {
+    const client = new QueryClient({ defaultOptions: { queries: { refetchOnMount: false, retry: false } } });
+    const directory = vi.spyOn(api, "listDepartments").mockResolvedValue({ items: [] });
+    const list = vi.spyOn(api, "listAccessApplications").mockResolvedValue({ items: [], nextPageToken: "" });
+    vi.spyOn(api, "getApplication")
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce({ ...PENDING, status: "APPROVED", revision: "2" });
+    const review = vi.spyOn(api, "review");
+    if (result === "success") review.mockResolvedValue({ status: "APPROVED", roleAssigned: false, revision: "2" });
+    else review.mockRejectedValue(new ApiError(0, -1, "network_error", { network: true }));
+    renderReview(REVIEWER_SESSION, client);
+    await queryPendingApplication();
+    const sid = REVIEWER_SESSION.sessionId;
+    const inactive = [[sid, "users"], [sid, "access-applications", "APPROVED", "page2"],
+      [sid, "audit-events", "filter"], [sid, "dashboard-recent-audit"]];
+    for (const key of inactive) client.setQueryData(key, "old");
+    client.setQueryData(["other-session", "users"], "untouched");
+    fireEvent.click(screen.getByRole("button", { name: "批准" }));
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(directory).toHaveBeenCalledTimes(2);
+    for (const key of inactive) expect(client.getQueryData(key)).toBeUndefined();
+    expect(client.getQueryData(["other-session", "users"])).toBe("untouched");
+    expect(review).toHaveBeenCalledTimes(1);
   });
 });
 

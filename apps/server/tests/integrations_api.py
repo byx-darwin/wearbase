@@ -130,6 +130,8 @@ class IntegrationApiTest(unittest.TestCase):
             "name": "登录验证", "provider": "ALIYUN_SMS", "templateId": "otp",
             "ttlSeconds": 300, "resendSeconds": 60, "maxAttempts": 2,
         }}, headers)
+        _, scenes = self.post("NotificationService/ListSmsScenes", {}, headers)
+        self.assertTrue(scenes.get("fixtureTestsAvailable"))
         target = {"sceneId": scene["id"], "target": "13800000000"}
         self.post(start, {**target, "target": "13800000001"}, headers, http_status=400, business_code=40001)
         _, challenge = self.post(start, target, headers)

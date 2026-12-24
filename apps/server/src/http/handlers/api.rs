@@ -556,53 +556,20 @@ pub(crate) async fn list_access_applications(app: Inject<AppState>, request: Req
 }
 
 pub(crate) async fn review(app: Inject<AppState>, request: Request) -> Response {
-    let now = app.now();
-    if let Some(response) = check_rate_limit(&app, &request).await {
-        return response;
-    }
-    let body: v1::ReviewRequest = match parse_body(&request) {
-        Ok(body) => body,
-        Err(err) => return error(err),
-    };
-    let session = match resolve_session(&app, &request).await {
-        Ok(session) => session,
-        Err(err) => return error(err),
-    };
-    if let Err(err) = check_write_binding(&app, &request, &session) {
-        return error(err);
-    }
-    let principal = match service::resolve_principal(&app, &session).await {
-        Ok(principal) => principal,
-        Err(err) => return error(err),
-    };
-    let role_id = body.role_id.as_deref().filter(|role| !role.is_empty());
-    let note = body.note.as_deref().filter(|note| !note.is_empty());
-    let confirmation_token = body
-        .confirmation_token
-        .as_deref()
-        .filter(|token| !token.is_empty());
-    let decision = v1::ReviewDecision::try_from(body.decision).unwrap_or_default();
-    match service::access::review(
+    audited_write(
         &app,
-        &principal,
-        &session.token,
-        &body.application_id,
-        decision,
-        role_id,
-        note,
-        body.expected_revision,
-        confirmation_token,
-        now,
+        &request,
+        crate::domain::audit::SensitiveOperation::ReviewApplication,
+        service::access::review_with_audit,
+        |response| {
+            json!({
+                "status": status_name(response.status),
+                "roleAssigned": response.role_assigned,
+                "revision": response.revision.to_string(),
+            })
+        },
     )
     .await
-    {
-        Ok(response) => success(json!({
-            "status": status_name(response.status),
-            "roleAssigned": response.role_assigned,
-            "revision": response.revision.to_string(),
-        })),
-        Err(err) => error(err),
-    }
 }
 
 // ── IamService ─────────────────────────────────────────────────────────────
