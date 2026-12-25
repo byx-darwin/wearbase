@@ -442,6 +442,34 @@ describe("系统监控入口", () => {
     expect(within(table).getByText("4")).toBeVisible();
   });
 
+  it("依赖卡片使用整窗探测结果，首段缺耗时不补零，真实缺口仍提示", async () => {
+    const start = Date.now() - 900000;
+    let missing = false;
+    server.use(
+      http.post(monitor + "GetOverview", () => response({state:"ok",summary:{count:1}})),
+      http.post(monitor + "GetDependency", async ({request}) => {
+        const {kind} = await request.json() as {kind:string};
+        return response({
+          state:missing ? "partial" : "ok",
+          summary:{count:90,avgMs:kind === "postgres" ? 2.86 : 4.41,failureRatePct:0},
+          series:[{at:new Date(start).toISOString(),count:2},
+            {at:new Date(start+60000).toISOString(),count:6,avgMs:3}],
+        });
+      }),
+    );
+    renderAdmin("/admin/monitor/overview",perms(["dashboard","postgres","redis"]));
+    expect(await screen.findByRole("button",{name:/PostgreSQL 平均探测 2.86 ms · 失败率 0%/})).toBeVisible();
+    expect(await screen.findByRole("button",{name:/Redis 平均探测 4.41 ms · 失败率 0%/})).toBeVisible();
+    fireEvent.click(screen.getByText("查看依赖探测 · ms数据"));
+    const table = screen.getByRole("table",{name:"依赖探测 · ms"});
+    expect(within(table).getAllByText("—")).toHaveLength(2);
+    expect(within(table).queryByText("0 ms")).not.toBeInTheDocument();
+    missing = true;
+    fireEvent.click(screen.getByRole("button",{name:"刷新"}));
+    expect(await screen.findByRole("button",{name:/PostgreSQL 数据不完整/})).toBeVisible();
+    expect(await screen.findByRole("button",{name:/Redis 数据不完整/})).toBeVisible();
+  });
+
   it("计数和耗时跨分钟时保留全窗分位数，缺失的趋势值不补零", async () => {
     const now = Date.now();
     const series = [

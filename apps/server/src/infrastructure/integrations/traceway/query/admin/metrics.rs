@@ -107,6 +107,27 @@ fn incomplete(row: &MonitorPoint, dep: bool) -> bool {
                 || (!dep && row.p50_ms.is_none())))
 }
 
+// Traceway filters counters by sample time but stores histograms at the
+// start of a minute. A clipped first minute can therefore have only counts,
+// and a tail shorter than one probe interval can have only histograms.
+fn clipped_probe(
+    row: &MonitorPoint,
+    t: OffsetDateTime,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    probes: f64,
+) -> bool {
+    let period = dep::PROBE_INTERVAL.as_secs_f64();
+    if probes < ((to - from).as_seconds_f64() / period).floor() {
+        return false;
+    }
+    let timings = [row.avg_ms, row.p95_ms, row.p99_ms];
+    (t < from && row.count.is_some_and(|n| n > 0.) && timings.iter().all(Option::is_none))
+        || (row.count.is_none()
+            && (to - t).as_seconds_f64() < period
+            && timings.iter().all(Option::is_some))
+}
+
 #[derive(Default)]
 struct Bucket {
     values: Measures,
@@ -133,6 +154,55 @@ impl Bucket {
             });
         }
         self.project(kind, seconds)
+    }
+
+    fn append_trend(
+        &self,
+        series: BTreeMap<String, Self>,
+        kind: Option<&str>,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+        out: &mut MonitorResult,
+    ) -> Result<()> {
+        let dep = kind.is_some();
+        let mut totals = [0.; 3];
+        let mut last = None;
+        for (key, b) in series {
+            let t = instant(&key)?;
+            if t >= to || t + Duration::minutes(1) <= from {
+                continue;
+            }
+            let mut row = b.trend(kind, interval(t, from, to)?)?;
+            if incomplete(&row, dep)
+                && !(dep && clipped_probe(&row, t, from, to, self.values[0].unwrap_or_default()))
+            {
+                out.state = PARTIAL.into();
+            }
+            row.at = format(t.max(from))?;
+            for (sum, value) in totals.iter_mut().zip(b.values) {
+                *sum += value.unwrap_or_default();
+            }
+            // Probes run every ten seconds. Unlike HTTP traffic, an entire
+            // missing probe minute cannot be interpreted as an idle period.
+            if row.count.is_some_and(|n| n > 0.) {
+                if dep
+                    && last.map_or(t - from >= Duration::minutes(1), |prev| {
+                        t - prev > Duration::minutes(1)
+                    })
+                {
+                    out.state = PARTIAL.into();
+                }
+                last = Some(t);
+            }
+            out.series.push(row);
+        }
+        if !self.matches_totals(totals) || last.is_none() {
+            out.state = PARTIAL.into();
+        }
+        if dep && last.is_some_and(|t| to - t >= Duration::minutes(2)) {
+            out.state = "stale".into();
+        }
+        Ok(())
     }
 
     fn matches_totals(&self, totals: [f64; 3]) -> bool {
@@ -289,9 +359,18 @@ impl Projection<'_> {
             *p50.get_mut("aggregation").ok_or(BAD_DATA)? = "p50".into();
             measures.push(p50);
         }
+        // Traceway includes the upper bound. Keep the next minute out of
+        // both the dependency distribution and its trend, even for alerts.
+        let upper =
+            if dep && to.second() == 0 && to.nanosecond() == 0 && to - from > Duration::MICROSECOND
+            {
+                format(to - Duration::MICROSECOND)?
+            } else {
+                q.to.clone()
+            };
         let fetch = async |whole| {
             let _slot = self.reader.slots.acquire().await.map_err(|_| super::DOWN)?;
-            self.reader.batch(json!({"from":q.from,"to":q.to,"queries":measures,"wholeRange":whole,"intervalMinutes":1})).await
+            self.reader.batch(json!({"from":q.from,"to":upper,"queries":measures,"wholeRange":whole,"intervalMinutes":1})).await
         };
         let full = fetch(true).await?;
         if full.results.iter().any(|m| m.truncated_groups) {
@@ -321,41 +400,7 @@ impl Projection<'_> {
             out.state = PARTIAL.into();
         }
         let series = fetch(false).await?.admin_buckets(dep, false, true)?;
-        let mut totals = [0.; 3];
-        let mut last = None;
-        for (key, b) in series {
-            let t = instant(&key)?;
-            if t >= to || t + Duration::minutes(1) <= from {
-                continue;
-            }
-            let mut row = b.trend(kind, interval(t, from, to)?)?;
-            if incomplete(&row, dep) {
-                out.state = PARTIAL.into();
-            }
-            row.at = format(t.max(from))?;
-            for (sum, value) in totals.iter_mut().zip(b.values) {
-                *sum += value.unwrap_or_default();
-            }
-            // Probes run every ten seconds. Unlike HTTP traffic, an entire
-            // missing probe minute cannot be interpreted as an idle period.
-            if row.count.is_some_and(|n| n > 0.) {
-                if dep
-                    && last.map_or(t - from >= Duration::minutes(1), |prev| {
-                        t - prev > Duration::minutes(1)
-                    })
-                {
-                    out.state = PARTIAL.into();
-                }
-                last = Some(t);
-            }
-            out.series.push(row);
-        }
-        if !whole.matches_totals(totals) || last.is_none() {
-            out.state = PARTIAL.into();
-        }
-        if dep && last.is_some_and(|t| to - t >= Duration::minutes(2)) {
-            out.state = "stale".into();
-        }
+        whole.append_trend(series, kind, from, to, out)?;
         out.summary = Some(summary);
         Ok(())
     }

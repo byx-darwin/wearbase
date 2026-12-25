@@ -212,6 +212,91 @@ class AdminReadback(admin_api.AdminApiCase):
                 self.assertEqual([r.result() for r in requests], [503, 503])
                 self.assertEqual(len(calls), expected)
 
+    def test_should_distinguish_clipped_probe_minutes_from_missing_data(self):
+        # Traceway timestamps histograms at minute boundaries. The probe
+        # counter has finer timestamps, including samples in the first 23s.
+        def metrics(body):
+            whole = body["wholeRange"]
+            results = []
+            for item in body["queries"]:
+                latency = "duration" in item["name"]
+                if item["groupBy"] or "wearbase.failure" in item["tagFilters"]:
+                    values = {}
+                elif latency:
+                    values = {0: 0.011} if whole else {m: 0.007 for m in timings}
+                else:
+                    values = {0: total} if whole else counts
+                points = [{"timestamp": f"2026-01-01T00:{m:02}:00Z", "value": v} for m, v in values.items()]
+                results.append({"name": item["name"], "unit": "s" if latency else "",
+                                "series": {"__all__": points} if points else {}})
+            return {"results": results}
+
+        self.reply = metrics
+        for kind in ["postgres", "redis"]:
+            for offset, counts, timings, total, state in [
+                (37, {0: 2, 1: 6, 2: 6, 3: 4}, [1, 2, 3], 18, "ok"),
+                (5, {0: 5, 1: 6, 2: 7}, [1, 2, 3], 18, "ok"),
+                (10, {0: 5, 1: 6, 2: 7}, [1, 2, 3], 18, "partial"),
+                (36, {0: 2, 1: 6, 2: 6, 3: 3}, [1, 2, 3], 17, "partial"),
+                (38, {0: 2, 1: 6, 2: 6, 3: 4}, [1, 3], 18, "partial"),
+                (39, {0: 2, 1: 6, 2: 6, 3: 4}, [1, 2, 3], 19, "partial"),
+                (0, {0: 6, 1: 6, 2: 6}, [1, 2], 18, "partial"),
+                (40, {0: 2, 1: 6}, [1], 8, "stale"),
+            ]:
+                with self.subTest(kind=kind, offset=offset):
+                    window = {"from": f"2026-01-01T00:00:{offset:02}Z", "to": f"2026-01-01T00:03:{offset:02}Z"}
+                    data = self.query("GetDependency", kind=kind, **window)
+                    self.assertEqual(data["state"], state)
+                    self.assertEqual(data["summary"]["count"], total)
+                    self.assertEqual(data["summary"]["p95Ms"], 11)
+                    first, *_, tail = data["series"]
+                    self.assertEqual(first["at"], window["from"])
+                    self.assertEqual(first["count"], counts[0])
+                    self.assertIsNone(first.get("avgMs"))
+                    if offset == 5:
+                        self.assertIsNone(tail.get("count"))
+                        self.assertIsNone(tail.get("failureRatePct"))
+                        self.assertEqual(tail["avgMs"], 7)
+                        payload = (pg.tag_bytes(1, window["from"].encode()) + pg.tag_bytes(2, window["to"].encode())
+                                   + pg.tag_bytes(5, kind.encode()))
+                        res, raw = pg.pb_request("/pb/admin/v1/ObservabilityService/GetDependency", payload,
+                                                self.headers, address=self.address)
+                        self.assertEqual(res.status, 200)
+                        result = parse(raw)
+                        self.assertEqual(first_str(result, 1), state)
+                        points = [parse(p) for p in str_fields(result, 5)]
+                        self.assertEqual(len(points), len(data["series"]))
+                        self.assertIsNone(first_bytes(points[0], 6))  # avg_ms
+                        self.assertIsNone(first_bytes(points[-1], 4))  # count
+                        self.assertIsNone(first_bytes(points[-1], 14))  # failure_rate_pct
+
+    def test_should_exclude_next_probe_histogram_from_aligned_window(self):
+        def metrics(body):
+            # Traceway includes a histogram stamped exactly at its upper bound.
+            next_minute = body["to"] == "2026-01-01T00:03:00Z"
+            results = []
+            for q in body["queries"]:
+                duration = "duration" in q["name"]
+                if body["wholeRange"]:
+                    values = [(0.1 if next_minute else 0.002) if duration else 18]
+                else:
+                    values = [0.002 if duration else 6] * 3
+                    if next_minute and duration:
+                        values.append(0.1)
+                points = [{"timestamp": f"2026-01-01T00:0{i}:00Z", "value": v} for i, v in enumerate(values)]
+                empty = q["groupBy"] or "wearbase.failure" in q["tagFilters"]
+                results.append({"name": q["name"], "unit": "s" if duration else "",
+                                "series": {} if empty else {"__all__": points}})
+            return {"results": results}
+
+        self.reply = metrics
+        for kind in ["postgres", "redis"]:
+            with self.subTest(kind=kind):
+                data = self.query("GetDependency", kind=kind)
+                self.assertEqual(data["state"], "ok")
+                self.assertEqual(data["summary"]["p95Ms"], 2)
+                self.assertEqual(len(data["series"]), 3)
+
     def test_should_keep_full_window_when_histograms_and_counters_straddle_minutes(self):
         # A counter-only first minute and histogram-only tail, as seen on the
         # staging dependency charts. The partial end minutes are both in range.

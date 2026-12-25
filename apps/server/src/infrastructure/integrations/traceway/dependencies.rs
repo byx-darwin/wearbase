@@ -18,6 +18,7 @@ pub(super) const STAT: &str = "wearbase.dependency.sample";
 pub(super) const FIELD: &str = "wearbase.stat";
 pub(super) const KIND: &str = "wearbase.dependency";
 pub(super) const FAILURE: &str = "wearbase.failure";
+pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 type Values = BTreeMap<&'static str, f64>;
 
@@ -88,7 +89,7 @@ async fn run(app: Application, kind: &'static str, probes: Option<Probes>) {
         .config()
         .get::<Capture>()
         .map(|capture| capture.dependency(kind));
-    let mut timer = interval(Duration::from_secs(10));
+    let mut timer = interval(PROBE_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
