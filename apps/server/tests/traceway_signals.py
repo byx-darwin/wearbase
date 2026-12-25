@@ -429,6 +429,105 @@ class AdminReadback(admin_api.AdminApiCase):
                         point = parse(first_bytes(result, 5))
                         self.assertEqual(first_bytes(point, 6), struct.pack("<d", 10) if recovered else None)
 
+    def test_should_verify_clipped_rankings_by_rpc_before_sorting_and_paging(self):
+        audit, menu, session = "AuditService/ListIncidents", "IamService/ListMenuRules", "AuthService/GetSession"
+        stable = "AuthService/CompleteEnterpriseLogin"
+        start = "2026-01-01T00:50:00Z"
+        calls = []
+
+        def metrics(body):
+            calls.append(body)
+            wider = body["from"] == start and case != "aligned"
+            if wider and case == "failed":
+                return {"invalid": True}
+            counts = {session: 5, audit: 1, menu: 1}
+            timings = {session: (4, 0.01675)}
+            if wider or case in ("complete", "short sample"):
+                timings = {session: (5, 0.01667), menu: (1, 0.01274), audit: (1, 0.01852)}
+            if case == "short sample" and not wider:
+                timings[session] = (4, 0.01675)
+            counts[stable] = 2
+            timings[stable] = (2, 0.200 if wider else 0.005)
+            if wider:
+                counts["AuthService/StartLogin"] = 1
+                timings["AuthService/StartLogin"] = (1, 0.500)
+                if case == "outside":
+                    counts[audit], timings[audit] = 2, (2, 0.099)
+                if case == "wrong samples":
+                    timings[audit] = (2, 0.099)
+            results = []
+            for q in body["queries"]:
+                duration = "duration" in q["name"]
+                samples = q["aggregation"] == "count"
+                status = q["tagFilters"].get("wearbase.status_class")
+                if duration:
+                    values = {rpc: pair[0 if samples else 1] for rpc, pair in timings.items()}
+                elif status:
+                    values = {audit: 1} if status == "4xx" and not (wider and case == "errors") else {}
+                else:
+                    values = counts
+                unit = "count" if samples else ("s" if duration else "{request}")
+                results.append({"name": q["name"], "unit": unit, "series": {
+                    rpc: [{"timestamp": start, "value": value}] for rpc, value in values.items()}})
+                if wider and samples and case == "truncated":
+                    results[-1]["truncatedGroups"] = True
+                if wider and samples and case == "bad unit":
+                    results[-1]["unit"] = "s"
+            return {"results": results}
+
+        self.reply = metrics
+        for i, case in enumerate(["ok", "outside", "wrong samples", "errors", "failed", "truncated",
+                                  "complete", "short sample", "aligned", "page", "filtered", "bad unit"]):
+            with self.subTest(case=case):
+                calls.clear()
+                window = {"from": start if case == "aligned" else f"2026-01-01T00:50:{10+i}Z",
+                          "to": f"2026-01-01T01:05:{10+i}Z"}
+                options = {"limit": 1} if case == "page" else {}
+                if case == "filtered":
+                    options.update(audience="admin", rpc="List", status="4xx")
+                data = self.query("ListEndpoints", **window, **options)
+                complete = case in ("ok", "complete", "short sample", "page", "filtered")
+                self.assertEqual(data["state"], "ok" if complete else "partial")
+                rows = {item["rpc"]: item for item in data["items"]}
+                self.assertEqual(set(rows), {audit} if options else {audit, menu, session, stable})
+                if not options:
+                    self.assertEqual(rows[stable]["p95Ms"], 5)
+                self.assertEqual(rows[audit]["count"], 1)
+                self.assertEqual(rows[audit]["clientErrors"], 1)
+                self.assertEqual(len(calls), 1 if case in ("complete", "aligned") else 2)
+                for call in calls:
+                    self.assertTrue(call["wholeRange"])
+                    self.assertEqual(call["to"], window["to"])
+                    self.assertTrue(all(q["groupBy"] == "wearbase.rpc" for q in call["queries"]))
+                    self.assertEqual(call["queries"], calls[0]["queries"])
+                    if case == "filtered":
+                        self.assertTrue(all(q["tagFilters"]["wearbase.scope"] == "admin" for q in call["queries"]))
+                if complete:
+                    self.assertAlmostEqual(rows[audit]["p95Ms"], 18.52)
+                    self.assertAlmostEqual(rows[audit]["qps"], 1 / 900)
+                    if not options:
+                        self.assertEqual(list(rows), [audit, session, menu, stable])
+                        self.assertAlmostEqual(rows[session]["p95Ms"], 16.67)
+                        self.assertAlmostEqual(rows[menu]["p95Ms"], 12.74)
+                else:
+                    self.assertIsNone(rows[audit].get("p95Ms"))
+                    if case in ("outside", "wrong samples", "errors"):
+                        self.assertAlmostEqual(rows[menu]["p95Ms"], 12.74)
+                if case == "page":
+                    self.assertEqual(data["nextOffset"], 1)
+                    self.assertEqual(self.query("ListEndpoints", **window, offset=1, limit=1)["items"][0]["rpc"],
+                                     session)
+                if case in ("ok", "outside"):
+                    payload = pg.tag_bytes(1, window["from"].encode()) + pg.tag_bytes(2, window["to"].encode())
+                    res, raw = pg.pb_request("/pb/admin/v1/ObservabilityService/ListEndpoints", payload,
+                                            self.headers, address=self.address)
+                    self.assertEqual(res.status, 200)
+                    result = parse(raw)
+                    self.assertEqual(first_str(result, 1), data["state"])
+                    points = [parse(p) for p in str_fields(result, 6)]
+                    self.assertEqual([first_str(p, 2) for p in points], list(rows))
+                    self.assertEqual(first_bytes(points[0], 8), struct.pack("<d", data["items"][0]["p95Ms"]))
+
     def test_should_ignore_histogram_exactly_at_exclusive_end(self):
         def metrics(body):
             results = []

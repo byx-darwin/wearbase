@@ -224,9 +224,13 @@ class ObservabilityLive(unittest.TestCase):
               AND (monitor_query->>'from')::bigint = (monitor_query->>'to')::bigint;
         """), "1")
         endpoints = self.api("ListEndpoints", period)
-        self.assertIn(span["rpc"], [row["rpc"] for row in endpoints["items"]])
+        self.assertEqual(endpoints["state"], "ok")
+        ranked = {row["rpc"]: row for row in endpoints["items"]}
+        self.assertIn(span["rpc"], ranked)
         detail = self.api("GetEndpoint", dict(period, rpc=span["rpc"]))
         self.assertGreater(detail["summary"]["count"], 0)
+        for key in ("count", "p95Ms", "p99Ms"):
+            self.assertAlmostEqual(ranked[span["rpc"]][key], detail["summary"][key])
         payload = pg.tag_bytes(1, period["from"].encode()) + pg.tag_bytes(2, period["to"].encode())
         res, raw = pg.pb_request("/pb" + SERVICE + "GetOverview", payload, address=self.address)
         self.assertEqual(res.status, 200)

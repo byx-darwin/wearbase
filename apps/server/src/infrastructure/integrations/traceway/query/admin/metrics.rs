@@ -134,9 +134,22 @@ fn clipped_probe(
 struct Bucket {
     values: Measures,
     stats: BTreeMap<String, f64>,
+    ranking_samples: Option<f64>,
 }
 
 impl Bucket {
+    fn rank_point(&self, seconds: f64) -> Result<MonitorPoint> {
+        let mut row = http_point(self.values, seconds)?;
+        if row.count != self.ranking_samples {
+            // A percentile over only a subset of calls can change the order.
+            row.avg_ms = None;
+            row.p50_ms = None;
+            row.p95_ms = None;
+            row.p99_ms = None;
+        }
+        Ok(row)
+    }
+
     fn project(&self, kind: Option<&str>, seconds: f64) -> Result<MonitorPoint> {
         match kind {
             Some(name) => dependency(self.values, &self.stats, name),
@@ -218,6 +231,21 @@ impl Bucket {
 }
 
 impl Batch {
+    fn ranking_buckets(mut self) -> Result<Buckets> {
+        let samples = self.results.pop().ok_or(BAD_DATA)?;
+        if samples.name != LATENCY
+            || samples.truncated_groups
+            || (!samples.series.is_empty() && samples.unit != "count")
+        {
+            return Err(BAD_DATA);
+        }
+        let mut rows = self.admin_buckets(false, true, false)?;
+        for (rpc, points) in samples.series {
+            rows.get_mut(&rpc).ok_or(BAD_DATA)?.ranking_samples = Some(point(&points)?);
+        }
+        Ok(rows)
+    }
+
     // A wider read is usable only when the distribution accounts for every
     // request, including in each individual minute. Do not infer coverage
     // from the presence of percentiles, or match points by array position.
@@ -347,6 +375,13 @@ fn add_latency_measure(measures: &mut Vec<Value>, aggregation: &str) -> Result<(
     Ok(())
 }
 
+// Leave headroom inside the shared read deadline for returning the original
+// partial result if an optional read is slow.
+fn can_recover(started: tokio::time::Instant) -> bool {
+    super::TIMEOUT.saturating_sub(started.elapsed())
+        > RECOVERY_TIMEOUT + StdDuration::from_millis(100)
+}
+
 fn interval(t: OffsetDateTime, from: OffsetDateTime, to: OffsetDateTime) -> Result<f64> {
     let seconds = ((t + Duration::minutes(1)).min(to) - t.max(from)).as_seconds_f64();
     if seconds <= 0. {
@@ -402,13 +437,57 @@ impl Projection<'_> {
         Ok((full, trend))
     }
 
-    fn ranking(
+    async fn recover_ranking(
+        &self,
+        items: &mut [MonitorPoint],
+        measures: &[Value],
+        upper: &str,
+        from: OffsetDateTime,
+        seconds: f64,
+    ) -> Result<()> {
+        let start = from
+            .replace_second(0)
+            .and_then(|t| t.replace_nanosecond(0))
+            .map_err(|_| BAD_DATA)?;
+        if start == from || !items.iter().any(|row| incomplete(row, false)) {
+            return Ok(());
+        }
+        // A single grouped read precedes sorting and pagination. If it fails,
+        // rank_page keeps the original rows and flags the missing measurements.
+        let start = format(start)?;
+        let read = async {
+            self.fetch_metrics(&start, upper, measures, true)
+                .await?
+                .ranking_buckets()
+        };
+        let Ok(Ok(wider)) = tokio::time::timeout(RECOVERY_TIMEOUT, read).await else {
+            return Ok(());
+        };
+        for row in items {
+            if incomplete(row, false)
+                && let Some(bucket) = wider.get(&row.rpc)
+                && let Ok(candidate) = bucket.rank_point(seconds)
+                && !incomplete(&candidate, false)
+                && candidate.count == row.count
+                && candidate.client_errors == row.client_errors
+                && candidate.server_errors == row.server_errors
+            {
+                row.avg_ms = candidate.avg_ms;
+                row.p50_ms = candidate.p50_ms;
+                row.p95_ms = candidate.p95_ms;
+                row.p99_ms = candidate.p99_ms;
+            }
+        }
+        Ok(())
+    }
+
+    fn ranking_items(
         &self,
         query: &Query,
-        rows: BTreeMap<String, Bucket>,
+        rows: Buckets,
         seconds: f64,
         out: &mut MonitorResult,
-    ) -> Result<()> {
+    ) -> Result<Vec<MonitorPoint>> {
         let q = self.q;
         let mut items = Vec::new();
         for (name, bucket) in rows {
@@ -423,19 +502,23 @@ impl Projection<'_> {
             {
                 continue;
             }
-            let mut row = http_point(bucket.values, seconds)?;
+            let mut row = bucket.rank_point(seconds)?;
             if row.count == Some(0.)
                 || q.status == "4xx" && row.client_errors == Some(0.)
                 || q.status == "5xx" && row.server_errors == Some(0.)
             {
                 continue;
             }
-            if row.p95_ms.is_none() {
-                out.state = PARTIAL.into();
-            }
             row.rpc = name;
             row.audience = cat.name().into();
             items.push(row);
+        }
+        Ok(items)
+    }
+
+    fn rank_page(&self, mut items: Vec<MonitorPoint>, out: &mut MonitorResult) {
+        if items.iter().any(|row| incomplete(row, false)) {
+            out.state = PARTIAL.into();
         }
         items.sort_by(|a, b| {
             b.p95_ms
@@ -448,9 +531,8 @@ impl Projection<'_> {
                 })
                 .then_with(|| a.rpc.cmp(&b.rpc))
         });
-        super::paginate(&mut items, q, out);
+        super::paginate(&mut items, self.q, out);
         out.items = items;
-        Ok(())
     }
     pub(super) async fn metrics(&self, method: &str, out: &mut MonitorResult) -> Result<()> {
         let started = tokio::time::Instant::now();
@@ -478,6 +560,9 @@ impl Projection<'_> {
         if !dep {
             add_latency_measure(&mut measures, "p50")?;
         }
+        if by {
+            add_latency_measure(&mut measures, "count")?;
+        }
         // Traceway includes the upper bound. Keep the next minute out of
         // both the distribution and its trend, even for alerts.
         let upper = if to.second() == 0 && to.nanosecond() == 0 && to - from > Duration::MICROSECOND
@@ -491,11 +576,17 @@ impl Projection<'_> {
             out.truncated = true;
             return Ok(());
         }
-        let mut rows = full.admin_buckets(dep, by, false)?;
         let seconds = (to - from).as_seconds_f64();
         if by {
-            return self.ranking(&query, rows, seconds, out);
+            let mut items = self.ranking_items(&query, full.ranking_buckets()?, seconds, out)?;
+            if can_recover(started) {
+                self.recover_ranking(&mut items, &measures, &upper, from, seconds)
+                    .await?;
+            }
+            self.rank_page(items, out);
+            return Ok(());
         }
+        let mut rows = full.admin_buckets(dep, false, false)?;
         let Some(mut whole) = rows.remove("") else {
             out.state = "no_data".into();
             return Ok(());
@@ -510,11 +601,8 @@ impl Projection<'_> {
             .fetch_metrics(&q.from, &upper, &measures, false)
             .await?
             .admin_buckets(dep, false, true)?;
-        // Optional recovery must not turn a usable partial result into a
-        // request timeout. Leave headroom inside the shared read deadline.
         if !dep
-            && super::TIMEOUT.saturating_sub(started.elapsed())
-                > RECOVERY_TIMEOUT + StdDuration::from_millis(100)
+            && can_recover(started)
             && let Some(start) = clipped_http_start(&series, from, &whole)?
             && let Ok(Ok(recovered)) = tokio::time::timeout(
                 RECOVERY_TIMEOUT,

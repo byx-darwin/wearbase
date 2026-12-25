@@ -33,6 +33,24 @@ async function exercise(browser, width) {
       await page.locator(".mon-title h1").waitFor();
       await page.waitForLoadState("networkidle");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), route + " overflow");
+      if (route === "overview" || route === "endpoints") {
+        const panel = page.locator(".mon-panel").filter({ has: page.getByRole("table", { name: "接口排行" }) });
+        const userRow = panel.getByRole("row").filter({ has: button("IamService/ListUsers") });
+        // Navigation itself emits session and menu calls. Traceway can expose
+        // their counts before it flushes their histograms. The seeded request
+        // must stay readable even then, and the notice must clear after ingest.
+        for (let attempt = 0; ; attempt++) {
+          await userRow.waitFor();
+          assert.match(await userRow.locator('td[data-label="P95"]').innerText(), /\d ms/);
+          if (!await panel.getByText(/仅返回部分数据/).count()) break;
+          assert.ok(attempt < 4, route + " ranking still partial after ingestion");
+          assert.ok((await panel.locator('td[data-label="P95"]').allInnerTexts()).includes("—"));
+          await page.waitForTimeout(4000);
+          const [updated] = await Promise.all([ready("ListEndpoints"), button("刷新").click()]);
+          assert.equal(updated.status(), 200);
+          await page.waitForLoadState("networkidle");
+        }
+      }
       if (route === "overview") {
         await page.locator(".wb-monitor").getByText(/P95/).first().waitFor();
         const chart = page.locator(".wb-monitor details").filter({hasText:/查看.+数据/}).first();
