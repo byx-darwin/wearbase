@@ -69,6 +69,8 @@
 
 `metrics_result` 增加顶层 `state`，适用于只读和诊断两个 WebSocket 入口。与[管理后台](observability-admin.md)共用窗口边界、探测周期、耗时样本核对与补查。仅 `ok` 表示完整，`partial` 为部分样本，`stale` 表示探测过期，`no_data` 表示无样本。保留原有 `items`、无流量的零计数与空比率，接口明细按已注册接口稳定分页。客户端判断健康前须先检查状态，部分或过期数据中的失败率只代表已观测样本。读取失败、结果截断或格式非法仍返回 `metrics_error`，不推断为零流量。
 
+`by_endpoint` 遇到只有耗时直方图、缺少请求计数的接口时，返回 `partial` 并略过该接口。没有任何样本的空闲接口仍返回零计数。`next_offset` 按本页扫描的接口目录位置计算，客户端应沿用返回的游标，即使本页不足 25 条或为空。
+
 ## 管理后台读取
 
 [管理后台系统监控](observability-admin.md)使用独立的读取并发预算。仅在已确认单服务、单环境独占项目并隔离写入方时启用 `WEARBASE_TRACEWAY_ISOLATED_PROJECT`。阈值评估和通知由 `WEARBASE_ALERT_EVALUATION_ENABLED`、`WEARBASE_ALERT_DELIVERY_ENABLED` 分别控制，默认均关闭。

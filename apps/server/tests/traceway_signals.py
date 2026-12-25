@@ -626,6 +626,115 @@ class AdminReadback(admin_api.AdminApiCase):
                         point = parse(first_bytes(result, 5))
                         self.assertEqual(first_bytes(point, 6), struct.pack("<d", 10) if recovered else None)
 
+    def test_should_keep_counted_rpcs_when_rankings_include_histogram_only_groups(self):
+        fast, slow = "AuthService/GetSession", "AuthService/CompleteEnterpriseLogin"
+        orphan, short = "AuditService/ListIncidents", "AuthService/VerifyTotp"
+        stamp = "2026-01-01T00:00:00Z"
+        window = {"from": stamp, "to": "2026-01-01T00:05:00Z"}
+        calls = []
+
+        def metrics(body):
+            calls.append(body)
+            # Traceway can already see the last minute's histogram for an
+            # RPC even though its first request falls past the window end.
+            results = []
+            for q in body["queries"]:
+                samples = q["aggregation"] == "count"
+                duration = "duration" in q["name"]
+                if duration:
+                    values = {fast: 3, slow: 1, orphan: 1, short: 3} if samples else {
+                        fast: 0.007, slow: 0.300, orphan: 0.900, short: 0.500}
+                elif "wearbase.status_class" in q["tagFilters"]:
+                    values = {}
+                else:
+                    values = {fast: 3, slow: 1, short: 1}
+                results.append(dict(name=q["name"], unit="count" if samples else "s" if duration else "{request}",
+                                    series={rpc: [{"timestamp": stamp, "value": n}] for rpc, n in values.items()}))
+            return dict(results=results)
+
+        self.reply = metrics
+        data = self.query("ListEndpoints", **window)
+        self.assertEqual(data["state"], "partial")
+        rows = data["items"]
+        self.assertEqual([r["rpc"] for r in rows], [slow, fast, short])
+        self.assertEqual([r["count"] for r in rows], [1, 3, 1])
+        self.assertEqual([r.get("p95Ms") for r in rows], [300, 7, None])
+        self.assertAlmostEqual(rows[1]["qps"], 3 / 300)
+        page = self.query("ListEndpoints", **window, limit=2)
+        self.assertEqual(page["items"], rows[:2])
+        self.assertEqual(page["nextOffset"], 2)
+        last = self.query("ListEndpoints", **window, limit=2, offset=2)
+        self.assertEqual(last["items"], rows[2:])
+        self.assertFalse(last.get("nextOffset"))
+        filtered = self.query("ListEndpoints", **window, rpc="GetSession")
+        self.assertEqual((filtered["state"], filtered["items"]), ("ok", [rows[1]]))
+        missing = self.query("ListEndpoints", **window, rpc="ListIncidents")
+        self.assertEqual(missing["state"], "partial")
+        self.assertFalse(missing.get("items"))
+
+        payload = pg.tag_bytes(1, stamp.encode()) + pg.tag_bytes(2, window["to"].encode())
+        res, raw = pg.pb_request("/pb/admin/v1/ObservabilityService/ListEndpoints", payload,
+                                 self.headers, address=self.address)
+        self.assertEqual(res.status, 200)
+        result = parse(raw)
+        self.assertEqual(first_str(result, 1), "partial")
+        self.assertEqual([first_str(parse(p), 2) for p in str_fields(result, 6)], [slow, fast, short])
+        self.assertTrue(all(q["wholeRange"] for q in calls))
+
+        ws = AgentSocket(self, self.socket_token, path=METRICS_PATH)
+        ws.send("metrics_query", request_id="rank", audience="admin", scope="by_endpoint")
+        data = ws.receive()
+        self.assertEqual((data["kind"], data["state"]), ("metrics_result", "partial"))
+        self.assertEqual(data["next_offset"], 25)
+        items = {i["endpoint"]: i for i in data["items"]}
+        self.assertNotIn(orphan, items)
+        self.assertEqual(items[fast]["p95_ms"], 7)
+        self.assertIsNone(items[short]["p95_ms"])
+        ws.send("metrics_query", request_id="next", audience="admin", scope="by_endpoint",
+                offset=data["next_offset"])
+        self.assertTrue(items.keys().isdisjoint(i["endpoint"] for i in ws.receive()["items"]))
+
+    def test_should_distinguish_missing_ranking_counts_from_invalid_measurements(self):
+        rpc = "AuthService/GetSession"
+        calls = []
+
+        def metrics(body):
+            calls.append(body)
+            results = []
+            for q in body["queries"]:
+                samples = q["aggregation"] == "count"
+                duration = "duration" in q["name"]
+                status = q["tagFilters"].get("wearbase.status_class")
+                if samples:
+                    value = None if case == "quantiles only" else 1
+                elif duration:
+                    value = None if case == "sample count only" else 0.01
+                    if case == "inverted" and q["aggregation"] == "p95":
+                        value = 0.02
+                elif status:
+                    value = 1 if case == "error without total" and status == "5xx" else None
+                else:
+                    value = 0 if case == "explicit zero" else None
+                series = {} if value is None else {rpc: [{"timestamp": body["from"], "value": value}]}
+                results.append(dict(name=q["name"], unit="count" if samples else "s" if duration else "{request}",
+                                    series=series))
+            return dict(results=results)
+
+        self.reply = metrics
+        for i, case in enumerate(["sample count only", "quantiles only", "explicit zero", "error without total", "inverted"]):
+            with self.subTest(case=case):
+                calls.clear()
+                window = {"from": f"2026-01-01T00:00:1{i}Z", "to": f"2026-01-01T00:05:1{i}Z"}
+                res, body = self.request("POST", "/api/admin/v1/ObservabilityService/ListEndpoints",
+                                         window, self.headers)
+                if case in ("sample count only", "quantiles only"):
+                    self.assertEqual(res.status, 200)
+                    self.assertEqual(body["data"]["state"], "partial")
+                    self.assertFalse(body["data"].get("items"))
+                else:
+                    self.assertEqual((res.status, body["code"]), (503, 50301))
+                self.assertEqual(len(calls), 1)
+
     def test_should_verify_clipped_rankings_by_rpc_before_sorting_and_paging(self):
         audit, menu, session = "AuditService/ListIncidents", "IamService/ListMenuRules", "AuthService/GetSession"
         stable = "AuthService/CompleteEnterpriseLogin"

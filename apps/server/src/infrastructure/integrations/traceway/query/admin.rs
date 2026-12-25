@@ -164,6 +164,7 @@ pub(crate) async fn admin_query(
                 access.metrics(method, &mut out).await?;
                 if method == "ListEndpoints" {
                     let mut items = std::mem::take(&mut out.items);
+                    items.retain(|row| row.count.is_some());
                     paginate(&mut items, q, &mut out);
                     out.items = items;
                 }

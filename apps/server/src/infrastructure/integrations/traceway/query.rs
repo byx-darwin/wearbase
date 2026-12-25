@@ -168,7 +168,9 @@ impl Query {
         };
         let data = admin::socket_metrics(reader, catalog, method, &query).await?;
         let mut items = Vec::new();
-        for name in names.iter().skip(self.offset).take(PAGE) {
+        let page = names.iter().skip(self.offset).take(PAGE);
+        let end = self.offset + page.len();
+        for name in page {
             let point = if by {
                 data.items
                     .iter()
@@ -176,13 +178,17 @@ impl Query {
             } else {
                 data.summary.as_ref()
             };
+            // A missing counter is not zero traffic. Advance by catalog slots
+            // even when an uncounted histogram was omitted from this page.
+            if by && point.is_some_and(|row| row.count.is_none()) {
+                continue;
+            }
             if dependency {
                 items.push(dependency_item(&self.audience, point));
             } else {
                 items.push(http_item(*name, point));
             }
         }
-        let end = self.offset + items.len();
         let output = json!({"kind":"metrics_result","request_id":self.request_id,"source":"traceway",
             "audience":self.audience,"scope":self.scope,"window_minutes":minutes,"from":query.from,"to":query.to,"state":data.state,"items":items,
             "next_offset":(end<names.len()).then_some(end)});

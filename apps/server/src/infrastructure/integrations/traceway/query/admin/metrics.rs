@@ -161,7 +161,7 @@ impl Bucket {
         }
     }
 
-    fn trend(&self, kind: Option<&str>, seconds: f64) -> Result<MonitorPoint> {
+    fn sparse_point(&self, kind: Option<&str>, seconds: f64) -> Result<MonitorPoint> {
         // Traceway can bucket histograms and counters on opposite sides of a
         // minute boundary. Keep the original times and leave missing counts
         // and rates unset. An explicit zero or conflicting errors stay invalid.
@@ -192,7 +192,7 @@ impl Bucket {
             if t >= to || t + Duration::minutes(1) <= from {
                 continue;
             }
-            let mut row = b.trend(kind, interval(t, from, to)?)?;
+            let mut row = b.sparse_point(kind, interval(t, from, to)?)?;
             if incomplete(&row, dep) && !(probe_coverage && clipped_probe(&row, t, from, to)) {
                 out.state = PARTIAL.into();
             }
@@ -259,7 +259,12 @@ impl Batch {
                     String::new()
                 };
                 let n = point(std::slice::from_ref(&p))?;
-                let row = rows.get_mut(&key).ok_or(BAD_DATA)?;
+                // A grouped histogram can arrive before any counter or quantile.
+                let row = if by {
+                    rows.entry(key).or_default()
+                } else {
+                    rows.get_mut(&key).ok_or(BAD_DATA)?
+                };
                 if n.fract() != 0. || row.latency_samples.replace(n).is_some() {
                     return Err(BAD_DATA);
                 }
@@ -368,7 +373,7 @@ fn clipped_http_start<'a>(
         return Ok(None);
     }
     for row in series.values().skip(1) {
-        if incomplete(&row.trend(None, 60.)?, false) {
+        if incomplete(&row.sparse_point(None, 60.)?, false) {
             return Ok(None);
         }
     }
@@ -547,7 +552,9 @@ impl Projection<'_> {
             .replace_second(0)
             .and_then(|t| t.replace_nanosecond(0))
             .map_err(|_| BAD_DATA)?;
-        if start == from || !items.iter().any(|row| incomplete(row, false)) {
+        // Without an original count, a wider window cannot prove membership.
+        let recoverable = |row: &MonitorPoint| row.count.is_some() && incomplete(row, false);
+        if start == from || !items.iter().any(recoverable) {
             return Ok(());
         }
         // A single grouped read precedes sorting and pagination. If it fails,
@@ -562,7 +569,7 @@ impl Projection<'_> {
             return Ok(());
         };
         for row in items {
-            if incomplete(row, false)
+            if recoverable(row)
                 && let Some(bucket) = wider.get(&row.rpc)
                 && let Ok(candidate) = bucket.checked_http(seconds)
                 && !incomplete(&candidate, false)
@@ -600,7 +607,9 @@ impl Projection<'_> {
             {
                 continue;
             }
-            let mut row = bucket.checked_http(seconds)?;
+            // Keep missing counts distinct from idle RPCs until both transports
+            // can exclude them without changing their respective page cursors.
+            let mut row = bucket.sparse_point(None, seconds)?;
             if row.count == Some(0.)
                 || q.status == "4xx" && row.client_errors == Some(0.)
                 || q.status == "5xx" && row.server_errors == Some(0.)
@@ -737,7 +746,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_should_limit_sparse_latency_handling_to_minute_trends() -> Result<()> {
+    fn test_should_accept_sparse_groups_but_reject_contradictory_measurements() -> Result<()> {
         let mut bucket = Bucket {
             values: [
                 None,
@@ -751,23 +760,23 @@ mod tests {
             ..Bucket::default()
         };
         for kind in [None, Some("redis"), Some("postgres")] {
-            let row = bucket.trend(kind, 60.)?;
+            let row = bucket.sparse_point(kind, 60.)?;
             assert!(incomplete(&row, kind.is_some()));
             assert_eq!(row.count, None);
             assert_eq!(row.p99_ms, Some(3.));
             assert!(bucket.project(kind, 60.).is_err());
         }
         bucket.values[0] = Some(0.);
-        assert!(bucket.trend(None, 60.).is_err());
+        assert!(bucket.sparse_point(None, 60.).is_err());
         bucket.values[0] = None;
         bucket.values[1] = Some(1.);
-        assert!(bucket.trend(Some("redis"), 60.).is_err());
+        assert!(bucket.sparse_point(Some("redis"), 60.).is_err());
         bucket.values[1] = None;
         bucket.values[4] = Some(0.004);
-        assert!(bucket.trend(None, 60.).is_err());
+        assert!(bucket.sparse_point(None, 60.).is_err());
         bucket.values[4] = Some(f64::MAX);
         bucket.values[5] = None;
-        assert!(bucket.trend(None, 60.).is_err());
+        assert!(bucket.sparse_point(None, 60.).is_err());
         Ok(())
     }
 
@@ -788,11 +797,11 @@ mod tests {
     fn test_should_distinguish_missing_timings_from_idle_minutes() -> Result<()> {
         let mut bucket = Bucket::default();
         bucket.values[0] = Some(0.);
-        let idle = bucket.trend(None, 60.)?;
+        let idle = bucket.sparse_point(None, 60.)?;
         assert_eq!(idle.qps, Some(0.));
         assert!(!incomplete(&idle, false));
         bucket.values[0] = Some(6.);
-        let busy = bucket.trend(None, 60.)?;
+        let busy = bucket.sparse_point(None, 60.)?;
         assert!(incomplete(&busy, false));
         assert_eq!(busy.qps, Some(0.1));
         assert_eq!(busy.p95_ms, None);
