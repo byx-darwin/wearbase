@@ -1,7 +1,7 @@
 //! Full-window distribution queries are independent of the minute trend.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration as StdDuration};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
 use super::{
@@ -10,7 +10,9 @@ use super::{
 };
 
 const PARTIAL: &str = "partial";
+const RECOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(1);
 type Measures = [Option<f64>; 7];
+type Buckets = BTreeMap<String, Bucket>;
 
 fn latency_point([_, _, _, avg, p95, p99, p50]: Measures) -> Result<MonitorPoint> {
     if [avg, p50, p95, p99]
@@ -216,6 +218,39 @@ impl Bucket {
 }
 
 impl Batch {
+    // A wider read is usable only when the distribution accounts for every
+    // request, including in each individual minute. Do not infer coverage
+    // from the presence of percentiles, or match points by array position.
+    fn verified_http(mut self, series: bool) -> Result<Buckets> {
+        let samples = self.results.pop().ok_or(BAD_DATA)?;
+        if samples.name != LATENCY
+            || samples.unit != "count"
+            || samples.truncated_groups
+            || samples.series.len() != 1
+        {
+            return Err(BAD_DATA);
+        }
+        let mut rows = self.admin_buckets(false, false, series)?;
+        let mut verified = Buckets::new();
+        for p in samples.series.values().flatten() {
+            let key = if series {
+                format(instant(&p.timestamp)?)?
+            } else {
+                String::new()
+            };
+            let row = rows.remove(&key).ok_or(BAD_DATA)?;
+            let n = point(std::slice::from_ref(p))?;
+            if row.values[0] != Some(n) || incomplete(&row.project(None, 1.)?, false) {
+                return Err(BAD_DATA);
+            }
+            verified.insert(key, row);
+        }
+        if !rows.is_empty() {
+            return Err(BAD_DATA);
+        }
+        Ok(verified)
+    }
+
     fn admin_buckets(&self, dep: bool, by: bool, series: bool) -> Result<BTreeMap<String, Bucket>> {
         let names: Vec<_> = if dep {
             DEPENDENCY.to_vec()
@@ -274,6 +309,44 @@ impl Batch {
     }
 }
 
+// HTTP has no fixed sampling period. Only try to recover a counter-only
+// first minute. Interior gaps and partial distributions remain visible.
+fn clipped_http_start<'a>(
+    series: &'a Buckets,
+    from: OffsetDateTime,
+    whole: &Bucket,
+) -> Result<Option<&'a str>> {
+    if whole.values[3..].iter().any(Option::is_none)
+        && (series.len() != 1 || whole.values[3..].iter().any(Option::is_some))
+    {
+        return Ok(None);
+    }
+    let Some((start, first)) = series.first_key_value() else {
+        return Ok(None);
+    };
+    let t = instant(start)?;
+    if t >= from
+        || t + Duration::minutes(1) <= from
+        || !first.values[0].is_some_and(|n| n > 0.)
+        || first.values[3..].iter().any(Option::is_some)
+    {
+        return Ok(None);
+    }
+    for row in series.values().skip(1) {
+        if incomplete(&row.trend(None, 60.)?, false) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(start))
+}
+
+fn add_latency_measure(measures: &mut Vec<Value>, aggregation: &str) -> Result<()> {
+    let mut measure = measures.get(3).ok_or(BAD_DATA)?.clone();
+    *measure.get_mut("aggregation").ok_or(BAD_DATA)? = aggregation.into();
+    measures.push(measure);
+    Ok(())
+}
+
 fn interval(t: OffsetDateTime, from: OffsetDateTime, to: OffsetDateTime) -> Result<f64> {
     let seconds = ((t + Duration::minutes(1)).min(to) - t.max(from)).as_seconds_f64();
     if seconds <= 0. {
@@ -282,6 +355,53 @@ fn interval(t: OffsetDateTime, from: OffsetDateTime, to: OffsetDateTime) -> Resu
     Ok(seconds)
 }
 impl Projection<'_> {
+    async fn fetch_metrics(
+        &self,
+        from: &str,
+        to: &str,
+        measures: &[Value],
+        whole: bool,
+    ) -> Result<Batch> {
+        let _slot = self.reader.slots.acquire().await.map_err(|_| super::DOWN)?;
+        self.reader.batch(json!({
+            "from": from, "to": to, "queries": measures, "wholeRange": whole, "intervalMinutes": 1
+        })).await
+    }
+
+    async fn recover_http(
+        &self,
+        start: &str,
+        upper: &str,
+        mut measures: Vec<Value>,
+        whole: &Bucket,
+        series: &Buckets,
+    ) -> Result<(Bucket, Buckets)> {
+        add_latency_measure(&mut measures, "count")?;
+        let trend = self
+            .fetch_metrics(start, upper, &measures, false)
+            .await?
+            .verified_http(true)?;
+        if trend.len() != series.len()
+            || series.iter().any(|(key, old)| {
+                trend
+                    .get(key)
+                    .is_none_or(|new| new.values[..3] != old.values[..3])
+            })
+        {
+            return Err(BAD_DATA);
+        }
+        let full = self
+            .fetch_metrics(start, upper, &measures, true)
+            .await?
+            .verified_http(false)?
+            .remove("")
+            .ok_or(BAD_DATA)?;
+        if full.values[..3] != whole.values[..3] {
+            return Err(BAD_DATA);
+        }
+        Ok((full, trend))
+    }
+
     fn ranking(
         &self,
         query: &Query,
@@ -333,6 +453,7 @@ impl Projection<'_> {
         Ok(())
     }
     pub(super) async fn metrics(&self, method: &str, out: &mut MonitorResult) -> Result<()> {
+        let started = tokio::time::Instant::now();
         let q = self.q;
         let dep = method == "GetDependency";
         let by = method == "ListEndpoints";
@@ -355,24 +476,17 @@ impl Projection<'_> {
         let (from, to) = window(q)?;
         let mut measures = query.queries(self.reader, by);
         if !dep {
-            let mut p50 = measures.get(3).ok_or(BAD_DATA)?.clone();
-            *p50.get_mut("aggregation").ok_or(BAD_DATA)? = "p50".into();
-            measures.push(p50);
+            add_latency_measure(&mut measures, "p50")?;
         }
         // Traceway includes the upper bound. Keep the next minute out of
-        // both the dependency distribution and its trend, even for alerts.
-        let upper =
-            if dep && to.second() == 0 && to.nanosecond() == 0 && to - from > Duration::MICROSECOND
-            {
-                format(to - Duration::MICROSECOND)?
-            } else {
-                q.to.clone()
-            };
-        let fetch = async |whole| {
-            let _slot = self.reader.slots.acquire().await.map_err(|_| super::DOWN)?;
-            self.reader.batch(json!({"from":q.from,"to":upper,"queries":measures,"wholeRange":whole,"intervalMinutes":1})).await
+        // both the distribution and its trend, even for alerts.
+        let upper = if to.second() == 0 && to.nanosecond() == 0 && to - from > Duration::MICROSECOND
+        {
+            format(to - Duration::MICROSECOND)?
+        } else {
+            q.to.clone()
         };
-        let full = fetch(true).await?;
+        let full = self.fetch_metrics(&q.from, &upper, &measures, true).await?;
         if full.results.iter().any(|m| m.truncated_groups) {
             out.truncated = true;
             return Ok(());
@@ -382,24 +496,42 @@ impl Projection<'_> {
         if by {
             return self.ranking(&query, rows, seconds, out);
         }
-        let Some(whole) = rows.remove("") else {
+        let Some(mut whole) = rows.remove("") else {
             out.state = "no_data".into();
             return Ok(());
         };
         let kind = dep.then_some(q.kind.as_str());
         let mut summary = whole.project(kind, seconds)?;
-        summary.audience = audience.into();
-        if rpc {
-            summary.rpc = q.rpc.clone();
-        }
         if summary.count == Some(0.) {
             out.state = "no_data".into();
             return Ok(());
         }
+        let mut series = self
+            .fetch_metrics(&q.from, &upper, &measures, false)
+            .await?
+            .admin_buckets(dep, false, true)?;
+        // Optional recovery must not turn a usable partial result into a
+        // request timeout. Leave headroom inside the shared read deadline.
+        if !dep
+            && super::TIMEOUT.saturating_sub(started.elapsed())
+                > RECOVERY_TIMEOUT + StdDuration::from_millis(100)
+            && let Some(start) = clipped_http_start(&series, from, &whole)?
+            && let Ok(Ok(recovered)) = tokio::time::timeout(
+                RECOVERY_TIMEOUT,
+                self.recover_http(start, &upper, measures, &whole, &series),
+            )
+            .await
+        {
+            (whole, series) = recovered;
+            summary = whole.project(None, seconds)?;
+        }
+        summary.audience = audience.into();
+        if rpc {
+            summary.rpc = q.rpc.clone();
+        }
         if incomplete(&summary, dep) {
             out.state = PARTIAL.into();
         }
-        let series = fetch(false).await?.admin_buckets(dep, false, true)?;
         whole.append_trend(series, kind, from, to, out)?;
         out.summary = Some(summary);
         Ok(())

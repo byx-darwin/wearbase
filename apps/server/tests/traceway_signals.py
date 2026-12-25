@@ -4,6 +4,7 @@ import http.client
 import http.server
 import json
 import secrets
+import struct
 import subprocess
 import sys
 import tempfile
@@ -349,14 +350,96 @@ class AdminReadback(admin_api.AdminApiCase):
                     self.assertAlmostEqual(first["qps"], 0.1)
                     self.assertAlmostEqual(data["summary"]["qps"], 6 / 95)
 
+    def test_should_recover_only_verified_http_distributions_at_a_clipped_start(self):
+        # Six requests over four active minutes. The unaligned read only
+        # sees five durations because the first histogram is stamped :00.
+        start = "2026-01-01T00:17:00Z"
+        calls = []
+
+        def metrics(body):
+            calls.append(body)
+            aligned = body["from"] == start
+            whole = body["wholeRange"]
+            counts = {17: 6} if case == "only first" else {17: 1, 25: 2, 28: 1, 31: 2}
+            if aligned and case == "failed read":
+                return {"invalid": True}
+            if aligned and case == "earlier traffic":
+                counts[17] += 1
+            results = []
+            for q in body["queries"]:
+                samples = q["aggregation"] == "count"
+                duration = "duration" in q["name"]
+                values = counts.copy()
+                if "wearbase.status_class" in q["tagFilters"]:
+                    values = {}
+                    if aligned and case == "changed errors" and q["tagFilters"]["wearbase.status_class"] == "5xx":
+                        values = {17: 1}
+                if duration and not aligned:
+                    del values[17]
+                    if case == "interior gap":
+                        del values[28]
+                    if case == "missing percentile" and whole and q["aggregation"] == "p99":
+                        values.clear()
+                if samples and aligned and case == "minute mismatch" and not whole:
+                    values[17], values[25] = 2, 1
+                if whole and values:
+                    values = {17: sum(values.values()) + int(samples and case == "total mismatch")}
+                if duration and not samples:
+                    values = {m: (0.016 if aligned else 0.017) if whole else 0.010 for m in values}
+                unit = "count" if samples else ("s" if duration else "{request}")
+                points = [{"timestamp": f"2026-01-01T00:{m}:00Z", "value": v} for m, v in values.items()]
+                results.append({"name": q["name"], "unit": unit, "series": {"__all__": points} if points else {}})
+                if samples and case == "truncated":
+                    results[-1]["truncatedGroups"] = True
+            return {"results": results}
+
+        self.reply = metrics
+        for i, case in enumerate(["ok", "earlier traffic", "minute mismatch", "total mismatch", "interior gap",
+                                  "only first", "changed errors", "failed read", "truncated", "missing percentile"]):
+            recovered = case in ("ok", "only first")
+            window = {"from": f"2026-01-01T00:17:{16+i}Z", "to": f"2026-01-01T00:32:{16+i}Z"}
+            for method, fields in [("GetOverview", {}), ("GetEndpoint", {"rpc": "AuthService/GetSession"})]:
+                with self.subTest(case=case, method=method):
+                    calls.clear()
+                    data = self.query(method, **fields, **window)
+                    self.assertEqual(data["state"], "ok" if recovered else "partial")
+                    self.assertEqual(data["summary"]["count"], 6)
+                    self.assertAlmostEqual(data["summary"]["qps"], 6 / 900)
+                    self.assertEqual(data["summary"]["p95Ms"], 16 if recovered else 17)
+                    first = data["series"][0]
+                    self.assertEqual(first["at"], window["from"])
+                    self.assertAlmostEqual(first["qps"], (6 if case == "only first" else 1) / (44 - i))
+                    self.assertEqual(first.get("avgMs"), 10 if recovered else None)
+                    self.assertEqual(data["summary"]["serverErrors"], 0)
+                    if case in ("interior gap", "missing percentile"):
+                        self.assertEqual(len(calls), 2)
+                    for call in calls:
+                        for query in call["queries"]:
+                            self.assertEqual(query["tagFilters"].get("wearbase.rpc"), fields.get("rpc"))
+                    self.assertLessEqual(len(calls), 4)
+                    if method == "GetOverview" and case in ("ok", "earlier traffic"):
+                        payload = pg.tag_bytes(1, window["from"].encode()) + pg.tag_bytes(2, window["to"].encode())
+                        res, raw = pg.pb_request("/pb/admin/v1/ObservabilityService/GetOverview", payload,
+                                                self.headers, address=self.address)
+                        self.assertEqual(res.status, 200)
+                        result = parse(raw)
+                        self.assertEqual(first_str(result, 1), data["state"])
+                        summary = parse(first_bytes(result, 4))
+                        self.assertEqual(first_bytes(summary, 8), struct.pack("<d", data["summary"]["p95Ms"]))
+                        point = parse(first_bytes(result, 5))
+                        self.assertEqual(first_bytes(point, 6), struct.pack("<d", 10) if recovered else None)
+
     def test_should_ignore_histogram_exactly_at_exclusive_end(self):
         def metrics(body):
             results = []
             for q in body["queries"]:
                 duration = "duration" in q["name"]
                 points = [{"timestamp": body["from"], "value": 0.002 if duration else 1}]
-                if duration and not body["wholeRange"]:
-                    points.append({"timestamp": body["to"], "value": 99})
+                if duration and body["to"] == "2026-01-01T00:03:00Z":
+                    if body["wholeRange"]:
+                        points[0]["value"] = 99
+                    else:
+                        points.append({"timestamp": body["to"], "value": 99})
                 results.append({"name": q["name"], "unit": "s" if duration else "{request}",
                                 "series": {} if "wearbase.status_class" in q["tagFilters"] else {"": points}})
             return {"results": results}
