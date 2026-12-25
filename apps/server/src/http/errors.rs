@@ -252,7 +252,15 @@ async fn use_server_request_id(mut request: Request, next: AxumNext) -> Response
     };
     request.headers_mut().insert(REQUEST_ID, api.id.clone());
     request.extensions_mut().insert(api.clone());
-    let mut response = next.run(request).await;
+    let mut response = if let Some(signals) = request
+        .extensions()
+        .get::<crate::integrations::traceway::signals::Signals>()
+        .cloned()
+    {
+        signals.observe(request, next, &api.id).await
+    } else {
+        next.run(request).await
+    };
     if needs_encoding(&response) {
         // An outer framework guard can respond before the Laravel middleware runs.
         let old_body = std::mem::replace(response.body_mut(), Body::empty());

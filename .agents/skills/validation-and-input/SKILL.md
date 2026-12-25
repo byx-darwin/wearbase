@@ -10,7 +10,7 @@ Consult the relevant [resolved Laravel guide](../writing-laravel-rust-apps/SKILL
 ## WearBase admin v1
 
 - Use the shared [IDL](../../../proto/wearbase/admin/v1) and preserve the [JSON and Protobuf contract](../../../docs/agents/api-contract.md). Keep domain validation and permissions in the shared service.
-- For audited writes, supply the JSON `parse_body` or PB `decode` closure to [audit::execute](../../../apps/server/src/service/audit.rs). An eager `Valid<T>` extractor can reject the request before actor attribution. Preserve the [session, Origin, CSRF and RPC checks](../auth-and-authorization/SKILL.md).
+- For audited writes, supply the JSON `parse_body` or PB `decode` closure to [audit::execute](../../../apps/server/src/modules/audit/service.rs). An eager `Valid<T>` extractor can reject the request before actor attribution. Preserve the [session, Origin, CSRF and RPC checks](../auth-and-authorization/SKILL.md).
 - Exercise malformed requests in [admin_api.py](../../../apps/server/tests/admin_api.py). With valid write binding, query the rejection by `X-Request-Id` and verify the actor. An invalid binding must not attribute the request to that user.
 
 ## Other Laravel routes

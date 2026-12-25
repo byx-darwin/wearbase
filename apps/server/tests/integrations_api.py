@@ -26,13 +26,7 @@ def session_headers(cookies):
     }
 
 
-class IntegrationApiTest(unittest.TestCase):
-    start_server = admin_api.AdminApiTest.start_server
-    stop_server = admin_api.AdminApiTest.stop_server
-    request = admin_api.AdminApiTest.request
-    cookies_of = admin_api.AdminApiTest.cookies_of
-    login = admin_api.AdminApiTest.login
-
+class IntegrationApiTest(admin_api.AdminApiCase):
     def post(self, rpc, body, headers=None, http_status=200, business_code=200):
         response, reply = self.request("POST", f"/api/admin/v1/{rpc}", body, headers)
         self.assertEqual(response.status, http_status, reply)

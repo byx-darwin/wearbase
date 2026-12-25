@@ -34,7 +34,9 @@ def totp_code(secret_b32, now):
     return f"{code:06d}"
 
 
-class AdminApiTest(unittest.TestCase):
+class AdminApiCase(unittest.TestCase):
+    """Isolated server, request and login helpers shared by the JSON suites."""
+
     def start_server(self, **overrides):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -92,8 +94,7 @@ class AdminApiTest(unittest.TestCase):
                 jar.load(value)
         return {key: morsel.value for key, morsel in jar.items()}
 
-    def login(self, subject_code):
-        """Full enterprise login + first-time TOTP binding over HTTP."""
+    def login_challenge(self, subject_code):
         start_response, start = self.request("POST", "/api/admin/v1/AuthService/StartLogin",
                                 {"purpose": "LOGIN"})
         self.assertEqual(start["code"], 200)
@@ -104,7 +105,11 @@ class AdminApiTest(unittest.TestCase):
             headers={"Cookie": f"wb_login_nonce={nonce}"},
         )
         self.assertEqual(complete["code"], 200)
-        challenge = complete["data"]["challenge"]
+        return complete["data"]["challenge"]
+
+    def login(self, subject_code):
+        """Full enterprise login + first-time TOTP binding over HTTP."""
+        challenge = self.login_challenge(subject_code)
         _, binding = self.request(
             "POST", "/api/admin/v1/AuthService/BeginTotpBinding",
             {"challenge": challenge},
@@ -116,6 +121,26 @@ class AdminApiTest(unittest.TestCase):
         )
         self.assertEqual(verified["code"], 200, verified)
         return verified["data"], self.cookies_of(response)
+
+
+class AdminApiTest(AdminApiCase):
+    def test_should_keep_redacted_login_diagnostics_after_module_moves(self):
+        self.start_server(LOG_FORMAT="json", LOG_CHANNEL="stderr", RUST_LOG="warn",
+                          APP_LOG_BOUNDED_FILE="true")
+        self.login("admin-code")
+        challenge = self.login_challenge("admin-code")
+        response, body = self.request("POST", "/api/admin/v1/AuthService/VerifyTotp",
+                                      {"challenge": challenge, "code": "invalid-canary"})
+        self.assertEqual((response.status, body["code"]), (401, 40104))
+        self.stop_server()
+        rows = [json.loads(line) for path in Path(self.directory.name).rglob("events-*.jsonl")
+                for line in path.read_text().splitlines()]
+        rejected = [row for row in rows if row.get("target") == "wearbase::totp"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["request_id"], response.getheader("X-Request-Id"))
+        self.assertEqual(rejected[0]["reason"], "malformed")
+        self.assertEqual(rejected[0]["operation"], "login")
+        self.assertFalse(any(value in json.dumps(rows) for value in (challenge, "invalid-canary")))
 
     def test_should_persist_registered_menu_preferences_and_audit_the_write(self):
         self.start_server()
@@ -349,8 +374,13 @@ class AdminApiTest(unittest.TestCase):
         call("BeginTotpReplacement", {"challenge": challenge}, browser, 401)
         call("ConfirmTotpReplacement", {"ticket": "wrong"}, browser, 401)
         current_login = login_challenge()
-        call("VerifyTotp", {"challenge": current_login, "code": totp_code(old_secret, now + 30)})
+        second_login, _ = call("VerifyTotp", {"challenge": current_login, "code": totp_code(old_secret, now + 30)})
+        other = self.cookies_of(second_login)
         device = {"ticket": pending["ticket"]}
+        call("ConfirmTotpReplacement", device, {
+            "Cookie": f"wb_session={other['wb_session']}",
+            "X-CSRF-Token": other["XSRF-TOKEN"], "Origin": origin,
+        }, 401)
         confirmed, _ = call("ConfirmTotpReplacement", device, browser)
         request_id = confirmed.getheader("X-Request-Id")
         self.assertTrue(request_id)
@@ -367,6 +397,43 @@ class AdminApiTest(unittest.TestCase):
         current_login = login_challenge()
         call("VerifyTotp", {"challenge": current_login, "code": totp_code(old_secret, now + 30)}, status=401)
         call("VerifyTotp", {"challenge": current_login, "code": totp_code(pending["secret"], now)})
+
+    def test_should_repreview_a_mismatched_review_without_applying_it(self):
+        self.start_server(REVIEW_CONFIRMATION="true", RATE_LIMIT="1000")
+        _, admin = self.login("admin-code")
+        auth = {"Cookie": f"wb_session={admin['wb_session']}", "X-CSRF-Token": admin["XSRF-TOKEN"],
+                "Origin": "https://admin.example.test"}
+
+        def post(method, body, headers=None, status=200):
+            response, result = self.request("POST", "/api/admin/v1/" + method, body, headers)
+            self.assertEqual(response.status, status, result.get("msg"))
+            return response, result
+
+        response, start = post("AuthService/StartLogin", {"purpose": "APPLY"})
+        _, identity = post("AuthService/CompleteEnterpriseLogin",
+            {"state": start["data"]["state"], "code": "fixture-code"},
+            {"Cookie": "wb_login_nonce=" + self.cookies_of(response)["wb_login_nonce"]})
+        _, created = post("AccessService/Apply", {"applicationProof": identity["data"]["applicationProof"],
+                                                  "displayName": "Preview applicant"})
+        target = {"applicationId": created["data"]["applicationId"]}
+        approve = {**target, "expectedRevision": "1", "decision": "APPROVE", "roleId": "viewer"}
+        _, preview = post("AccessService/Review", approve, auth, 409)
+        self.assertEqual(preview["code"], 40901)
+        self.assertEqual(preview["data"]["diff"]["after"]["roleId"], "viewer")
+        reject = {**target, "expectedRevision": "1", "decision": "REJECT",
+                  "confirmationToken": preview["data"]["confirmationToken"]}
+        _, retry = post("AccessService/Review", reject, auth, 409)
+        self.assertEqual(retry["code"], 40901)
+        self.assertEqual(retry["data"]["diff"]["after"]["status"], "REJECTED")
+        _, pending = post("AccessService/GetApplication", target, auth)
+        self.assertEqual(pending["data"]["status"], "PENDING")
+        reject["confirmationToken"] = retry["data"]["confirmationToken"]
+        _, result = post("AccessService/Review", reject, auth)
+        self.assertEqual(result["data"]["status"], "REJECTED")
+        _, conflict = post("AccessService/Review", reject, auth, 409)
+        self.assertEqual(conflict["code"], 40902)
+        _, users = post("IamService/ListUsers", {}, auth)
+        self.assertNotIn("Preview applicant", [row["displayName"] for row in users["data"]["items"]])
 
     def test_should_enforce_explicit_grant_scope_on_role_assignment_and_approval(self):
         self.start_server(SENSITIVE_CONFIRMATION="true")

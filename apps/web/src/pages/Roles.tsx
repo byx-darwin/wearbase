@@ -59,6 +59,7 @@ const permissionGroups = [
   { label: "权限字典", prefix: "permission" },
   { label: "申请审批", prefix: "access" },
   { label: "审计记录", prefix: "audit" },
+  { label: "系统监控", prefix: "observability" },
   { label: "限流配置", prefix: "rate-limit" },
   { label: "安全策略", prefix: "security" },
 ];
@@ -178,8 +179,12 @@ export function Roles() {
     setPending(null);
   }
 
+  function protectedMonitoringGrant(roleId: string, code: string) {
+    return code.startsWith("observability:") && (roleId === "admin" || !hasPermission(session, code));
+  }
+
   function togglePermission(code: string) {
-    if (!editState || readOnly) {
+    if (!editState || readOnly || protectedMonitoringGrant(editState.role.roleId, code)) {
       return;
     }
     const next = editState.permissions.includes(code)
@@ -305,6 +310,12 @@ export function Roles() {
       confirmationToken: undefined,
       stepUpToken: undefined,
     };
+    const current = editState.role.permissions;
+    if ([...current, ...request.permissions].some(code =>
+      protectedMonitoringGrant(editState.role.roleId, code) && current.includes(code) !== request.permissions.includes(code))) {
+      setSaveError("当前无法修改这项监控权限，请重新核对授权。");
+      return;
+    }
     setBusy(true);
     setSaveError(null);
     try {
@@ -461,6 +472,7 @@ export function Roles() {
                         permissions={permissions}
                         checked={editState?.permissions ?? selectedRole.permissions}
                         disabled={(code) => !editState || readOnly || busy || checking ||
+                          protectedMonitoringGrant(selectedRole.roleId, code) ||
                           (code === "security:policy:manage" && (!canManagePolicies || selectedRole.roleId === "admin")) ||
                           (code === "audit:read" && (!canReadAudit || selectedRole.roleId === "admin")) ||
                           (code === "rate-limit:manage" && (!canManageRateLimits || selectedRole.roleId === "admin"))}

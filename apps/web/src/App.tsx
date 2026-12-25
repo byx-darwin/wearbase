@@ -14,6 +14,15 @@ import { TotpVerify } from "./pages/TotpVerify";
 import { NotFoundPage } from "./pages/errors/NotFoundPage";
 import { ServerErrorPage } from "./pages/errors/ServerErrorPage";
 
+function AuditRoute() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  if (params.get("tab") !== "incidents") return <AuditEvents />;
+  params.delete("tab");
+  return <Navigate replace to={{ pathname:"/admin/monitor/incidents", search:params.toString() }} />;
+}
+
+const Monitor = lazy(() => import("./pages/monitor/Monitor"));
 const Departments = lazy(() => import("./pages/Departments").then(module => ({ default: module.Departments })));
 const Integrations = lazy(() => import("./pages/Integrations").then(module => ({ default: module.Integrations })));
 const ApiResources = lazy(() => import("./pages/Catalog").then(module => ({ default: module.ApiResources })));
@@ -77,6 +86,7 @@ export default function App() {
         }
       >
         <Route index element={<AdminHome />} />
+        <Route path="monitor/*" element={<Monitor />} />
         <Route path="profile" element={<PersonalProfile />} />
         <Route path="departments" element={<Departments />} />
         <Route path="dashboard" element={<AdminAlias to="/admin" />} />
@@ -135,7 +145,7 @@ export default function App() {
           path="audit"
           element={
             <RequirePermission permission="audit:read">
-              <AuditEvents />
+              <AuditRoute />
             </RequirePermission>
           }
         />

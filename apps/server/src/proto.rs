@@ -23,6 +23,10 @@ pub mod admin {
 
         include!(concat!(env!("OUT_DIR"), "/wearbase.admin.v1.rs"));
         include!(concat!(env!("OUT_DIR"), "/wearbase.admin.v1.serde.rs"));
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/strict/wearbase.admin.v1.serde.rs"
+        ));
 
         impl std::fmt::Debug for StorageCredentials {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -96,6 +96,14 @@ ADMIN_PERMISSIONS = [
     "notification:configure",
     "notification:template",
     "notification:test",
+    "observability:dashboard:read",
+    "observability:metrics:read",
+    "observability:traces:read",
+    "observability:logs:read",
+    "observability:postgres:read",
+    "observability:redis:read",
+    "observability:alerts:read",
+    "observability:alerts:manage",
     "notification:read",
 ]
 RESERVED_DATABASE_PREFIX = "wearbase_it_"
@@ -455,7 +463,15 @@ def seed(database, *, protect_role_permissions=False):
             ('rate-limit:manage', '管理限流规则'), ('storage:configure', '配置测试对象存储'),
             ('storage:test', '执行对象存储测试'), ('storage:read', '查看对象存储测试结果'),
             ('notification:configure', '配置通知沙箱'), ('notification:template', '管理通知模板'),
-            ('notification:test', '执行通知沙箱测试'), ('notification:read', '查看通知测试结果');
+            ('notification:test', '执行通知沙箱测试'), ('notification:read', '查看通知测试结果'),
+            ('observability:dashboard:read', '查看监控总览'),
+            ('observability:metrics:read', '查看接口指标'),
+            ('observability:traces:read', '查看调用链'),
+            ('observability:logs:read', '查看日志'),
+            ('observability:postgres:read', '查看数据库监控'),
+            ('observability:redis:read', '查看缓存监控'),
+            ('observability:alerts:read', '查看告警规则'),
+            ('observability:alerts:manage', '管理告警规则');
         INSERT INTO role_permissions (role_id, permission_code)
             SELECT 'admin', code FROM permissions;
         INSERT INTO role_permissions (role_id, permission_code) VALUES ('viewer', 'user:read');
@@ -990,7 +1006,11 @@ class PgBootstrapTest(unittest.TestCase):
             "SET_AWS_SMS_CONFIG:true:120\n"
             "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120\n"
             "SET_SMTP_CONFIG:true:120\nSET_TENCENT_SMS_CONFIG:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "7")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "8")
+        self.assertEqual(fetch(self.database.dsn, """
+            SELECT role_id || ':' || count(*) FROM role_permissions
+            WHERE permission_code LIKE 'observability:%' GROUP BY role_id;
+        """), "admin:8")
         self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM users;"), "0")
         self.assertNotEqual(self.bootstrap("first-admin", STORE_DRIVER="memory").returncode, 0)
         self.assertNotEqual(self.bootstrap("first-admin", ENTERPRISE_PROVIDER="mock").returncode, 0)
@@ -1592,6 +1612,19 @@ class PgAcceptanceTest(unittest.TestCase):
                 where = f" FROM admin_integration_results WHERE id = {record};"
                 self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NOT NULL)" + where), "t")
                 self.assertEqual(fetch(self.database.dsn, "SELECT (target LIKE '%" + number.removeprefix("+86") + "%')" + where), "f")
+                wire = tag_bytes(1, result["recordId"].encode())
+                self.assertEqual(pb_request("/pb/admin/v1/StorageService/GetResult", wire, address=address)[0].status, 404)
+                # A temporary profile lookup failure must preserve the pending receipt for a later read.
+                update = "UPDATE admin_integration_results SET credential_ref = {} WHERE id = " + record
+                run_psql(self.database.dsn, update.format("'missing'"))
+                try:
+                    self.assertEqual(rpc("GetResult", {"recordId": result["recordId"]})["data"]["status"], "PENDING")
+                finally:
+                    run_psql(self.database.dsn, update.format("'fixture'"))
+                if provider == "ALIYUN_SMS":
+                    response, raw = pb_request("/pb/admin/v1/NotificationService/GetResult", wire, address=second_address)
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(first_str(parse(raw), 4), terminal)
                 resolved = rpc("GetResult", {"recordId": result["recordId"]})["data"]
                 self.assertEqual(resolved["status"], terminal)
                 self.assertEqual(submit(second_address), resolved)
@@ -1922,6 +1955,43 @@ class PgAcceptanceTest(unittest.TestCase):
             SELECT md5(n::text), 'http', 'route', 'release', 3, 3, 'diagnosed' FROM generate_series(1, 21) n;
         """)
         return incident_id, digest
+
+    def test_should_roll_back_rotation_on_audit_failure_and_commit_only_once(self):
+        dsn = self.database.dsn
+        headers, _, _ = self._bind_admin()
+        base = "/api/admin/v1/AuthService/"
+
+        def call(method, body, session):
+            response, raw = http_request("POST", base + method, body, session)
+            self.assertEqual(response.status, 200, method)
+            return response, envelope(raw)["data"]
+
+        response, start = call("StartTotpReplacement", {}, headers)
+        nonce = cookies_of(response)["wb_totp_replacement_nonce"]
+        _, proof = call("VerifyTotpReplacementIdentity", {"state": start["state"], "code": "admin-code"},
+                        {**headers, "Cookie": headers["Cookie"] + "; wb_totp_replacement_nonce=" + nonce})
+        _, pending = call("BeginTotpReplacement", {"challenge": proof["challenge"]}, headers)
+        device = {"ticket": pending["ticket"]}
+        route = base + "ConfirmTotpReplacement"
+        # The seeded session belongs to the same user, but did not reauthenticate.
+        self.assertEqual(http_request("POST", route, device)[0].status, 401)
+        successful = "method='AUDIT_METHOD_CONFIRM_TOTP_REPLACEMENT' AND business_code=200"
+        run_psql(dsn, "ALTER TABLE admin_audit_events ADD CONSTRAINT fail_rotation_audit "
+                      f"CHECK (NOT ({successful})) NOT VALID")
+        try:
+            self.assertEqual(http_request("POST", route, device, headers)[0].status, 503)
+            self.assertEqual(fetch(dsn, "SELECT last_step IS NOT NULL FROM totp_bindings WHERE user_id='admin'"), "t")
+        finally:
+            run_psql(dsn, "ALTER TABLE admin_audit_events DROP CONSTRAINT fail_rotation_audit")
+
+        # The original ticket still validates only if the previous binding rolled back.
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            json_call = workers.submit(http_request, "POST", route, device, headers)
+            pb_call = workers.submit(pb_request, "/pb/admin/v1/AuthService/ConfirmTotpReplacement",
+                                     tag_bytes(1, device["ticket"].encode()), headers)
+            self.assertCountEqual([job.result()[0].status for job in (json_call, pb_call)], [200, 401])
+        self.assertEqual(fetch(dsn, "SELECT last_step IS NULL FROM totp_bindings WHERE user_id='admin'"), "t")
+        self.assertEqual(fetch(dsn, "SELECT count(*) FROM admin_audit_events WHERE " + successful), "1")
 
     def test_should_diagnose_rejected_totp_without_disclosing_credentials(self):
         directory = tempfile.TemporaryDirectory()

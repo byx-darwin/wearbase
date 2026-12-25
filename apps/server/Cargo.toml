@@ -57,9 +57,9 @@ hyper = { version = "1", default-features = false }
 futures-util = { version = "0.3", features = ["sink"] }
 ipnet = "2"
 tungstenite = "0.28"
-opentelemetry = { version = "0.33", default-features = false, features = ["metrics"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "trace", "logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "trace", "logs", "http-proto", "reqwest-blocking-client"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

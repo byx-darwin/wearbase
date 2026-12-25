@@ -65,8 +65,9 @@ docs: ## Generate and open API documentation
 update-submodule: ## Update git submodules recursively
 	@git submodule update --init --recursive --remote
 
-check-agent-sync: ## Verify the Claude import, agent guides, overrides and documentation indexes
+check-agent-sync: ## Verify agent guides, module boundaries and documentation indexes
 	@python3 scripts/check_agent_sync.py
+	@python3 -B scripts/check_module_boundaries.py
 
 test-agent-stream: ## Replay the Agent WebSocket against a fresh loopback server
 	@python3 -B apps/server/tests/agent_socket.py
@@ -85,13 +86,34 @@ test-agent-live: ## Requires an explicit candidate, disposable local PG/Redis an
 	@python3 -B apps/server/tests/monitor_live.py
 	@python3 -B apps/server/tests/dsh_live.py
 
+test-traceway-signals: ## Replay JSON/PB spans and logs against a loopback OTLP receiver
+	@python3 -B apps/server/tests/traceway_signals.py
+
+test-traceway-signals-live: ## Read back spans and logs from disposable local Traceway
+	@python3 -B apps/server/tests/traceway_signals_live.py
+
+test-traceway-datastores: ## Check SQL and Redis spans with isolated local stores
+	@python3 -B apps/server/tests/traceway_datastores.py
+
+test-traceway-datastores-live: ## Read back a database trace from disposable Traceway
+	@python3 -B apps/server/tests/traceway_datastores.py -v DatastoreReadback
+
+.PHONY: test-traceway-datastores test-traceway-datastores-live
+
+test-observability-live: ## Verify native JSON/PB, trace correlation and alerts using isolated PG, Redis and Traceway
+	@python3 -B apps/server/tests/observability_alerts.py
+	@python3 -B apps/server/tests/observability_live.py
+
+.PHONY: test-observability-live
+
 test-traceway-live: ## Exercise real OTLP, Postgres and Redis via disposable local Traceway
 	@python3 -B apps/server/tests/traceway_live.py
 
-.PHONY: test-agent-stream test-agent-live test-monitor test-dsh-agent test-traceway-live test-web-live
+.PHONY: test-agent-stream test-agent-live test-monitor test-dsh-agent test-traceway-live test-traceway-signals test-traceway-signals-live test-web-live
 
 test-guards: ## Test agent instructions and process isolation without external services
 	@python3 -B scripts/test_agent_checks.py
+	@python3 -B scripts/test_module_boundaries.py
 	@python3 -B scripts/test_quality_gates.py
 	@python3 -B apps/server/tests/test_replay_safety.py
 

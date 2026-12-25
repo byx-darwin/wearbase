@@ -3,10 +3,8 @@
 use laravel::{Application, console::Console};
 
 use crate::{
-    domain::integration::IntegrationFamily,
-    proto::admin::v1::IntegrationProvider,
-    service::{AppState, integration::reconcile_notification},
-    store::Store,
+    modules::notification::service::reconcile_notification, proto::admin::v1::IntegrationProvider,
+    service::AppState, shared::integration::IntegrationFamily, store::Store,
 };
 
 #[derive(clap::Parser)]

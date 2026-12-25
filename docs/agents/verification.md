@@ -6,7 +6,9 @@
 
 只读评审可运行 `git diff --check`、`git diff --cached --check` 和 `make check-agent-sync`。提交钩子可能改写文件，见[使用说明](../pre-commit-usage.md)。
 
-`make check-agent-sync` 检查共享入口、项目内实际存在的 `AGENTS.override.md`、架构页、项目技能、Agent 指引和两个索引中的本地链接与标题。[文档索引](../index.md)须列出 `docs/` 和 `docs/agents/` 下的直属 Markdown 页面，[规格索引](../../specs/index.md)须列出 `specs/` 下的直属规格。索引自身和 README 除外。
+`make check-agent-sync` 检查共享入口、模块 `AGENTS.md`、项目内实际存在的 `AGENTS.override.md`、架构页、项目技能、Agent 指引和两个索引中的本地链接与标题。[文档索引](../index.md)须列出 `docs/` 和 `docs/agents/` 下的直属 Markdown 页面，[规格索引](../../specs/index.md)须列出 `specs/` 下的直属规格。索引自身和 README 除外。
+
+[模块检查](../../scripts/check_module_boundaries.py)随 `make check-agent-sync` 执行，排除 Rust 注释和字面量后检查注册、旧目录、私有仓储、常见数据库导入及共享层对存储和通知模块的反向依赖。架构页须链接每个业务模块的 `mod.rs`。架构页和索引只计入实际使用的链接，未使用的引用定义仍检查目标是否有效。源码检查仅识别常见写法。跨模块 SQL、事务范围、实际权限和数据一致性仍须按[业务模块表](../architecture.md#业务模块)评审和回放。
 
 | 改动范围 | 本地检查 |
 | --- | --- |
@@ -37,6 +39,8 @@ PYTHON
     python3 apps/server/tests/pb_api.py "$binary"
 ```
 
+- [管理后台监控](../observability-admin.md)变更使用隔离 PostgreSQL、Redis 和本地固定 Traceway 镜像执行 `make test-observability-live`。浏览器联调先构建 Web，再设 `WEARBASE_MONITOR_BROWSER=1`。仅用测试会话，禁止真实通知。
+- [Traceway 调用链和日志](../agent-stream.md#traceway-调用链和日志)改动运行 `WEARBASE_BINARY="$binary" make test-traceway-signals`，本地已有固定镜像时再运行 `WEARBASE_BINARY="$binary" make test-traceway-signals-live`。数据库子链路另需按[数据库验收](database.md)准备一次性 PostgreSQL 和 Redis，再运行 `WEARBASE_BINARY="$binary" make test-traceway-datastores test-traceway-datastores-live`。分开报告模拟接收和真实 Traceway 回读。
 - 本地 Agent 改动运行 `make test-agent-stream`，按[通道契约](../agent-stream.md)检查拒绝握手、回执重放和连接替换。插件和独立监控分别运行 `make test-dsh-agent`、`make test-monitor`。CI 为这两项设置了独立任务，覆盖离线宿主和模拟通知。核实隔离 PostgreSQL、Redis、Docker 和候选路径后按同一文档运行 `make test-agent-live` 和 `make test-traceway-live`。
 - 启动与会话选 `smoke.py`，文件边界选 `bounded_file.py`，存储与通知选 `integrations_api.py`，传入同一候选路径。
 - 接口或中间件变更覆盖成功、拒绝和边界输入。核对 JSON 数字码及 `{code,msg,data?}`、PB 的 `google.rpc.Status` 首个详情 `wearbase.admin.v1.BusinessError`、HTTP 状态及适用的 `Allow`、`Retry-After`。涉及审计时比对 `X-Request-Id`。限流改动验证双协议共享额度、窗口到期和任一层拒绝时另一层不扣减。

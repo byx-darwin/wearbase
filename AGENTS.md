@@ -15,7 +15,7 @@ WearBase 是可穿戴设备运营平台，服务端使用 Laravel Rust 和 Volo-
 
 | 任务 | 入口和关键约束 |
 | --- | --- |
-| Rust、启动、路由、认证、持久化、队列 | 按模块查[架构与修改入口](docs/architecture.md)或 [Rust 规范与技能表](docs/agents/rust.md)。共享业务逻辑放在 `service/`、`domain/`，处理函数负责传输层。 |
+| Rust、启动、路由、认证、持久化、队列 | 保持一个 Rust 服务端。按[业务模块表](docs/architecture.md#业务模块)定位 `apps/server/src/modules/<业务>/` 及模块指引。框架和工具链查 [Rust 规范与技能表](docs/agents/rust.md)。 |
 | 新增客户端、登录、凭据、接口鉴权或敏感写入 | 按[客户端鉴权规划](docs/agents/authentication.md)明确调用方、凭据、权限和重试语义。管理 Web 沿用服务端 `wb_session`、Origin、CSRF、RPC 授权与事务内复核。受审计写入保留 `audit::execute` 内解码和操作者归属。小程序、移动 App 和第三方服务端方案按各自接入任务实施。 |
 | JSON、Protobuf、字段或错误码 | 读[双协议契约](docs/agents/api-contract.md)，核对共享 IDL、两端路由、Web 客户端与生成物。保留 v1 错误结构、HTTP 状态、请求 ID、重试和双协议共享额度。 |
 | Astryx 管理平台的页面、菜单、权限或交互 | 在 [apps/web/src](apps/web/src) 实施，按[前端指引](docs/agents/frontend.md)核对原版样式、共享菜单清单、`/admin` 深链接和实际接口。Mock 单列，服务端仍须独立授权。 |
@@ -25,6 +25,12 @@ WearBase 是可穿戴设备运营平台，服务端使用 Laravel Rust 和 Volo-
 | 常规规格、工单、评审意见 | 先看[工单流程](docs/agents/issue-tracker.md)和[领域术语](docs/agents/domain.md)。GitHub 工单使用 `rgf`，分类按[标签映射](docs/agents/triage-labels.md)。 |
 | 提交、PR、合并、发版、清理 | 读[协作与发布流程](docs/agents/git-workflow.md)。核对目标分支、获批提交和实际 CI。 |
 | 环境、部署、数据清理 | 读[部署说明](docs/deployment.md)。先核对目标环境、实际版本、服务管理方式、数据挂载和其他使用方。 |
+
+## 服务端改动
+
+- 从 RPC 或事件定位归属模块，沿 JSON、PB 或 WebSocket 入口追到业务规则和存储。业务逻辑放在模块内部，共用协议与校验放在 `shared/`，通用存储和外部适配放在 `infrastructure/`。跨模块改动先核对[依赖与事务](docs/architecture.md#依赖与事务)。
+- 改身份、通知或故障流程时分别读[身份](apps/server/src/modules/identity/AGENTS.md)、[通知](apps/server/src/modules/notification/AGENTS.md)或[故障](apps/server/src/modules/incident/AGENTS.md)的专项验收要求。涉及多个模块时只沿实际调用链核对。
+- 新增业务时先明确数据归属、调用方和验收用例，按实际需要在[模块入口](apps/server/src/modules/mod.rs)注册并更新业务模块表。不要为规划功能生成空目录、通用 CRUD 层或独立进程。
 
 ## 实施边界
 
@@ -36,7 +42,7 @@ WearBase 是可穿戴设备运营平台，服务端使用 Laravel Rust 和 Volo-
 
 ## 验证和交付
 
-按[验证清单](docs/agents/verification.md)组合受影响的检查。仅文档改动检查内容、链接和索引，涉及 Agent 指引运行 `make check-agent-sync`。清理本轮创建的临时资源并核实残留。修复本次引入的问题并回归，单列既有失败、未验项和影响。
+按[验证清单](docs/agents/verification.md)组合受影响的检查。仅文档改动检查内容、链接和索引，涉及服务端目录或 Agent 指引运行 `make check-agent-sync`，变更检查脚本再跑 `make test-guards`。清理本轮创建的临时资源并核实残留。修复本次引入的问题并回归，单列既有失败、未验项和影响。
 
 - 功能和修复说明预期行为、失败依据、实际修复和回归结果。涉及鉴权时同时验证允许和拒绝。
 - Web 交互按角色、宽度和实际操作报告。区分模拟、本地真实进程、独立数据库、远端 CI、部署和第三方实测。

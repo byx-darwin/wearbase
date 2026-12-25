@@ -1,0 +1,159 @@
+syntax = "proto3";
+
+package wearbase.admin.v1;
+
+// UTC RFC3339 windows, milliseconds for durations. Absent measurements are unknown, never implicit zero.
+message MonitorQuery {
+  string from = 1;
+  string to = 2;
+  string audience = 3;
+  string rpc = 4;
+  string kind = 5;
+  string request_id = 6;
+  string trace_id = 7;
+  string root_span_id = 8;
+  string at = 9;
+  string status = 10;
+  string severity = 11;
+  string event = 12;
+  string module = 13;
+  string operation = 14;
+  optional double min_duration_ms = 15;
+  uint32 offset = 16;
+  uint32 limit = 17;
+}
+
+message MonitorPoint {
+  string at = 1;
+  string rpc = 2;
+  string audience = 3;
+  optional double count = 4;
+  optional double qps = 5;
+  optional double avg_ms = 6;
+  optional double p50_ms = 7;
+  optional double p95_ms = 8;
+  optional double p99_ms = 9;
+  optional double client_errors = 10;
+  optional double server_errors = 11;
+  optional double error_rate_pct = 12;
+  optional double failures = 13;
+  optional double failure_rate_pct = 14;
+  optional double connections = 15;
+  optional double cache_hit_pct = 16;
+  optional double commits_per_sec = 17;
+  optional double rollbacks_per_sec = 18;
+  optional double deadlocks_per_sec = 19;
+  optional double memory_bytes = 20;
+  optional double commands_per_sec = 21;
+  optional double evictions_per_sec = 22;
+}
+
+message MonitorSpan {
+  string trace_id = 1;
+  string span_id = 2;
+  string parent_span_id = 3;
+  string request_id = 4;
+  string at = 5;
+  string name = 6;
+  string kind = 7;
+  optional double duration_ms = 8;
+  optional double offset_ms = 9;
+  uint32 http_status = 10;
+  bool failed = 11;
+  string operation = 12;
+  string rpc = 13;
+}
+
+message MonitorLog {
+  string at = 1;
+  string severity = 2;
+  string module = 3;
+  string event = 4;
+  string rpc = 5;
+  string request_id = 6;
+  string trace_id = 7;
+  string span_id = 8;
+  uint32 http_status = 9;
+}
+
+message MonitorResult {
+  string state = 1;
+  string from = 2;
+  string to = 3;
+  optional MonitorPoint summary = 4;
+  repeated MonitorPoint series = 5;
+  repeated MonitorPoint items = 6;
+  repeated MonitorSpan spans = 7;
+  repeated MonitorLog logs = 8;
+  bool truncated = 9;
+  uint32 next_offset = 10;
+}
+
+message AlertRule {
+  string id = 1;
+  string name = 2;
+  string kind = 3;
+  string metric = 4;
+  string rpc = 5;
+  string audience = 6;
+  uint32 window_minutes = 7;
+  string comparator = 8;
+  optional double threshold = 9;
+  uint32 min_samples = 10;
+  uint32 trigger_windows = 11;
+  uint32 recovery_windows = 12;
+  bool enabled = 13;
+  uint32 revision = 14;
+  string state = 15;
+  string evaluated_at = 16;
+  optional double last_value = 17;
+}
+
+message AlertQuery {
+  optional AlertRule rule = 1;
+  string id = 2;
+  uint32 expected_revision = 3;
+  bool enabled = 4;
+  string confirmation_id = 5;
+  uint32 offset = 6;
+  uint32 limit = 7;
+}
+
+message AlertEvent {
+  string id = 1;
+  string rule_id = 2;
+  string name = 3;
+  string at = 4;
+  string state = 5;
+  optional double value = 6;
+  string detail = 7;
+  string delivery = 8;
+}
+
+message AlertResult {
+  repeated AlertRule rules = 1;
+  repeated AlertEvent events = 2;
+  optional AlertRule rule = 3;
+  optional double value = 4;
+  string state = 5;
+  string confirmation_id = 6;
+  uint32 next_offset = 7;
+  bool evaluation_enabled = 8;
+  bool delivery_enabled = 9;
+}
+
+service ObservabilityService {
+  rpc GetOverview(MonitorQuery) returns (MonitorResult);
+  rpc ListEndpoints(MonitorQuery) returns (MonitorResult);
+  rpc GetEndpoint(MonitorQuery) returns (MonitorResult);
+  rpc ListTraces(MonitorQuery) returns (MonitorResult);
+  rpc GetTrace(MonitorQuery) returns (MonitorResult);
+  rpc ListLogs(MonitorQuery) returns (MonitorResult);
+  rpc GetDependency(MonitorQuery) returns (MonitorResult);
+  rpc ListSlowOperations(MonitorQuery) returns (MonitorResult);
+  rpc ListAlertRules(AlertQuery) returns (AlertResult);
+  rpc PreviewAlertRule(AlertQuery) returns (AlertResult);
+  rpc SaveAlertRule(AlertQuery) returns (AlertResult);
+  rpc SetAlertRuleEnabled(AlertQuery) returns (AlertResult);
+  rpc ListAlertEvents(AlertQuery) returns (AlertResult);
+}

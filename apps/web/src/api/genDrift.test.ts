@@ -12,7 +12,7 @@ import { repoRoot } from "./protoContract";
 // 生成物逐字节比对，最后断言共享目录未被改动——真正的只读检查，不写回共享目录，也不依赖
 // 任何「先覆写再还原」的顺序。
 
-const GENERATED_FILES = ["enums.ts", "errors.ts", "identity.ts", "iam.ts", "integrations.ts", "index.ts"];
+const GENERATED_FILES = ["enums.ts", "errors.ts", "identity.ts", "iam.ts", "integrations.ts", "observability.ts", "index.ts"];
 
 describe("generated types drift (read-only, temp-dir output)", () => {
   it("should match the IDL-derived output without writing to src/generated", () => {
@@ -38,7 +38,7 @@ describe("generated types drift (read-only, temp-dir output)", () => {
         path.join(root, "proto", "admin-navigation-paths.txt"),
         path.join(tmp, "proto", "admin-navigation-paths.txt"),
       );
-      for (const file of ["identity.proto", "iam.proto", "integrations.proto"]) {
+      for (const file of ["identity.proto", "iam.proto", "integrations.proto", "observability.proto"]) {
         cpSync(
           path.join(root, "proto", "wearbase", "admin", "v1", file),
           path.join(tmpProtoDir, file),

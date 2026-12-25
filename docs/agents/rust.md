@@ -19,6 +19,8 @@
 
 ## 服务边界
 
+- 按[模块表](../architecture.md#业务模块)确定操作归属。业务查询写在模块私有仓储，内存适配和公共事务设施按[依赖与事务](../architecture.md#依赖与事务)维护。为稳定协议保留的服务名不决定 Rust 文件的归属。
+
 - 共享契约由 [Proto](../../proto/wearbase/admin/v1) 定义。JSON 路由组自动添加 `/api`，PB 路由写完整 `/pb` 路径。传输层保留 v1 错误结构、HTTP 状态、请求 ID 和重试语义。权限检查、状态变更、审计和限流按[架构约定](../architecture.md)实现。
 - 业务迁移放在 [database/migrations](../../database/migrations)，队列迁移放在 [queue-migrations](../../apps/server/database/queue-migrations)。新增迁移核对已有数据升级和空库初始化。不要通过修改已部署迁移来改变历史。
 - HTTP、IPC、环境、CLI、文件、队列和反序列化输入在边界验证。标识符使用字符白名单。限制字符串字节数、集合大小、数字范围、请求体、并发、超时、递归深度及解压后大小。外部数值计算选用检查、饱和或明确的环绕运算。

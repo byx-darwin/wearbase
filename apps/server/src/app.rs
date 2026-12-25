@@ -54,6 +54,31 @@ fn short_term_namespace(env: &Env) -> String {
     )
 }
 
+fn monitoring(
+    env: &Env,
+    persistent_store: bool,
+) -> Result<(
+    crate::modules::incident::agent::Gateway,
+    crate::integrations::traceway::Recorder,
+    Arc<crate::modules::observability::Runtime>,
+)> {
+    let mut gateway = crate::modules::incident::agent::Gateway::from_env(env)?;
+    let mut metrics = crate::integrations::traceway::Traceway::from_env(env)?;
+    if env.get::<bool>("WEARBASE_OPS_ENABLED").unwrap_or_default() {
+        gateway.enable_ops(env, persistent_store)?;
+        metrics.recorder.capture = Some(crate::modules::incident::Capture::default());
+    }
+    gateway.reader = metrics.reader;
+    let monitoring = Arc::new(crate::modules::observability::Runtime::new(
+        gateway.reader.clone(),
+        env.get::<bool>("WEARBASE_ALERT_EVALUATION_ENABLED")
+            .unwrap_or(false)
+            && persistent_store,
+        gateway.threshold_delivery,
+    ));
+    Ok((gateway, metrics.recorder, monitoring))
+}
+
 pub(crate) fn configure_with_runtime(
     env: Env,
     verifier_for: impl FnOnce(&Env, &AppConfig) -> Arc<dyn IdentityVerifier>,
@@ -61,19 +86,13 @@ pub(crate) fn configure_with_runtime(
 ) -> Result<ApplicationBuilder> {
     let app_config = config::from_env(&env)?;
     let outbound = crate::outbound_http::Client::from_env(&env)?;
-    let mut gateway = crate::service::agent::Gateway::from_env(&env)?;
-    let mut metrics = crate::integrations::traceway::Traceway::from_env(&env)?;
-    if env.get::<bool>("WEARBASE_OPS_ENABLED").unwrap_or_default() {
-        gateway.enable_ops(&env, app_config.persistent_store)?;
-        metrics.recorder.capture = Some(crate::service::dispatch::Capture::default());
-    }
-    let probes = metrics
-        .recorder
-        .dependency_config(&env, app_config.persistent_store)?;
+    let (gateway, recorder, monitoring) = monitoring(&env, app_config.persistent_store)?;
+    let monitor_config = monitoring.clone();
+    let probes = recorder.dependency_config(&env, app_config.persistent_store)?;
     let redis_probe =
         crate::integrations::traceway::RedisProbe::configured(&env, probes.is_some())?;
-    let capture = metrics.recorder.capture.clone();
-    gateway.reader = metrics.reader;
+    let signals = recorder.signals();
+    let capture = recorder.capture.clone();
     let persistent_store = app_config.persistent_store;
     let integrations = Arc::new(IntegrationRuntime::from_env(&env)?);
     let short_term_namespace = short_term_namespace(&env);
@@ -87,7 +106,11 @@ pub(crate) fn configure_with_runtime(
         )
         .replace_env(env)
         .with_config(move |cfg, env| {
+            cfg.set(monitor_config.clone());
             deployment::configure(cfg, env);
+            if let Some(signals) = &signals {
+                cfg.set(signals.clone());
+            }
             if let Some(identity) = &redis_probe {
                 cfg.set(identity.clone());
             }
@@ -100,7 +123,7 @@ pub(crate) fn configure_with_runtime(
         })
         .with_logging(move |layers, _| {
             layers.layer(crate::outbound_http::OutboundTransportFilter);
-            metrics.recorder.install(layers);
+            recorder.install(layers);
         })
         .with_migrations(migrations())
         .with_migrations(queue_migrations())
@@ -122,7 +145,7 @@ pub(crate) fn configure_with_runtime(
             let redis_connection = laravel::redis::RedisManager::new(&app.config().redis)
                 .default_connection()
                 .inspect_err(|error| {
-                    tracing::error!(%error, "redis unavailable; failing closed");
+                    tracing::error!(name: "wearbase.redis.unavailable", %error, "redis unavailable; failing closed");
                 })
                 .ok();
             let limiter = match app_config.rate_limit_store {
@@ -150,6 +173,7 @@ pub(crate) fn configure_with_runtime(
                 store,
                 limiter,
             );
+            state.monitoring = Arc::clone(&monitoring);
             state.integrations = Arc::clone(&integrations);
             app.instance(outbound.clone());
             app.instance(state);
@@ -167,8 +191,9 @@ pub(crate) fn configure_with_runtime(
 /// Builds the listener router with the protocol error boundary and request IDs.
 pub fn router(app: Application) -> axum::Router {
     let catalog = crate::integrations::traceway::Catalog::from_app(&app);
+    crate::modules::observability::start(&app, &catalog);
     let router = app.clone().into_router().layer(axum::Extension(catalog));
-    let capture = app.config().get::<crate::service::dispatch::Capture>();
+    let capture = app.config().get::<crate::modules::incident::Capture>();
     if let Some(events) = capture {
         events.start(app.clone());
     }
@@ -178,12 +203,32 @@ pub fn router(app: Application) -> axum::Router {
     {
         recorder.start_probes(&app);
     }
+    let signals = app
+        .config()
+        .get::<crate::integrations::traceway::signals::Signals>()
+        .cloned();
     let router = if capture.is_some() {
         router.layer(axum::Extension(app))
     } else {
         router
     };
-    crate::http::errors::wrap(router)
+    let router = crate::http::errors::wrap(router);
+    if let Some(signals) = signals {
+        router.layer(axum::Extension(signals))
+    } else {
+        router
+    }
+}
+
+/// Drain the bounded OTLP queues after Volo has stopped accepting requests.
+pub async fn shutdown_telemetry(app: &Application) {
+    if let Some(signals) = app
+        .config()
+        .get::<crate::integrations::traceway::signals::Signals>()
+        .cloned()
+    {
+        let _ = tokio::task::spawn_blocking(move || signals.shutdown()).await;
+    }
 }
 
 fn enterprise_verifier(env: &Env, config: &AppConfig) -> Arc<dyn IdentityVerifier> {
@@ -196,7 +241,7 @@ fn enterprise_verifier(env: &Env, config: &AppConfig) -> Arc<dyn IdentityVerifie
         {
             return verifier;
         }
-        tracing::warn!(%provider, "enterprise sign-in is unavailable; check application configuration");
+        tracing::warn!(name: "wearbase.enterprise.unavailable", %provider, "enterprise sign-in is unavailable; check application configuration");
     }
     Arc::new(NoopIdentityVerifier)
 }

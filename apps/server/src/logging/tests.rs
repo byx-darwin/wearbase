@@ -22,6 +22,22 @@ impl Layer<Registry> for Collect {
 }
 
 #[test]
+fn test_should_reject_same_named_totp_events_from_other_modules() {
+    let collector = Collect::default();
+    let rows = collector.0.clone();
+    tracing::subscriber::with_default(Registry::default().with(collector), || {
+        tracing::warn!(name: "totp.rejected", target: "wearbase::totp",
+            operation = "login", reason = "malformed", "TOTP rejected");
+    });
+    let rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows.iter()
+            .all(|row| { row["target"] != "wearbase::totp" && row.get("reason").is_none() })
+    );
+}
+
+#[test]
 fn only_the_typed_callsite_can_release_an_order_number() {
     use crate::order_logging::{self, OrderForLogging, Reference};
     struct StoredOrder;

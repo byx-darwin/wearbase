@@ -33,6 +33,22 @@ class GuideTests(unittest.TestCase):
             clean = scan()
             self.assertEqual(clean.returncode, 0, clean.stderr)
 
+            entry = "apps/server/src/modules/identity/mod.rs"
+            write(entry, "mod service;")
+            result = scan()
+            self.assertIn(f"missing entry for {entry}", result.stderr)
+            for unused in ("", "`[id]`", "[id](index.md)", "[other][more]\n[more]: index.md"):
+                write("docs/architecture.md", f"# Architecture\n{unused}\n\n[id]: ../{entry}")
+                self.assertIn(f"missing entry for {entry}", scan().stderr)
+            for used in ("[Identity][ID]", "[id][]", "[id]"):
+                write("docs/architecture.md", f"# Architecture\n{used}\n\n[id]: ../{entry}")
+                self.assertEqual(scan().returncode, 0)
+            write("docs/architecture.md", f"[id]\n\n[id]: index.md\n[id]: ../{entry}")
+            self.assertIn(f"missing entry for {entry}", scan().stderr)
+            write("docs/architecture.md", f"# Architecture\n[Identity](../{entry})")
+            clean = scan()
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+
             write("specs/extra.md", "# Extra")
             write("specs/index.md", "# Specs\n`[example](extra.md)`")
             result = scan()
@@ -64,7 +80,8 @@ class GuideTests(unittest.TestCase):
             root = Path(tmp)
             (root / "AGENTS.md").write_text("# Guide")
             (root / "CLAUDE.md").write_text("@AGENTS.md")
-            for relative in (".agents/skills/test/SKILL.md", "docs/architecture.md"):
+            for relative in (".agents/skills/test/SKILL.md", "docs/architecture.md",
+                             "apps/server/src/modules/identity/AGENTS.md"):
                 page = root / relative
                 page.parent.mkdir(parents=True)
                 page.write_text("[broken](missing.md)")
@@ -72,6 +89,7 @@ class GuideTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn(".agents/skills/test/SKILL.md:1", result.stderr)
             self.assertIn("docs/architecture.md:1", result.stderr)
+            self.assertIn("modules/identity/AGENTS.md:1", result.stderr)
 
     def test_should_resolve_local_and_cross_file_heading_fragments(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -86,6 +104,24 @@ class GuideTests(unittest.TestCase):
             self.assertEqual(len(errors), 2, errors)
             self.assertIn("guide.md:4", errors[0])
             self.assertIn("guide.md:5", errors[1])
+
+    def test_only_rendered_links_count_as_navigation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "index.md"
+            target = source.with_name("overview.md")
+            target.touch()
+            for text in ("<!-- [overview](overview.md) -->", "<!--\n[entry]\n-->",
+                         "![illustration][entry]", "![illustration](overview.md)",
+                         r"\[entry]", r"\[overview](overview.md)"):
+                with self.subTest(text=text):
+                    targets = set()
+                    content = text + "\n\n[entry]: overview.md"
+                    self.assertEqual(list(check_links(source, content, targets=targets)), [])
+                    self.assertEqual(targets, set())
+            targets = set()
+            content = "<!-- [example](missing.md) --> [real](overview.md)"
+            self.assertEqual(list(check_links(source, content, targets=targets)), [])
+            self.assertEqual(targets, {target})
 
     def test_should_require_the_single_import_and_nonempty_guide(self):
         script = Path(__file__).with_name("check_agent_sync.py").resolve()

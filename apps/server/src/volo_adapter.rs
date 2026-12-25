@@ -38,14 +38,14 @@ impl Service<ServerContext, Request> for LaravelService {
         }
 
         if request.uri().path().starts_with("/api/v1/monitor/") {
-            crate::http::handlers::monitor::prepare(&mut request);
+            crate::modules::incident::monitor::prepare(&mut request);
         }
         let request = if matches!(
             request.uri().path(),
             "/api/v1/agent/notifications" | "/api/v1/agent/stream" | "/api/v1/agent/metrics"
         ) {
             let (mut parts, body) = request.into_parts();
-            crate::http::handlers::agent::prepare(context, &mut parts).await;
+            crate::modules::incident::socket::prepare(context, &mut parts).await;
             Request::from_parts(parts, body)
         } else {
             request.headers_mut().remove("x-agent-token");

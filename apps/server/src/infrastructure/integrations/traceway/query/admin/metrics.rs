@@ -1,0 +1,345 @@
+//! Full-window distribution queries are independent of the minute trend.
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use time::{Duration, OffsetDateTime};
+
+use super::{
+    super::{Batch, COUNT, DEPENDENCY, LATENCY, MEASURES, Query, dep, point},
+    BAD_DATA, MonitorPoint, MonitorResult, Projection, Result, format, instant, window,
+};
+
+const PARTIAL: &str = "partial";
+type Measures = [Option<f64>; 7];
+
+pub(in super::super) fn http_point(values: Measures, seconds: f64) -> Result<MonitorPoint> {
+    let [count, c4, c5, avg, p95, p99, p50] = values;
+    let count = count.unwrap_or_default();
+    let c4 = c4.unwrap_or_default();
+    let c5 = c5.unwrap_or_default();
+    if !seconds.is_finite()
+        || seconds <= 0.
+        || c4 + c5 > count
+        || [count, c4, c5]
+            .into_iter()
+            .any(|n| n.fract() != 0. || !(0.0..=9_007_199_254_740_991.).contains(&n))
+        || [avg, p50, p95, p99]
+            .iter()
+            .flatten()
+            .any(|v| !(v * 1000.).is_finite() || *v < 0. || count == 0.)
+        || p95.zip(p99).is_some_and(|(x, y)| x > y)
+        || p50.zip(p95).is_some_and(|(x, y)| x > y)
+    {
+        return Err(BAD_DATA);
+    }
+    let ms = |n: Option<f64>| n.map(|s| s * 1000.);
+    Ok(MonitorPoint {
+        count: Some(count),
+        client_errors: Some(c4),
+        server_errors: Some(c5),
+        qps: Some(count / seconds),
+        error_rate_pct: (count > 0.).then(|| 100. * c5 / count),
+        avg_ms: ms(avg),
+        p50_ms: ms(p50),
+        p95_ms: ms(p95),
+        p99_ms: ms(p99),
+        ..Default::default()
+    })
+}
+
+pub(in super::super) fn dependency(
+    values: Measures,
+    stats: &BTreeMap<String, f64>,
+    kind: &str,
+) -> Result<MonitorPoint> {
+    let mut row = http_point(values, 1.)?;
+    row.failures = row.client_errors.take();
+    row.failure_rate_pct = row
+        .failures
+        .zip(row.count)
+        .and_then(|(n, total)| (total > 0.).then(|| 100. * n / total));
+    row.qps = None;
+    row.server_errors = None;
+    row.error_rate_pct = None;
+    let stat = |key: &str| stats.get(key).copied();
+    row.connections = stat("connections");
+    let pg = kind == "postgres";
+    let hits = stat(if pg { "cache_hits" } else { "hits" });
+    let misses = stat(if pg { "disk_reads" } else { "misses" });
+    row.cache_hit_pct = hits
+        .zip(misses)
+        .and_then(|(h, m)| (h + m > 0.).then(|| 100. * (h / (h + m))));
+    if pg {
+        row.commits_per_sec = stat("commits");
+        row.rollbacks_per_sec = stat("rollbacks");
+        row.deadlocks_per_sec = stat("deadlocks");
+    } else {
+        row.memory_bytes = stat("memory_bytes");
+        row.commands_per_sec = stat("commands");
+        row.evictions_per_sec = stat("evictions");
+    }
+    Ok(row)
+}
+
+#[derive(Default)]
+struct Bucket {
+    values: Measures,
+    stats: BTreeMap<String, f64>,
+}
+
+impl Bucket {
+    fn project(&self, kind: Option<&str>, seconds: f64) -> Result<MonitorPoint> {
+        match kind {
+            Some(name) => dependency(self.values, &self.stats, name),
+            None => http_point(self.values, seconds),
+        }
+    }
+
+    fn matches_totals(&self, totals: [f64; 3]) -> bool {
+        // http_point bounds each count to exactly representable nonnegative
+        // integers. Slot two also carries failed probes for dependency metrics.
+        totals
+            .into_iter()
+            .zip(self.values)
+            .all(|(sum, value)| (sum - value.unwrap_or_default()).abs() < 1.0)
+    }
+}
+
+impl Batch {
+    fn admin_buckets(&self, dep: bool, by: bool, series: bool) -> Result<BTreeMap<String, Bucket>> {
+        let names: Vec<_> = if dep {
+            DEPENDENCY.to_vec()
+        } else {
+            MEASURES.into_iter().chain([(LATENCY, "p50", "")]).collect()
+        };
+        if self.results.len() != names.len() {
+            return Err(BAD_DATA);
+        }
+        let mut rows = BTreeMap::<String, Bucket>::new();
+        for (idx, (metric, (name, _, group))) in self.results.iter().zip(names).enumerate() {
+            let field = dep && group == "field";
+            if metric.name != name
+                || metric.truncated_groups
+                || (!field && !by && metric.series.len() > 1)
+                || (!metric.series.is_empty()
+                    && match name {
+                        COUNT => metric.unit != "{request}",
+                        LATENCY | dep::LATENCY => metric.unit != "s",
+                        _ => !metric.unit.is_empty(),
+                    })
+            {
+                return Err(BAD_DATA);
+            }
+            for (label, points) in &metric.series {
+                if !series && points.len() != 1 {
+                    return Err(BAD_DATA);
+                }
+                for p in points {
+                    let value = point(std::slice::from_ref(p))?;
+                    let key = if by {
+                        label.clone()
+                    } else if series {
+                        let at = instant(&p.timestamp)?;
+                        if !at.offset().is_utc() || at.second() != 0 || at.nanosecond() != 0 {
+                            return Err(BAD_DATA);
+                        }
+                        format(at)?
+                    } else {
+                        String::new()
+                    };
+                    let bucket = rows.entry(key).or_default();
+                    let duplicate = if field {
+                        bucket.stats.insert(label.clone(), value)
+                    } else {
+                        let idx = if dep && idx >= 2 { idx + 1 } else { idx };
+                        bucket.values.get_mut(idx).ok_or(BAD_DATA)?.replace(value)
+                    };
+                    if duplicate.is_some() {
+                        return Err(BAD_DATA);
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn interval(t: OffsetDateTime, from: OffsetDateTime, to: OffsetDateTime) -> Result<f64> {
+    let seconds = ((t + Duration::minutes(1)).min(to) - t.max(from)).as_seconds_f64();
+    if seconds <= 0. {
+        return Err(BAD_DATA);
+    }
+    Ok(seconds)
+}
+impl Projection<'_> {
+    fn ranking(
+        &self,
+        query: &Query,
+        rows: BTreeMap<String, Bucket>,
+        seconds: f64,
+        out: &mut MonitorResult,
+    ) -> Result<()> {
+        let q = self.q;
+        let mut items = Vec::new();
+        for (name, bucket) in rows {
+            let Some(cat) = self.catalog.0.get(&name) else {
+                out.state = PARTIAL.into();
+                continue;
+            };
+            if !query.includes(*cat)
+                || !name
+                    .to_ascii_lowercase()
+                    .contains(&q.rpc.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let mut row = http_point(bucket.values, seconds)?;
+            if row.count == Some(0.)
+                || q.status == "4xx" && row.client_errors == Some(0.)
+                || q.status == "5xx" && row.server_errors == Some(0.)
+            {
+                continue;
+            }
+            if row.p95_ms.is_none() {
+                out.state = PARTIAL.into();
+            }
+            row.rpc = name;
+            row.audience = cat.name().into();
+            items.push(row);
+        }
+        items.sort_by(|a, b| {
+            b.p95_ms
+                .partial_cmp(&a.p95_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.count
+                        .partial_cmp(&a.count)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.rpc.cmp(&b.rpc))
+        });
+        super::paginate(&mut items, q, out);
+        out.items = items;
+        Ok(())
+    }
+    pub(super) async fn metrics(&self, method: &str, out: &mut MonitorResult) -> Result<()> {
+        let q = self.q;
+        let dep = method == "GetDependency";
+        let by = method == "ListEndpoints";
+        let rpc = method == "GetEndpoint" && !q.rpc.is_empty();
+        let audience = if dep {
+            q.kind.as_str()
+        } else if q.audience.is_empty() {
+            "all"
+        } else {
+            &q.audience
+        };
+        let query = Query {
+            request_id: String::new(),
+            scope: String::new(),
+            audience: audience.into(),
+            endpoint: rpc.then(|| q.rpc.clone()),
+            window_minutes: None,
+            offset: 0,
+        };
+        let (from, to) = window(q)?;
+        let mut measures = query.queries(self.reader, by);
+        if !dep {
+            let mut p50 = measures.get(3).ok_or(BAD_DATA)?.clone();
+            *p50.get_mut("aggregation").ok_or(BAD_DATA)? = "p50".into();
+            measures.push(p50);
+        }
+        let fetch = async |whole| {
+            let _slot = self.reader.slots.acquire().await.map_err(|_| super::DOWN)?;
+            self.reader.batch(json!({"from":q.from,"to":q.to,"queries":measures,"wholeRange":whole,"intervalMinutes":1})).await
+        };
+        let full = fetch(true).await?;
+        if full.results.iter().any(|m| m.truncated_groups) {
+            out.truncated = true;
+            return Ok(());
+        }
+        let mut rows = full.admin_buckets(dep, by, false)?;
+        let seconds = (to - from).as_seconds_f64();
+        if by {
+            return self.ranking(&query, rows, seconds, out);
+        }
+        let Some(whole) = rows.remove("") else {
+            out.state = "no_data".into();
+            return Ok(());
+        };
+        let kind = dep.then_some(q.kind.as_str());
+        let mut summary = whole.project(kind, seconds)?;
+        summary.audience = audience.into();
+        if rpc {
+            summary.rpc = q.rpc.clone();
+        }
+        if summary.count == Some(0.) {
+            out.state = "no_data".into();
+            return Ok(());
+        }
+        if summary.avg_ms.is_none()
+            || summary.p95_ms.is_none()
+            || summary.p99_ms.is_none()
+            || (!dep && summary.p50_ms.is_none())
+        {
+            out.state = PARTIAL.into();
+        }
+        let series = fetch(false).await?.admin_buckets(dep, false, true)?;
+        let mut totals = [0.; 3];
+        let mut last = None;
+        for (key, b) in series {
+            let t = instant(&key)?;
+            if t >= to || t + Duration::minutes(1) <= from {
+                continue;
+            }
+            let mut row = b.project(kind, interval(t, from, to)?)?;
+            row.at = format(t.max(from))?;
+            for (sum, value) in totals.iter_mut().zip(b.values) {
+                *sum += value.unwrap_or_default();
+            }
+            // Probes run every ten seconds. Unlike HTTP traffic, an entire
+            // missing probe minute cannot be interpreted as an idle period.
+            if row.count.is_some_and(|n| n > 0.) {
+                if dep
+                    && last.map_or(t - from >= Duration::minutes(1), |prev| {
+                        t - prev > Duration::minutes(1)
+                    })
+                {
+                    out.state = PARTIAL.into();
+                }
+                last = Some(t);
+            }
+            out.series.push(row);
+        }
+        if !whole.matches_totals(totals) || last.is_none() {
+            out.state = PARTIAL.into();
+        }
+        if dep && last.is_some_and(|t| to - t >= Duration::minutes(2)) {
+            out.state = "stale".into();
+        }
+        out.summary = Some(summary);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_validate_units_and_trend_timestamps_before_ranking() -> Result<()> {
+        let read = |unit: &str, at: &str| {
+            let results: Vec<_> = MEASURES.into_iter().chain([(LATENCY,"p50","")]).map(|(name,_,_)|
+                json!({"name":name,"unit":if name==LATENCY{"s"}else{unit},"series":{"__all__":[{"timestamp":at,"value":1.0}]}})
+            ).collect();
+            let batch: Batch =
+                serde_json::from_value(json!({"results":results})).map_err(|_| BAD_DATA)?;
+            batch.admin_buckets(false, false, true)
+        };
+        let at = "2026-01-01T00:00:00Z";
+        assert_eq!(read("{request}", at)?.len(), 1);
+        assert!(read("bytes", at).is_err());
+        assert!(read("{request}", "2026-01-01T00:00:37Z").is_err());
+        Ok(())
+    }
+}

@@ -1,0 +1,409 @@
+"""Exercise WearBase OTLP/HTTP on loopback without external credentials or an Agent."""
+
+import http.client
+import http.server
+import json
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+import admin_api
+import pg_concurrency as pg
+from pg_concurrency import ARG_BINARY, BINARY, first_bytes, first_str, first_varint, parse, str_fields
+
+
+def records(payload):
+    for resource in str_fields(parse(payload), 1):
+        for scope in str_fields(parse(resource), 2):
+            for item in str_fields(parse(scope), 2):
+                yield parse(item)
+
+
+def attributes(item, field):
+    result = {}
+    for raw in str_fields(item, field):
+        pair = parse(raw)
+        value = parse(first_bytes(pair, 2))
+        result[first_str(pair, 1)] = first_str(value, 1, first_varint(value, 3))
+    return result
+
+
+def event_name(log):
+    return first_str(parse(first_bytes(log, 5)), 1)
+
+
+class CollectorCase(admin_api.AdminApiCase):
+    def otlp_settings(self, *, traces=True, logs=True, fail=False, delay="100"):
+        self.received = []
+        self.token = secrets.token_hex(24)
+        received, token = self.received, self.token
+
+        class Collector(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                valid = (self.headers.get("Authorization") == "Bearer " + token and
+                         self.headers.get_content_type() == "application/x-protobuf")
+                received.append((self.path, data, valid))
+                self.send_response(503 if fail else 200)
+                self.send_header("Content-Type", "application/x-protobuf")
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        flags = {}
+        if traces is not None:
+            flags["WEARBASE_TRACEWAY_TRACES"] = str(traces).lower()
+        if logs is not None:
+            flags["WEARBASE_TRACEWAY_LOGS"] = str(logs).lower()
+        return dict(WEARBASE_TRACEWAY_URL=f"http://127.0.0.1:{server.server_port}",
+                    WEARBASE_TRACEWAY_WRITE_TOKEN=token, OTEL_BSP_SCHEDULE_DELAY=delay,
+                    OTEL_BLRP_SCHEDULE_DELAY=delay, OTEL_METRIC_EXPORT_INTERVAL="200",
+                    RATE_LIMIT="1000", **flags)
+
+    def collect(self, signals, count=1):
+        deadline = time.monotonic() + 6
+        while True:
+            found = {"traces": [], "logs": [], "metrics": []}
+            for path, data, valid in self.received.copy():
+                self.assertTrue(valid)
+                self.assertFalse(b"secret-sentinel" in data or self.token.encode() in data)
+                self.assertIn(path, ["/api/otel/v1/" + key for key in found])
+                key = path.rsplit("/", 1)[1]
+                found[key].extend(list(records(data)) if key != "metrics" else [data])
+            if all(len(found[key]) >= (1 if key == "metrics" else count) for key in signals) and (
+                    "logs" not in signals or
+                    sum(event_name(row) == "http.request.completed" for row in found["logs"]) >= count):
+                return found
+            if time.monotonic() >= deadline:
+                self.fail("OTLP record counts: " + str({k: len(v) for k, v in found.items()}))
+            time.sleep(0.05)
+
+
+class UnconfiguredReadback(admin_api.AdminApiCase):
+    def test_should_validate_endpoint_before_checking_reader_configuration(self):
+        self.start_server()
+        _, cookies = self.login("admin-code")
+        headers = {"Cookie": f"wb_session={cookies['wb_session']}",
+                   "X-CSRF-Token": cookies["XSRF-TOKEN"], "Origin": "https://admin.example.test"}
+        for rpc, audience, expected in [("AuthService/GetSession", "admin", 200),
+                                        ("AuthService/GetSession", "device", 400),
+                                        ("MissingService/Unknown", "all", 400)]:
+            with self.subTest(rpc=rpc, audience=audience):
+                body = {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:03:00Z",
+                        "rpc": rpc, "audience": audience}
+                response, reply = self.request("POST", "/api/admin/v1/ObservabilityService/GetEndpoint",
+                                               body, headers)
+                self.assertEqual(response.status, expected)
+                if expected == 200:
+                    self.assertEqual(reply["data"]["state"], "not_configured")
+
+
+class AdminReadback(admin_api.AdminApiCase):
+    """Exercise the admin projection against incomplete loopback search results."""
+
+    def setUp(self):
+        owner = self
+
+        class Search(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                self.respond(owner.reply(body))
+
+            def do_GET(self):
+                self.respond(owner.details(self.path.split("?")[0]))
+
+            def respond(self, result):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode())
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Search)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        self.start_server(WEARBASE_TRACEWAY_URL=f"http://127.0.0.1:{server.server_port}",
+                          WEARBASE_TRACEWAY_READ_TOKEN=secrets.token_hex(24),
+                          WEARBASE_TRACEWAY_PROJECT_ID="local",
+                          WEARBASE_TRACEWAY_ISOLATED_PROJECT="true")
+        _, cookies = self.login("admin-code")
+        self.headers = {"Cookie": f"wb_session={cookies['wb_session']}",
+                        "X-CSRF-Token": cookies["XSRF-TOKEN"], "Origin": "https://admin.example.test"}
+
+    def query(self, method, **fields):
+        window = {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:03:00Z"}
+        response, body = self.request("POST", "/api/admin/v1/ObservabilityService/" + method,
+                                      window | fields, self.headers)
+        self.assertEqual(response.status, 200)
+        return body["data"]
+
+    def test_should_keep_filtered_pages_navigable_and_never_echo_unverified_ids(self):
+        span = dict(projectId="local", serviceName="wearbase-server", scopeName="wearbase-server",
+                    traceId=secrets.token_hex(16), spanId=secrets.token_hex(8), spanKind=2,
+                    startTime="2026-01-01T00:01:00Z", duration=1234, name="AuthService/GetSession")
+        rows = [span | {"httpStatus": "200"}, span]
+        self.reply = lambda body: {"pagination": {"total": 2},
+                                   "data": [rows[body["pagination"]["page"] - 1]]}
+        filters = dict(limit=1, requestId=secrets.token_hex(16), status="503")
+        first = self.query("ListTraces", **filters)
+        self.assertFalse(first.get("spans"))
+        self.assertEqual((first["state"], first["nextOffset"]), ("ok", 1))
+        row = self.query("ListTraces", offset=1, **filters)["spans"][0]
+        self.assertFalse(row.get("httpStatus"))
+        self.assertFalse(row.get("requestId"))
+        self.reply = lambda body: {"pagination": {"total": 2}, "data": [span | {"projectId": "other"}]}
+        page = self.query("ListTraces", limit=1)
+        self.assertEqual((page["state"], page["nextOffset"]), ("ok", 1))
+        self.assertFalse(page.get("spans"))
+
+    def test_should_bound_search_pages_even_if_upstream_ignores_the_limit(self):
+        span = dict(projectId="local", serviceName="wearbase-server", scopeName="wearbase-server",
+                    traceId=secrets.token_hex(16), spanId=secrets.token_hex(8), spanKind=2,
+                    startTime="2026-01-01T00:01:00Z", duration=1234, name="AuthService/GetSession")
+        self.reply = lambda _: {"pagination": {"total": 100002},
+                                "data": [span, span | {"spanId": secrets.token_hex(8)}]}
+        for offset in (0, 100000):
+            with self.subTest(offset=offset):
+                page = self.query("ListTraces", limit=1, offset=offset)
+                self.assertEqual(len(page["spans"]), 1)
+                self.assertEqual(page["state"], "partial")
+                self.assertEqual(page.get("nextOffset", 0), 1 if offset == 0 else 0)
+        self.reply = lambda _: {"pagination": {"total": 100002}, "data": []}
+        page = self.query("ListLogs", limit=1, offset=100000)
+        self.assertFalse(page.get("nextOffset"))
+        self.assertTrue(page["truncated"])
+
+    def test_should_share_an_inflight_failure_but_not_cache_it(self):
+        calls = []
+        ready = threading.Barrier(2)
+
+        def unavailable(_):
+            calls.append(True)
+            time.sleep(0.4)
+            return {"invalid": True}
+
+        def read():
+            ready.wait(timeout=3)
+            res, _ = self.request("POST", "/api/admin/v1/ObservabilityService/GetOverview",
+                                  {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:03:00Z"},
+                                  self.headers)
+            return res.status
+
+        self.reply = unavailable
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for expected in (1, 2):
+                requests = [pool.submit(read) for _ in range(2)]
+                self.assertEqual([r.result() for r in requests], [503, 503])
+                self.assertEqual(len(calls), expected)
+
+    def test_should_flag_conflicting_error_totals_and_missing_probe_minutes(self):
+        def metrics(body):
+            dep = "dependency" in body["queries"][0]["name"]
+            whole = body["wholeRange"]
+            minutes = [0] if whole else [0, 2]
+            values = [2 if whole else 1, 0]
+            if not dep:
+                values.append(0 if whole else 1)
+            values.extend([0.01, 0.02, 0.03, 0.005])
+            return {"results": [
+                {"name": item["name"],
+                 "unit": "s" if "duration" in item["name"] else ("" if dep else "{request}"),
+                 "series": {} if item["groupBy"] else {"": [
+                     {"timestamp": f"2026-01-01T00:0{minute}:00Z", "value": value}
+                     for minute in minutes]}}
+                for item, value in zip(body["queries"], values)]}
+
+        self.reply = metrics
+        for method, fields in [("GetOverview", {}), ("GetDependency", {"kind": "redis"})]:
+            with self.subTest(method=method):
+                self.assertEqual(self.query(method, **fields)["state"], "partial")
+
+    def test_should_use_verified_root_attributes_and_only_its_own_children(self):
+        trace = secrets.token_hex(16)
+        request = secrets.token_hex(16)
+        root = dict(projectId="local", serviceName="wearbase-server", scopeName="wearbase-server",
+                    traceId=trace, spanId=secrets.token_hex(8), spanKind=2,
+                    startTime="2026-01-01T00:01:00Z", duration=1_000_000, name="AuthService/GetSession")
+        child = root | dict(spanId=secrets.token_hex(8), spanKind=3, name="postgresql SELECT",
+                            parentSpanId=root["spanId"])
+        other = root | dict(spanId=secrets.token_hex(8))
+        graph = {"spans": [root, child, other,
+                           child | dict(spanId=secrets.token_hex(8), parentSpanId=other["spanId"]),
+                           child | dict(projectId="elsewhere", spanId=secrets.token_hex(8))],
+                 "spanGraphStatus": {"state": "complete"}}
+        attrs = {"attributes": {"request.id": request, "wearbase.rpc": root["name"],
+                                "http.response.status_code": "503", "raw": "secret-sentinel"}}
+        self.details = lambda path: attrs if path.endswith("/attributes") else graph
+        query = dict(traceId=trace, at=root["startTime"], rootSpanId=root["spanId"])
+        result = self.query("GetTrace", **query)
+        self.assertNotIn("secret-sentinel", json.dumps(result))
+        self.assertEqual([s["spanId"] for s in result["spans"]], [root["spanId"], child["spanId"]])
+        self.assertEqual({s["requestId"] for s in result["spans"]}, {request})
+        self.assertEqual(result["spans"][0]["httpStatus"], 503)
+        self.assertTrue(result["spans"][0]["failed"])
+        self.assertFalse(self.query("GetTrace", requestId=secrets.token_hex(16), **query).get("spans"))
+
+
+class Signals(CollectorCase):
+    def start(self, **options):
+        self.start_server(**self.otlp_settings(**options))
+
+    def session(self, parent, pb=False):
+        conn = http.client.HTTPConnection(*self.address, timeout=4)
+        try:
+            path = "/pb/admin/v1/AuthService/GetSession" if pb else "/api/admin/v1/session"
+            conn.request("POST" if pb else "GET", path + "?code=secret-sentinel", b"", {
+                "traceparent": parent, "tracestate": "demo=secret-sentinel",
+                "Cookie": "wb_session=secret-sentinel", "Authorization": "Bearer secret-sentinel",
+                "X-Request-Id": "secret-sentinel", "Content-Type": "application/x-protobuf" if pb else "application/json",
+            })
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 401)
+            return response.getheader("X-Request-Id")
+        finally:
+            conn.close()
+
+    def test_correlated_json_and_pb(self):
+        self.start()
+        parents = [(secrets.token_hex(16), secrets.token_hex(8)) for _ in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = list(pool.map(lambda p: self.session(f"00-{p[0]}-{p[1]}-01", p in parents[2:]), parents))
+        self.assertEqual(len(set(ids)), 4)
+        found = self.collect(("traces", "logs", "metrics"), 4)
+        spans = {first_bytes(s, 1).hex(): s for s in found["traces"]}
+        logs = {first_bytes(r, 9).hex(): r for r in found["logs"] if event_name(r) == "http.request.completed"}
+        for request_id, (trace, parent) in zip(ids, parents):
+            span, log = spans[trace], logs[trace]
+            self.assertEqual(first_bytes(span, 4).hex(), parent)
+            self.assertEqual(first_varint(span, 6), 2)
+            self.assertEqual(first_bytes(log, 10), first_bytes(span, 2))
+            for values in (attributes(span, 9), attributes(log, 6)):
+                self.assertEqual(values["request.id"], request_id)
+                self.assertEqual(values["http.response.status_code"], 401)
+                self.assertEqual(values["wearbase.rpc"], "AuthService/GetSession")
+
+    def test_framework_errors_never_use_raw_route_names(self):
+        self.start()
+        expected = {}
+        for prefix in ("/api", "/pb"):
+            for method, action, status in (("POST", "secret-sentinel", 404), ("GET", "StartLogin", 405)):
+                response, _ = self.request(method, prefix + "/admin/v1/AuthService/" + action)
+                self.assertEqual(response.status, status)
+                if status == 405:
+                    self.assertEqual(response.getheader("Allow"), "POST")
+                expected[response.getheader("X-Request-Id")] = status
+        self.assertEqual(len(expected), 4)
+        found = self.collect(("traces", "logs"), 4)
+        for rows, field in [(found["traces"], 9),
+                            ([r for r in found["logs"] if event_name(r) == "http.request.completed"], 6)]:
+            statuses = {attributes(row, field)["request.id"]: attributes(row, field)["http.response.status_code"]
+                        for row in rows}
+            self.assertEqual(statuses, expected)
+
+    def test_invalid_parent_starts_new_trace_and_collector_failure_is_nonfatal(self):
+        self.start(logs=False, fail=True)
+        trace = secrets.token_hex(16)
+        self.session(f"00-{trace}-0000000000000000-01")
+        found = self.collect(("traces", "metrics"))
+        span = found["traces"][0]
+        self.assertNotEqual(first_bytes(span, 1).hex(), trace)
+        self.assertFalse(first_bytes(span, 4))
+        self.assertFalse(found["logs"])
+        self.session("invalid")
+
+    def test_logs_only(self):
+        self.start(traces=False)
+        request_id = self.session("invalid")
+        found = self.collect(("logs", "metrics"))
+        self.assertFalse(found["traces"])
+        [row] = [r for r in found["logs"] if event_name(r) == "http.request.completed"]
+        self.assertEqual(attributes(row, 6)["request.id"], request_id)
+        self.assertFalse(first_bytes(row, 9) or first_bytes(row, 10))
+
+    def test_shutdown_drains_pending_batches(self):
+        self.start(delay="60000")
+        request_id = self.session("invalid")
+        self.stop_server()
+        self.assertEqual(self.server.returncode, 0)
+        found = self.collect(("logs", "traces"))
+        self.assertIn(request_id, [attributes(row, 6).get("request.id") for row in found["logs"]])
+        self.assertEqual(attributes(found["traces"][0], 9)["request.id"], request_id)
+
+    def test_rejection_event_has_context_without_login_secrets(self):
+        self.start()
+        challenge = self.login_challenge("admin-code")
+        _, binding = self.request("POST", "/api/admin/v1/AuthService/BeginTotpBinding",
+                                  {"challenge": challenge})
+        secret = binding["data"]["secret"]
+        now = time.time()
+        valid = {admin_api.totp_code(secret, now + 30 * step) for step in range(-2, 3)}
+        wrong = next(f"{n:06d}" for n in range(6) if f"{n:06d}" not in valid)
+        response, _ = self.request("POST", "/api/admin/v1/AuthService/VerifyTotp",
+                                   {"challenge": challenge, "code": wrong})
+        self.assertEqual(response.status, 401)
+        found = self.collect(("traces", "logs"), 4)
+        rejected = [r for r in found["logs"] if event_name(r) == "totp.rejected"]
+        self.assertEqual(len(rejected), 1)
+        row = rejected[0]
+        request_id = response.getheader("X-Request-Id")
+        self.assertEqual(attributes(row, 6)["request.id"], request_id)
+        [span] = [s for s in found["traces"] if attributes(s, 9)["request.id"] == request_id]
+        self.assertEqual(first_bytes(row, 9), first_bytes(span, 1))
+        self.assertEqual(first_bytes(row, 10), first_bytes(span, 2))
+        for _, data, _ in self.received.copy():
+            self.assertFalse(any(v.encode() in data for v in (challenge, secret, "admin-code")))
+        self.assertTrue(set(attributes(row, 6)) <= {
+            "request.id", "code.namespace", "code.line.number", "wearbase.rpc", "http.route",
+        })
+        self.assertTrue(all(wrong not in str(value) for value in attributes(row, 6).values()
+                            if value != request_id))
+
+    def test_refuses_missing_credentials_and_inherited_headers(self):
+        for signal in ("TRACES", "LOGS"):
+            for ambient in (False, True):
+                settings = {"WEARBASE_TRACEWAY_" + signal: "true"}
+                if ambient:
+                    settings["WEARBASE_TRACEWAY_URL"] = "http://127.0.0.1:1"
+                    settings["WEARBASE_TRACEWAY_WRITE_TOKEN"] = secrets.token_hex(24)
+                    settings[f"OTEL_EXPORTER_OTLP_{signal}_HEADERS"] = "name=secret-sentinel"
+                with self.subTest(signal=signal, ambient=ambient), tempfile.TemporaryDirectory() as tmp:
+                    result = subprocess.run([BINARY, "serve", "--port", "0"], cwd=tmp, capture_output=True,
+                                            env=admin_api.memory_environment(**settings), timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    output = result.stdout + result.stderr
+                    self.assertTrue(b"Traceway" in output)
+                    self.assertFalse(b"secret-sentinel" in output)
+                    if ambient:
+                        self.assertFalse(settings["WEARBASE_TRACEWAY_WRITE_TOKEN"].encode() in output)
+
+    def test_metrics_only_by_default(self):
+        self.start(traces=None, logs=None)
+        self.session("invalid")
+        found = self.collect(("metrics",))
+        self.assertFalse(found["traces"] or found["logs"])
+
+
+if __name__ == "__main__":
+    if pg._candidate_binary_problem():
+        sys.exit("Set WEARBASE_BINARY to the executable built for this test")
+    admin_api.BINARY = BINARY
+    if ARG_BINARY:
+        sys.argv.pop(1)
+    unittest.main(verbosity=2)

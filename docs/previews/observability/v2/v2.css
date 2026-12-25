@@ -1,0 +1,76 @@
+main{gap:16px;padding-top:21px}
+.duo,.split{gap:16px}
+.title .tools{gap:8px}
+.source{color:var(--primary);background:var(--primary-soft)}
+.wb-topbar select{font-size:13px;height:32px}
+.metrics{padding:16px 0}
+.metric .value{font-size:28px}
+.graph>.row{padding:14px 20px 10px}
+.graph .chart{height:153px;cursor:zoom-in;margin:4px 18px 15px}
+.chart .tip{line-height:1.7}
+.wb-topbar svg{width:16px}
+.track{background:linear-gradient(90deg,#dce5de 1px,transparent 1px) 0 0/20% 100%}
+.wb-shell .info{background:#eaf1fb;color:#285899;display:inline-flex;border-radius:5px;padding:3px 8px;font-size:12px;font-weight:550}
+.muted{color:#70551e}
+.warning{padding:12px 16px;background:#fff5e4;color:#814800;border:1px solid #f4deba;border-radius:9px}
+.error{color:#a22721}
+.empty{background:#fff;color:var(--muted);text-align:center;display:grid;justify-items:center;gap:12px;padding:60px 18px;border-radius:12px}
+.empty svg{width:30px;height:30px}.empty strong{font-size:17px}
+.filters,.pager,.tabs,.flow{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:16px 20px}
+.flow{border-top:1px solid var(--border);gap:6px}.flow svg{width:14px;color:#587164}
+.pager{border-top:1px solid var(--border);justify-content:end}
+.pager .btn{height:32px;font-size:13px}
+button:disabled{opacity:.5;cursor:default}
+.filters select{max-width:220px;font-size:13px}
+.filters input[type=number]{width:145px;font-size:13px}
+.search{position:relative;flex:1;min-width:min(230px,100%);display:flex;align-items:center}
+.search svg{position:absolute;left:11px;color:#53685e;width:16px}
+.search input{font-size:13px;padding-left:36px;width:100%}
+input::placeholder{color:#5c7066}
+input{caret-color:var(--primary)}
+.tabs{gap:22px;border-bottom:1px solid var(--border);padding-block:0}
+.tabs button{color:var(--muted);padding-block:15px;border-bottom:3px solid transparent}
+.tabs [aria-pressed=true]{color:var(--primary);border-color:var(--primary);font-weight:650}
+dialog{max-width:96vw;max-height:90dvh;overscroll-behavior:contain}
+dialog form label{display:grid;gap:5px}
+dialog .traceinfo{padding-inline:0}
+.diff{display:grid;margin:0 20px;background:#f6f9f6;overflow:hidden;border-radius:8px}
+.diff code{padding:9px 14px;white-space:pre-wrap}
+.plus{color:#176644;background:#e4f5eb}.minus{color:#a1322c;background:#fff0ee}
+main>.btn{justify-self:start}
+.panel>.row h2{min-width:0;overflow-wrap:anywhere}
+::selection{background:#c6eadb;color:#103f35}
+@media(max-width:1120px){.metric .value{font-size:23px}.duo,.split{gap:12px}.tools{flex-wrap:wrap}.wb-topbar{padding-inline:16px}}
+@media(max-width:740px){
+ main{padding:16px 12px;gap:12px}.wb-topbar__actions{gap:6px}
+ .wb-topbar__actions select{max-width:105px;padding:0 4px;font-size:12px}
+ .wb-topbar .source{font-size:11px}.wb-topbar .source svg{display:none}
+ .title .tools{display:grid;grid-template-columns:1fr 1fr;width:100%}
+ .title .tools>*{min-width:0;justify-content:center;width:100%}
+ .title .tools>*:last-child:nth-child(odd){grid-column:1/-1}
+ .graph .chart{height:154px;margin-inline:12px}
+ .graph>.row{padding:14px}
+ .filters,.pager,.tabs{padding-inline:14px;gap:10px}
+ .filters select,.filters input[type=number]{max-width:100%;min-width:0;flex:auto}
+ .filters .search{flex-basis:100%}
+ .tabs{gap:16px;font-size:13px}
+ .tabs button{padding-block:10px}
+ .pager .btn{font-size:12px}
+ .traceinfo{gap:12px}
+ .tools{max-width:100%}
+ .row h2 code{font-size:12px}
+ dialog:has(.traceinfo){width:100%;max-width:100%;height:100dvh;max-height:100dvh;border-radius:0}
+ .wb-sidebar{width:min(260px,88vw)}
+ #notice{width:max-content;max-width:92vw}
+}
+@media(max-width:380px){.wb-topbar__crumb b{font-size:12px}.wb-topbar__actions select{max-width:88px}.wb-topbar__crumb{gap:0}.tabs{gap:10px;font-size:12px}}
+.mobileFilters,.mobileTree{display:none}
+@media(max-width:740px){
+  main .filters{display:none}
+  .mobileFilters,.mobileTree{display:flex;margin:12px 14px}
+  .mobileTree{font-size:13px}
+  .folded .pick~.pick{display:none}
+  dialog:has(.filters){height:100dvh;max-height:100dvh;margin:0 0 0 auto;border-radius:0;width:min(92vw,380px)}
+  dialog .filters{padding:4px 0 22px;display:grid;grid-template-columns:minmax(0,1fr)}
+  dialog .filters>*{width:100%}
+}

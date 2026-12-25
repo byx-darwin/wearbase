@@ -2,7 +2,9 @@
 
 use laravel::{http::Request, prelude::Inject, routing::Router};
 
-use crate::{domain::quota::ENDPOINTS, http::handlers::pb_http::dispatch_pb, service::AppState};
+use crate::{
+    http::handlers::pb_http::dispatch_pb, modules::quota::domain::ENDPOINTS, service::AppState,
+};
 
 /// Registers the PB admin routes (no `/api` prefix, no middleware group — the
 /// dispatcher performs its own same-origin and CSRF checks).

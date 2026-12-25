@@ -34,6 +34,7 @@ git -C "${KIT_SRC:?}" apply --check "$patch" && git -C "$KIT_SRC" apply "$patch"
 
 - `url` 指向通知专用路径 `/api/v1/agent/notifications`。默认使用 WSS。使用 SSH 隧道时仅在 127.0.0.1 或 ::1 监听，可显式设置 `allowInsecure: true` 使用回环 ws。此时 `host` 可设为健康检查地址的主机名，供服务端验证 Host。
 - `healthUrl` 是受信站点的 HTTPS `/health`。每 10 秒检查一次，要求 HTTP 200 和正文 `ok`。连续三次失败只报一次站点不可达，恢复后再报一次。DNS 或本机网络故障也可能导致检查失败。连接中断不会停止探活，进程退出或电脑休眠则暂停监测。
+- 通知插件请求协议 3，保留旧版故障消息。仅服务端明确开启阈值投递后才会收到触发与恢复，按事件编号独立去重。故障队列统计不包含阈值事件，详见[管理后台系统监控](../../docs/observability-admin.md)。
 - `stateDir` 是本机私有目录，权限 0700。按事件保存已确认修订号和在途尝试，探活队列保留所有未成功投递的变化。重启后结果不明的消息会自动补发并提示「可能重复」。切换主机时先停原实例，迁移状态再重连。机器人发送间隔至少 3.5 秒，消息内容只取预定义标签、截短编号、修订与计数或探活时间。
 - 通过本机凭据服务注入 `WEARBASE_NOTIFY_TOKEN` 和 `WEARBASE_WECOM_WEBHOOK`。服务端只保存前者的 SHA-256 摘要。机器人地址须为企业微信官方 HTTPS 机器人发送地址。禁止在服务器上配置群机器人。接入和回执详见[通道契约](../../docs/agent-stream.md#本机通知与探活)。
 - 检查 `ctx.get('wearbaseNotifier').status()` 或 Kit 的 `ctx.get('wearbaseWecom').status()`。先看 `socket`、`health`、`lastProbe` 和 `lastSent`，再看 `queueSampleAt` 对应的服务端样本。时间戳单位为毫秒，断线时样本可能过期，未收到样本时队列统计为空。

@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
+import { Context, requestPattern, timeRange, validRequestId } from "./monitor/shared";
+import { useContext, useLayoutEffect, useState } from "react";
 import { Eye, RefreshCw } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
@@ -19,6 +21,7 @@ const statuses: Record<string, string> = {
   pending: "待诊断", diagnosing: "诊断中", diagnosed: "已诊断", awaiting_review: "待审批",
   approved: "已批准", validating: "验证中", prepared: "MR 已备妥", rejected: "已拒绝", failed: "处理失败",
 };
+export { statuses as incidentStatuses };
 const failureReasons = new Map([
   ["invalid_event", "事件内容不符合要求。"],
   ["base_changed", "提交基线已变更，请重新诊断。"],
@@ -38,11 +41,26 @@ const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "
 
 type Notice = { kind: "success" | "warning"; message: string };
 
+function useIncidentDenial(error: unknown) {
+  const deny = useContext(Context)?.deny;
+  useLayoutEffect(() => {
+    if (error instanceof ApiError && error.isPermissionDenied()) deny?.();
+  }, [error, deny]);
+}
+
 function IncidentBody({ data }: { data: IncidentDetail }) {
   const { incident, diagnosis, baseCommit, patchSha256, patch, reviewerId, reviewNote, report, mrTitle, mrBody } = data;
+  const context = useContext(Context);
+  const range = timeRange(Math.min(Date.now(), Date.parse(incident.createdAt) + 120000));
+  const requestId = incident.requestId && validRequestId.test(incident.requestId) ? incident.requestId : undefined;
   const failure = report && incident.status !== "prepared" ? failureReasons.get(report) : undefined;
   return (
     <>
+      {context && <div className="mon-tools">
+        {context.can("overview") && <button onClick={() => context.go("overview", {}, range)}>故障时段指标</button>}
+        {requestId && context.can("logs") && <button onClick={() => context.go("logs",{requestId}, range)}>关联日志</button>}
+        {requestId && context.can("traces") && <button onClick={() => context.go("traces",{requestId}, range)}>关联调用链</button>}
+      </div>}
       <dl className="audit-entry">
         <div className="audit-entry__request"><dt>事件</dt><dd>{incident.summary}</dd></div>
         <div><dt>状态</dt><dd>{statuses[incident.status]}</dd></div>
@@ -78,6 +96,7 @@ function IncidentDrawer({ id, onClose }: { id: string; onClose: (notice?: Notice
     // Never swap in a new patch underneath the reviewer or retain its source after closing.
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
+  useIncidentDenial(query.error);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -139,14 +158,32 @@ function IncidentDrawer({ id, onClose }: { id: string; onClose: (notice?: Notice
 export function IncidentEvents() {
   const queryClient = useQueryClient();
   const { blocked } = useRateLimit();
-  const [history, setHistory] = useState<Array<string | undefined>>([undefined]);
-  const [status, setStatus] = useState("");
-  const [selected, setSelected] = useState("");
+  const context = useContext(Context);
+  const [history, setCursors] = useState<Array<string | undefined>>(context?.selection.cursors ?? [undefined]);
+  const [status, setStatus] = useState(context?.selection.status ?? "");
+  const [requestId, setRequestId] = useState(context?.selection.requestId);
+  const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  const initial = search.get("id") ?? "";
+  const [legacyId, setLegacyId] = useState("");
+  const selected = context ? (/^[a-f0-9]{32}$/.test(initial) ? initial : "") : legacyId;
+  function setSelected(id: string) {
+    if (!context) return setLegacyId(id);
+    setSearch(id ? { id } : {}, { replace: true, state: { monitorKey: location.state?.monitorKey || location.key } });
+  }
+  function setHistory(cursors: Array<string | undefined>) {
+    setCursors(cursors);
+    context?.update({ cursors });
+  }
   const [notice, setNotice] = useState<Notice>();
-  const params = { status: status || undefined, beforeId: history[history.length - 1] };
-  const key = useSessionQueryKey(["incidents", status, params.beforeId ?? ""]);
+  const params = { requestId, status: status || undefined, beforeId: history[history.length - 1] };
+  const key = useSessionQueryKey(["incidents", status, requestId ?? "", params.beforeId ?? ""]);
   const listKey = useSessionQueryKey(["incidents"]);
-  const query = useQuery({ queryKey: key, queryFn: () => api.listIncidents(params), retry: false });
+  const query = useQuery({
+    queryKey: key, queryFn: ({signal}) => api.listIncidents(params, {signal}), retry: false, gcTime: 0,
+    refetchOnWindowFocus: false, refetchOnReconnect: false,
+  });
+  useIncidentDenial(query.error);
   const next = query.data?.nextBeforeId;
   function refresh() {
     void queryClient.fetchQuery({
@@ -164,8 +201,17 @@ export function IncidentEvents() {
   return (
     <section className="card">
       <div className="wearbase-operations-toolbar">
+        {context && <form className="mon-tools" onSubmit={e => {
+          e.preventDefault();
+          const value = String(new FormData(e.currentTarget).get("requestId")).trim() || undefined;
+          setRequestId(value); context.update({ requestId: value });
+          setHistory([undefined]); setNotice(undefined);
+        }}>
+          <input name="requestId" aria-label="请求 ID" placeholder="按请求 ID 筛选" pattern={requestPattern} defaultValue={requestId} />
+          <Button variant="secondary" type="submit" disabled={blocked}>查询</Button>
+        </form>}
         <select className="input" aria-label="事件状态" disabled={blocked} value={status}
-          onChange={(event) => { setHistory([undefined]); setStatus(event.target.value); setNotice(undefined); }}>
+          onChange={(event) => { setHistory([undefined]); setStatus(event.target.value); context?.update({ status: event.target.value }); setNotice(undefined); }}>
           <option value="">全部状态</option>
           {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>

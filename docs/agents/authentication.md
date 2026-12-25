@@ -13,7 +13,7 @@
 ## 认证与授权
 
 - 每个接口声明可接受的身份和凭据。登录、申请等入口沿用挑战或证明校验。受保护接口拒绝缺失、失效、跨端误用和越权凭据。服务端从已核验身份确定权限，不能信任客户端自报的角色或用户 ID。
-- 管理 v1 从 [Web 客户端](../../apps/web/src/api/client.ts)、[JSON](../../apps/server/src/http/handlers/api.rs) 和 [PB](../../apps/server/src/http/handlers/pb_http.rs) 追到[共享校验](../../apps/server/src/service/guards.rs)。保持两种协议的业务权限、接口授权、限流和审计一致。按[鉴权技能](../../.agents/skills/auth-and-authorization/SKILL.md)在事务内复核敏感操作。
+- 管理 v1 从 [Web 客户端](../../apps/web/src/api/client.ts)、[JSON](../../apps/server/src/http/handlers/api.rs) 和 [PB](../../apps/server/src/http/handlers/pb_http.rs) 追到[共享校验](../../apps/server/src/shared/guards.rs)。保持两种协议的业务权限、接口授权、限流和审计一致。按[鉴权技能](../../.agents/skills/auth-and-authorization/SKILL.md)在事务内复核敏感操作。
 - Access Token 可采用不透明令牌。选用 JWT 时记录理由，限定算法并校验签名、签发方、受众和有效期，说明权限变化与提前撤销如何生效。若向公开客户端签发刷新令牌，采用轮换并检测旧令牌复用，或将令牌绑定到发送方。参考 [JWT 安全实践](https://www.rfc-editor.org/rfc/rfc8725#section-3)和[刷新令牌保护](https://www.rfc-editor.org/rfc/rfc9700#section-4.14)。
 
 ## 防重放与业务幂等

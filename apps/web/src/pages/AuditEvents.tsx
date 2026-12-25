@@ -21,6 +21,12 @@ import "./integrations/operations.css";
 
 export const methodLabels: Record<AuditMethod, string> = {
   AUDIT_METHOD_UNSPECIFIED: "全部操作",
+  AUDIT_METHOD_SAVE_ALERT_RULE: "保存告警规则",
+  AUDIT_METHOD_SET_ALERT_RULE_ENABLED: "变更告警启停状态",
+  AUDIT_METHOD_LIST_LOGS: "检索结构化日志",
+  AUDIT_METHOD_GET_TRACE: "查看调用链详情",
+  AUDIT_METHOD_LIST_TRACES: "检索调用链",
+  AUDIT_METHOD_LIST_SLOW_OPERATIONS: "检索慢操作样本",
   AUDIT_METHOD_ASSIGN_ROLE: "分配用户角色",
   AUDIT_METHOD_SET_ROLE_PERMISSIONS: "修改角色权限",
   AUDIT_METHOD_SET_STEP_UP_POLICY: "保存二次验证策略",
@@ -113,10 +119,10 @@ export function AuditEvents() {
     <>
       <PageHeader title="审计记录" />
       <RateLimitAlert />
-      <nav className="wearbase-operations-tabs" aria-label="审计视图">
+      {incidents && <nav className="wearbase-operations-tabs" aria-label="审计视图">
         <Link to="." aria-current={incidents ? undefined : "page"}>操作记录</Link>
         <Link to="?tab=incidents" aria-current={incidents ? "page" : undefined}>故障事件</Link>
-      </nav>
+      </nav>}
       {incidents ? <IncidentEvents /> : <AuditHistory />}
     </>
   );

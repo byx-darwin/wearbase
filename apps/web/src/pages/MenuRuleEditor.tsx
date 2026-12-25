@@ -22,7 +22,7 @@ export function MenuRuleEditor({ item, refresh, saved, close, details }: {
   const [base, setBase] = useState(item.override?.revision ?? "0");
   const [title, setTitle] = useState(item.override?.title ?? "");
   const [sortOrder, setSortOrder] = useState(item.override?.sortOrder?.toString() ?? "");
-  const [hidden, setHidden] = useState(item.override?.hidden ?? false);
+  const [hidden, setHidden] = useState(item.hidden);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [needsRead, setNeedsRead] = useState(false);
@@ -30,19 +30,19 @@ export function MenuRuleEditor({ item, refresh, saved, close, details }: {
   const currentRevision = item.override?.revision ?? "0";
   const stale = base !== currentRevision;
   const protectedMenu = item.to === "/admin/rules";
-  const customized = item.override?.title !== undefined || item.override?.sortOrder !== undefined || item.override?.hidden === true;
+  const customized = item.override?.title !== undefined || item.override?.sortOrder !== undefined || item.override?.hidden !== undefined;
   const inputTitle = title.trim() || undefined;
   const inputOrder = sortOrder === "" ? undefined : Number(sortOrder);
   const valid = (inputTitle === undefined || (new TextEncoder().encode(inputTitle).length <= 120 && !/\p{Cc}/u.test(inputTitle)))
     && (inputOrder === undefined || (Number.isInteger(inputOrder) && inputOrder >= 0 && inputOrder <= 10000));
   const changed = inputTitle !== item.override?.title || inputOrder !== item.override?.sortOrder
-    || hidden !== (item.override?.hidden ?? false);
+    || hidden !== item.hidden;
 
   function resetDraft() {
     setBase(currentRevision);
     setTitle(item.override?.title ?? "");
     setSortOrder(item.override?.sortOrder?.toString() ?? "");
-    setHidden(item.override?.hidden ?? false);
+    setHidden(item.hidden);
     setNeedsRead(false);
     setError(null);
   }
@@ -70,7 +70,7 @@ export function MenuRuleEditor({ item, refresh, saved, close, details }: {
         path: item.to,
         title: reset ? undefined : inputTitle,
         sortOrder: reset ? undefined : inputOrder,
-        hidden: !reset && hidden ? true : undefined,
+        hidden: !reset && (hidden || item.to === "/admin/monitor/incidents") ? hidden : undefined,
         expectedRevision: base,
       });
       await saved(itemView);

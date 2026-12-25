@@ -1,7 +1,7 @@
 //! `WearBase` admin server library.
 //!
 //! The Laravel application builder is shared by the binary and HTTP tests.
-//! The domain and service modules also support tests without a running process.
+//! Business modules share a process and support tests without a network listener.
 
 #![allow(
     clippy::multiple_crate_versions,
@@ -13,19 +13,19 @@ pub mod app;
 mod audit_prune;
 mod config;
 mod deployment;
-pub mod domain;
 mod http;
+mod infrastructure;
 mod integration_prune;
-mod integrations;
+mod modules;
 pub mod pb;
 pub mod pb_transport;
 pub mod proto;
 mod routes;
-pub mod service;
-pub mod short_term;
-pub mod sql_store;
-pub mod store;
+mod shared;
 pub mod volo_adapter;
 
 pub use http::handlers::{api, pb_http};
-pub use integrations::outbound_http;
+pub(crate) use infrastructure::integrations;
+// Keep the library entry points used by the process and contract tests.
+pub use infrastructure::{integrations::outbound_http, short_term, sql_store, store};
+pub use shared::{context as service, types as domain};

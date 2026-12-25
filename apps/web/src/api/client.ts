@@ -62,6 +62,7 @@ function csrfToken(): string | undefined {
 }
 
 export interface RequestOptions {
+  signal?: AbortSignal;
   method?: "GET" | "POST";
   body?: unknown;
   csrf?: boolean;
@@ -110,6 +111,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method,
+      signal: options.signal,
       headers,
       credentials: "same-origin",
       body: options.body === undefined ? undefined : JSON.stringify(options.body),

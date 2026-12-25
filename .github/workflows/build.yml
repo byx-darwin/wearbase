@@ -176,7 +176,7 @@ jobs:
         run: |
           make check-agent-sync
           make test-guards
-          for suite in smoke bounded_file admin_api pb_api integrations_api pg_concurrency; do
+          for suite in smoke bounded_file admin_api pb_api integrations_api traceway_signals traceway_datastores pg_concurrency; do
             python3 "apps/server/tests/$suite.py" target/debug/wearbase-server
           done
 

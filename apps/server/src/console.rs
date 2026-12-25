@@ -40,6 +40,7 @@ impl VoloServe {
         )))
         .run(DefaultIncoming::from(listener))
         .await;
+        crate::app::shutdown_telemetry(app).await;
         result
             .map_err(Error::from_boxed)
             .context("Volo-HTTP server failed")?;

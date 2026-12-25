@@ -44,10 +44,32 @@ const permissionMenus = [
     ["access:review", "内置操作", "查看并办理开通申请。"],
   ] },
   { menu: "审计记录", directory: "安全运营", permissions: [
-    ["audit:read", "页面访问", "查询后台操作审计记录。"],
+    ["audit:read", "页面访问", "查询后台操作审计记录和故障事件。"],
   ] },
   { menu: "限流配置", directory: "安全运营", permissions: [
     ["rate-limit:manage", "内置操作", "管理默认、接口和个人请求额度。"],
+  ] },
+  { menu: "监控总览", directory: "系统监控", permissions: [
+    ["observability:dashboard:read", "页面访问", "查看全服务汇总和趋势。"],
+  ] },
+  { menu: "接口监控", directory: "系统监控", permissions: [
+    ["observability:metrics:read", "页面访问", "查看不同调用端的接口排行与指标。"],
+  ] },
+  { menu: "调用链追踪", directory: "系统监控", permissions: [
+    ["observability:traces:read", "页面访问", "检索调用链和已授权的采样节点。"],
+  ] },
+  { menu: "日志检索", directory: "系统监控", permissions: [
+    ["observability:logs:read", "页面访问", "查询结构化脱敏日志。"],
+  ] },
+  { menu: "PostgreSQL", directory: "系统监控", permissions: [
+    ["observability:postgres:read", "页面访问", "查看当前数据库指标。"],
+  ] },
+  { menu: "Redis", directory: "系统监控", permissions: [
+    ["observability:redis:read", "页面访问", "查看共享实例指标。"],
+  ] },
+  { menu: "告警配置", directory: "系统监控", permissions: [
+    ["observability:alerts:read", "页面访问", "查看有权访问的数据源的告警规则与历史。"],
+    ["observability:alerts:manage", "内置操作", "试算、修订和停启告警规则。"],
   ] },
   { menu: "登录验证", directory: "安全运营", permissions: [
     ["security:policy:manage", "内置操作", "查看登录验证说明，兼容旧版策略接口。"],

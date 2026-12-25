@@ -18,32 +18,37 @@ def docker(*args, **kwargs):
     return subprocess.check_output(["docker", *args], text=True, **kwargs).strip()
 
 
+def disposable_traceway(case):
+    container = docker("run", "-d", "--rm", "--pull=never", "-p", "127.0.0.1::80",
+                       "-e", "JWT_SECRET", "-e", "DUCKDB_MEMORY_LIMIT=512MB", IMAGE,
+                       env={**os.environ, "JWT_SECRET": secrets.token_hex(32)})
+    case.addCleanup(docker, "stop", container)
+    addr, port = docker("port", container, "80/tcp").rsplit(":", 1)
+    case.assertEqual(addr, "127.0.0.1")
+    body = dict(name="Local Test", email="local@example.test",
+                password=secrets.token_hex(20) + "Ab!", organizationName="Local metrics",
+                projectName="WearBase", framework="custom", timezone="UTC")
+    for _ in range(60):
+        conn = http.client.HTTPConnection(addr, int(port), timeout=4)
+        try:
+            conn.request("POST", "/api/register", json.dumps(body), {"Content-Type": "application/json"})
+            res = conn.getresponse()
+            if res.status in (200, 201):
+                data = json.loads(res.read())
+                break
+        except (ConnectionError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.5)
+    else:
+        case.fail("Isolated Traceway did not become ready")
+    return addr, int(port), data
+
+
 class TracewayLive(agent_ops.IncidentTest):
     def settings(self):
-        container = docker("run", "-d", "--rm", "--pull=never", "-p", "127.0.0.1::80",
-                           "-e", "JWT_SECRET", "-e", "DUCKDB_MEMORY_LIMIT=512MB", IMAGE,
-                           env={**os.environ, "JWT_SECRET": secrets.token_hex(32)})
-        self.addCleanup(docker, "stop", container)
-        addr, port = docker("port", container, "80/tcp").rsplit(":", 1)
-        self.assertEqual(addr, "127.0.0.1")
-        body = dict(name="Local Test", email="local@example.test",
-                    password=secrets.token_hex(20) + "Ab!", organizationName="Local metrics",
-                    projectName="WearBase", framework="custom", timezone="UTC")
-        for _ in range(60):
-            conn = http.client.HTTPConnection(addr, int(port), timeout=4)
-            try:
-                conn.request("POST", "/api/register", json.dumps(body), {"Content-Type": "application/json"})
-                res = conn.getresponse()
-                if res.status in (200, 201):
-                    data = json.loads(res.read())
-                    break
-            except (ConnectionError, http.client.HTTPException):
-                pass
-            finally:
-                conn.close()
-            time.sleep(0.5)
-        else:
-            self.fail("Isolated Traceway did not become ready")
+        addr, port, data = disposable_traceway(self)
         self.metrics_token = secrets.token_hex(32)
         return dict(WEARBASE_TRACEWAY_URL=f"http://{addr}:{port}", WEARBASE_DEPENDENCY_METRICS="true",
                     WEARBASE_METRICS_TOKEN_SHA256=agent_ops.digest(self.metrics_token),

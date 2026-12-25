@@ -10,3 +10,11 @@
 /admin/access/review
 /admin/audit
 /admin/rate-limits
+/admin/monitor/overview
+/admin/monitor/endpoints
+/admin/monitor/traces
+/admin/monitor/logs
+/admin/monitor/postgres
+/admin/monitor/redis
+/admin/monitor/incidents
+/admin/monitor/alerts

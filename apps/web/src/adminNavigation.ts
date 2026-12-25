@@ -1,5 +1,5 @@
 import {
-  Activity, BookOpen, ClipboardCheck, Database, Gauge, LayoutGrid, ListTree,
+  Activity, Bell, ChartNoAxesCombined, Layers, ScrollText, TriangleAlert, BookOpen, ClipboardCheck, Database, Gauge, LayoutGrid, ListTree,
   MessageSquare, Network, ShieldCheck, Users, Workflow, type LucideIcon,
 } from "lucide-react";
 import { integrationPermissions } from "./api/integrations";
@@ -12,6 +12,18 @@ export interface AdminNavItem {
   icon: LucideIcon;
   permissions?: readonly string[];
 }
+
+export const monitoring = [
+  { path: "overview", permission: "observability:dashboard:read", label: "监控总览", icon: Gauge },
+  { path: "endpoints", permission: "observability:metrics:read", label: "接口监控", icon: ChartNoAxesCombined },
+  { path: "traces", permission: "observability:traces:read", label: "调用链追踪", icon: Workflow },
+  { path: "logs", permission: "observability:logs:read", label: "日志检索", icon: ScrollText },
+  { path: "postgres", permission: "observability:postgres:read", label: "PostgreSQL", icon: Database },
+  { path: "redis", permission: "observability:redis:read", label: "Redis", icon: Layers },
+  { path: "incidents", permission: "audit:read", label: "故障事件", icon: TriangleAlert },
+  { path: "alerts", permission: "observability:alerts:read", label: "告警配置", icon: Bell },
+] as const;
+export type MonitorPage = (typeof monitoring)[number]["path"];
 
 export const adminNavigation: { label: string; items: AdminNavItem[] }[] = [
   {
@@ -39,6 +51,12 @@ export const adminNavigation: { label: string; items: AdminNavItem[] }[] = [
       { to: "/admin/rate-limits", label: "限流配置", icon: Gauge, permissions: ["rate-limit:manage"] },
     ],
   },
+  {
+    label: "系统监控",
+    items: monitoring.map(({ path, label, icon, permission }) => ({
+      to: `/admin/monitor/${path}` as const, label, icon, permissions: [permission],
+    })),
+  },
 ];
 
 export function resolveAdminNavigation(overrides: readonly MenuRuleItem[]) {
@@ -49,6 +67,7 @@ export function resolveAdminNavigation(overrides: readonly MenuRuleItem[]) {
       const override = byPath.get(item.to);
       return {
         ...item,
+        hidden: override?.hidden ?? (item.to === "/admin/monitor/incidents" && byPath.get("/admin/audit")?.hidden === true),
         label: override?.title ?? item.label,
         defaultTitle: item.label,
         builtinOrder: (index + 1) * 10,

@@ -43,6 +43,29 @@ const states = {
 }
 
 const retryWarning = '\n上次投递结果未确认，本条可能重复。'
+const thresholdSources = { http: 'HTTP', postgres: 'PostgreSQL', redis: 'Redis' }
+const thresholdStates = { triggered: '阈值告警触发', recovered: '阈值告警已恢复' }
+
+function thresholdNotification(item) {
+  const { id, rule, revision, source, status, possible_duplicate: duplicate } = item
+  if (
+    item.kind !== 'threshold_notification' ||
+    Object.keys(item).length !== 7 ||
+    typeof id !== 'string' ||
+    !/^[1-9][0-9]{0,18}$/.test(id) ||
+    typeof rule !== 'string' ||
+    !/^[a-f0-9]{32}$/.test(rule) ||
+    !Number.isSafeInteger(revision) ||
+    revision <= 0 ||
+    typeof source !== 'string' ||
+    typeof status !== 'string' ||
+    typeof duplicate !== 'boolean'
+  )
+    throw Error('invalid_notification')
+  // As with incidents, decline future labels without dropping the shared channel.
+  if (!Object.hasOwn(thresholdSources, source) || !Object.hasOwn(thresholdStates, status)) return null
+  return `WearBase · ${thresholdSources[source]} · ${thresholdStates[status]}\n规则 ${rule.slice(0, 12)}  事件 ${id}`
+}
 
 function notification(item) {
   const { id, revision, category, status, occurrences } = item
@@ -322,15 +345,32 @@ export function createNotifier(
     )
     await persist(file, item.revision)
   }
-  async function handle(socket, item, v2) {
-    const text = notification(item)
-    let kind = 'notification_ack'
+  async function deliverThreshold(item, text) {
+    // A threshold revision is a delivery lease, not a new state. Retrying the
+    // same event must acknowledge the current lease without publishing again.
+    const file = join(stateDir, 'threshold-' + item.id + '.json')
+    const state = await load(file, 'pending')
+    if (state === 'delivered') return
+    if (state !== 'pending' && state !== 'attempting') throw Error('invalid_state')
+    await send(
+      text + (item.possible_duplicate || state === 'attempting' ? retryWarning : ''),
+      'threshold:' + item.id,
+      () => state === 'pending' && persist(file, 'attempting'),
+    )
+    await persist(file, 'delivered')
+  }
+  async function handle(socket, item, negotiated) {
+    const threshold = item?.kind === 'threshold_notification'
+    if (threshold && !negotiated) throw Error('invalid_notification')
+    const text = threshold ? thresholdNotification(item) : notification(item)
+    let kind = threshold ? 'threshold_ack' : 'notification_ack'
     try {
       if (text === null) throw Error('unsupported_notification')
-      await deliverRevision(item, text)
+      if (threshold) await deliverThreshold(item, text)
+      else await deliverRevision(item, text)
     } catch (error) {
-      if (!v2) throw error
-      kind = 'notification_nack'
+      if (!negotiated) throw error
+      kind = threshold ? 'threshold_nack' : 'notification_nack'
     }
     if (socket.readyState === WebSocket.OPEN)
       socket.send(JSON.stringify({ kind, id: item.id, revision: item.revision }))
@@ -361,9 +401,9 @@ export function createNotifier(
       const token = await resolve('WEARBASE_NOTIFY_TOKEN')
       if (signal.aborted) return
       if (typeof token !== 'string' || !/^[!-~]{32,256}$/.test(token)) return reconnect()
-      let v2 = false
+      let negotiated = false
       const socket = (ws = new WebSocket(url, {
-        headers: { 'X-Agent-Token': token, 'X-Notification-Version': '2', ...(host ? { Host: host } : {}) },
+        headers: { 'X-Agent-Token': token, 'X-Notification-Version': '3', ...(host ? { Host: host } : {}) },
         maxPayload: 16384,
         followRedirects: false,
         perMessageDeflate: false,
@@ -391,11 +431,11 @@ export function createNotifier(
               ![pending, oldestSeconds, maxFailures].every((v) => Number.isSafeInteger(v) && v >= 0)
             )
               return socket.terminate()
-            v2 = true
+            negotiated = true
             Object.assign(status, { pending, oldestSeconds, maxFailures, queueSampleAt: Date.now() })
             return
           }
-          running = handle(socket, msg, v2)
+          running = handle(socket, msg, negotiated)
             .catch(() => socket.terminate())
             .finally(() => {
               running = undefined

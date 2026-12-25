@@ -261,6 +261,7 @@ message ListIncidentsRequest {
   optional string status = 1;
   // Exclusive cursor from the previous page. Each page holds up to 20 incidents.
   optional string before_id = 2;
+  optional string request_id = 3;
 }
 
 message ListIncidentsResponse {
@@ -324,6 +325,12 @@ enum AuditMethod {
   AUDIT_METHOD_SAVE_MENU_RULE = 11;
   AUDIT_METHOD_REVIEW_INCIDENT = 12;
   AUDIT_METHOD_REVIEW_APPLICATION = 13;
+  AUDIT_METHOD_SAVE_ALERT_RULE = 14;
+  AUDIT_METHOD_SET_ALERT_RULE_ENABLED = 15;
+  AUDIT_METHOD_LIST_LOGS = 16;
+  AUDIT_METHOD_GET_TRACE = 17;
+  AUDIT_METHOD_LIST_TRACES = 18;
+  AUDIT_METHOD_LIST_SLOW_OPERATIONS = 19;
 }
 
 enum AuditOutcome {

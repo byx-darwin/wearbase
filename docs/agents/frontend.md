@@ -5,7 +5,7 @@
 ## 菜单和权限
 
 1. 新增或改名主菜单路径时，同步[共享路径清单](../../proto/admin-navigation-paths.txt)、[主导航](../../apps/web/src/adminNavigation.ts)和[页面路由](../../apps/web/src/App.tsx)。旧深链接用路由别名保留页面、标签与访问限制。仅兼容旧地址时保持单一导航入口。
-2. [Rust 菜单服务](../../apps/server/src/service/menu_rules.rs)用共享清单校验写入。[Web 生成器](../../proto/gen-web-types.mjs)用同一文件生成 `ADMIN_MENU_PATHS`。修改清单后按[跨端验证](verification.md)生成并检查差异。
+2. [Rust 菜单服务](../../apps/server/src/modules/iam/menu_rules.rs)用共享清单校验写入。[Web 生成器](../../proto/gen-web-types.mjs)用同一文件生成 `ADMIN_MENU_PATHS`。修改清单后按[跨端验证](verification.md)生成并检查差异。
 3. 验证 [App 测试](../../apps/web/src/App.test.tsx)、菜单保存和重新登录后的导航。分别使用有权限和无权限的角色检查菜单、直达链接、按钮以及服务端拒绝。导航隐藏只影响展示，服务端仍须鉴权。
 
 ## 开发和回归

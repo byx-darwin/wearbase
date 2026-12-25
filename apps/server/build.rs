@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "wearbase/admin/v1/identity.proto",
         "wearbase/admin/v1/iam.proto",
         "wearbase/admin/v1/integrations.proto",
+        "wearbase/admin/v1/observability.proto",
         "google/rpc/status.proto",
     ]
     .iter()
@@ -42,7 +43,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.compile_protos(&protos, &[&proto_root])?;
 
     let descriptor_set = fs::read(&descriptor_path)?;
+    // Keep compatibility with existing v1 clients. New monitoring inputs reject
+    // arbitrary project selectors, query languages and nested unknown rule fields.
+    let strict = [
+        ".wearbase.admin.v1.MonitorQuery",
+        ".wearbase.admin.v1.AlertQuery",
+        ".wearbase.admin.v1.AlertRule",
+    ];
+    let strict_dir = out_dir.join("strict");
+    fs::create_dir_all(&strict_dir)?;
     pbjson_build::Builder::new()
+        .out_dir(strict_dir)
+        .register_descriptors(&descriptor_set)?
+        .build(&strict)?;
+    pbjson_build::Builder::new()
+        .exclude(strict)
         .register_descriptors(&descriptor_set)?
         .ignore_unknown_fields()
         .build(&[".wearbase.admin.v1"])?;

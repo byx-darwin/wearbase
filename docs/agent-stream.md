@@ -56,7 +56,9 @@
 | `WEARBASE_TRACEWAY_STAGING_LOOPBACK=true` | 仅限 staging，本机 TLS 代理须与 PUBLIC_ORIGIN 同域、使用大于 1023 的独立端口，读写强制固定到 127.0.0.1，仍验证证书。默认关闭。 |
 | `WEARBASE_TRACEWAY_URL` | 默认要求域名，读写共用经校验的公网解析结果。固定 HTTPS origin，不含路径、凭据或查询参数。仅 testing 下允许回环 HTTP。 |
 | `WEARBASE_TRACEWAY_WRITE_TOKEN` | 指定项目的 OTLP 写入令牌。增量批量上报至 `/api/otel/v1/metrics`。禁止同时注入全局 OTLP 头。 |
-| `WEARBASE_TRACEWAY_PROJECT_ID`、`WEARBASE_TRACEWAY_READ_TOKEN` | 配对启用原生 `/api/metrics/query` Bearer 读取。用与写入不同的凭据并限制项目访问。 |
+| `WEARBASE_TRACEWAY_TRACES=true` | 开启服务端、共享 HTTP 客户端、PostgreSQL 和 Redis 调用链，写入 `/api/otel/v1/traces`。默认关闭。 |
+| `WEARBASE_TRACEWAY_LOGS=true` | 开启请求完成日志和应用事件，写入 `/api/otel/v1/logs`。默认关闭。 |
+| `WEARBASE_TRACEWAY_PROJECT_ID`、`WEARBASE_TRACEWAY_READ_TOKEN` | 配对启用指标、日志和按条件开放的链路查询。用与写入不同的凭据并限制项目访问。 |
 | `OTEL_SERVICE_NAME`、`APP_ENV` | 默认 wearbase-server、production。读写两端必须一致。SDK 导出周期可用 `OTEL_METRIC_EXPORT_INTERVAL` 按毫秒设置。 |
 | `WEARBASE_DEPENDENCY_METRICS=true` | 需要 SQL，并启用故障采集或 Traceway 写入中的至少一项。每套数据库只在一台实例开启，避免重复探测。使用服务配置，每 10 秒独立采样 PostgreSQL 和 Redis，单次超时 3 秒。 |
 | `WEARBASE_REDIS_PROBE_USER`、`WEARBASE_REDIS_PROBE_PASSWORD` | 可选，启用依赖采集时成对设置。独立账号仅授予 PING、INFO，不授予键访问。用户名 1–64 位，随机密码 32–256 位，均仅使用字母数字、下划线和短横线。沿用 REDIS_URL 的主机、端口和 TLS，使用 DB 0，连接串不带查询参数或片段。INFO 统计整台实例。未设置时使用原账号，INFO 不可用时仅返回探测结果。 |
@@ -65,6 +67,27 @@
 
 使用 [wearbase_metrics 查询示例](../specs/agent-traceway-metrics-design.md)。上报、读取可各自独立启用，未启用读取时返回 `not_configured`。请求按服务和环境汇总。即使 Agent 离线，采集仍可继续。监控进程不依赖 Traceway。
 
+## 管理后台读取
+
+[管理后台系统监控](observability-admin.md)使用独立的读取并发预算。仅在已确认单服务、单环境独占项目并隔离写入方时启用 `WEARBASE_TRACEWAY_ISOLATED_PROJECT`。阈值评估和通知由 `WEARBASE_ALERT_EVALUATION_ENABLED`、`WEARBASE_ALERT_DELIVERY_ENABLED` 分别控制，默认均关闭。
+
+## Traceway 调用链和日志
+
+使用 [Traceway OTLP](https://docs.tracewayapp.com/client/otel) 和 [Logs](https://docs.tracewayapp.com/client/otel/logs)。两个开关可分别打开，都需要配置 URL 和项目写入令牌。仅配置写入令牌和 URL 时沿用原有指标采集。所有信号使用相同的服务名、环境名和写入项目，拒绝全局或已启用信号的额外 OTLP 认证头。关闭新开关并重启后可恢复为仅写指标。
+
+- JSON 和 PB 请求在生成服务端 `X-Request-Id` 后进入同一层。HTTP 入口排除 Agent、监控回报和版本检查。收到唯一且有效的 [W3C traceparent](https://www.w3.org/TR/trace-context/) v00 时继承父链和采样决定，缺失、重复或无效时新建根链。追踪标识仅用于关联，不能证明身份或替代服务端请求 ID。不会接收并转发 `baggage`、`tracestate`。
+- 共享 Volo HTTP 客户端的每次实际尝试各有一个 CLIENT Span，重试沿用同一 SERVER 父 Span。仅对可信上游在 `HTTP_CLIENT_UPSTREAMS` 对应条目下设置 `settings.forward_traceparent=true` 才向对端发送追踪头。直接调用其他 HTTP 客户端的出站请求未自动生成子 Span。
+- 在 Traceway Logs 中按 `request.id` 找到 `http.request.completed`，两项都开启且已采样时用 Trace ID 打开调用链。可按 `wearbase.rpc`、`http.route`、`http.response.status_code` 筛选已匹配的请求。未知路由不记录原始路径。应用 INFO、WARN、ERROR 事件保留静态事件名、模块和行号，例如 `totp.rejected`、`wearbase.redis.unavailable`。框架错误只记录分类。不导出自由文本、请求或响应内容、查询参数、Cookie、令牌、验证码及原始异常。
+- [导出实现](../apps/server/src/infrastructure/integrations/traceway/signals.rs)使用独立有界批处理队列，正常退出时尝试排空。可通过 `OTEL_BSP_SCHEDULE_DELAY` 和 `OTEL_BLRP_SCHEDULE_DELAY` 分别设置毫秒间隔。采集端不可用、队列满或进程崩溃可能丢数据。审计、故障持久化和通知继续独立执行。Agent WebSocket 只查询指标，未开放链路或日志读取。
+
+### PostgreSQL 和 Redis 子链路
+
+启用 `WEARBASE_TRACEWAY_TRACES=true` 即随已采样的 HTTP 请求记录数据库调用，不要求开启 Logs 或依赖探测。以 `IamService/ListUsers` 为例，在 Traceway 打开 SERVER Span，可查看下属的 `postgresql SELECT` 和 `redis EVALSHA` 等 CLIENT Span。按 `request.id` 关联请求，按 `db.system.name` 和 `db.operation.name` 区分系统和操作。记录的是客户端观察到的耗时，包括等待连接和网络往返。
+
+[数据库追踪层](../apps/server/src/infrastructure/integrations/traceway/signals/datastore.rs)订阅 Laravel 的查询、事务控制和命令 Span，使用 [OpenTelemetry 数据库属性](https://opentelemetry.io/docs/specs/semconv/db/database-spans/)。事务提交即使在独立任务执行，也从 Laravel 请求 Span 继承父链。命令执行失败标为 ERROR，`error.type` 为 `database_error`。业务拒绝后成功执行的 `ROLLBACK` 本身不算数据库错误。
+
+只记录允许的操作名，其他名称归为 `OTHER`。不上传 SQL、表名、绑定参数、Redis 键值、Lua 脚本、连接串或错误正文。管线按 `PIPELINE` 记录，Lua 内部操作不再拆分。独立探测、迁移、后台任务和未采样请求不生成独立的数据库根链。PostgreSQL 和 Redis 的定期探测仍由 `WEARBASE_DEPENDENCY_METRICS` 控制。
+
 ## 本机通知与探活
 
 [企微智能机器人接入](../apps/dsh-agent/README.md#企业微信群只读查询和推送)在本机 DSH 内处理指定群的文字提问。指标通过独立的只读 WSS 请求，告警和探活共用 Kit 的定向企微发送接口。只读验证时保留原通知实例，切换后仅保留一个通知消费者。
@@ -72,7 +95,8 @@
 [DSH 通知插件](../apps/dsh-agent/README.md#本机企微通知)主动连接 `/api/v1/agent/notifications`，按同一规则使用独立的 X-Agent-Token。Nginx 示例对公网返回 404，测试站经私有隧道直连回环端口。通知不使用管理会话、指标读取令牌或诊断令牌。
 
 - 服务端逐条下发 `notification`，字段仅含 kind、id、revision、category、status 和 occurrences。每 20 秒发送 heartbeat，插件原帧回复。未确认的消息 90 秒后断开重投，心跳不能延长投递时限。
-- 插件在握手中请求 `X-Notification-Version: 2`。新版服务端仅向请求该版本的通知订阅者发送 `notification_status`，包含待发送修订数 `pending`、最老排队秒数 `oldestSeconds` 和尚未确认的单条修订最大失败次数 `maxFailures`。在首条消息之前、每次回执后及空闲时约每 20 秒更新。统计和取出待发消息分别查询，统计只用于观察。
+- 插件在握手中请求 `X-Notification-Version: 3`。新版服务端向版本 2 和 3 的通知订阅者发送 `notification_status`，包含待发送修订数 `pending`、最老排队秒数 `oldestSeconds` 和尚未确认的单条修订最大失败次数 `maxFailures`。在首条消息之前、每次回执后及空闲时约每 20 秒更新。统计和取出待发消息分别查询，统计只用于观察。
+- 协议 3 保留故障消息与状态帧。仅在服务端投递开关及独立通知凭据生效时，另行发送 `threshold_notification`。帧只携带十进制事件编号 `id`、本次投递代数 `revision`、规则编号 `rule`、`source`、`status` 和 `possible_duplicate`。插件收到状态帧后才接受阈值消息，按独立事件编号去重，返回同一编号与代数的 `threshold_ack` 或 `threshold_nack`。同规则先确认触发再投递恢复。30 秒未确认的租约可被重新领取，失败退避最多 300 秒。状态帧只统计故障队列，阈值状态在管理后台逐条查看。旧版客户端不接收阈值消息。
 - 插件发送前写入本机尝试标记，企微成功后持久化已发送修订号，再发送 `notification_ack`。确认过的版本重投时只补回执。进程中断、回执超时或写盘失败后，如果只有尝试标记，下一次沿用相同的投递键，附加「上次投递结果未确认，本条可能重复」。允许重复以降低漏报风险。
 - 收到新版队列状态后，插件对投递失败或格式正确但无法识别分类、状态的修订返回 `notification_nack`。两种回执均仅包含 kind、id、revision，必须精确匹配当前在途消息。失败的修订留在 PostgreSQL，等待 5 秒后重试，连续失败时等待时间翻倍，上限 300 秒。重连保留退避进度。旧版连接不发送队列状态或失败回执，失败后断线重试。网络中断未写入失败回执时，未确认修订仍然可重投。
 - 首次入库和每次修订递增都在同一事务中向 `wearbase_incident_notifications` 写入一行。保存事件 ID、修订号、分类、状态、当时的次数、事件创建时间、入队时间、重试时间及失败次数。例行心跳、重复回执和同一故障的计数增加不产生新版本。
@@ -96,9 +120,11 @@
 
 执行 `make test-agent-stream`，使用临时目录、随机凭据、内存存储及回环端口。[模拟 Agent](../apps/server/tests/agent_socket.py)通过真实 Volo 进程完成握手、心跳、回执和连接替换。该检查不依赖真实 Agent、外部域名、PostgreSQL 或 Redis。
 
-[传输与握手](../apps/server/src/http/handlers/agent.rs) · [机器身份与回执状态](../apps/server/src/service/agent.rs) · [进程测试](../apps/server/tests/smoke.py)
+[传输与握手](../apps/server/src/modules/incident/socket.rs) · [机器身份与回执状态](../apps/server/src/modules/incident/agent.rs) · [进程测试](../apps/server/tests/smoke.py)
 
+- 设置 [本轮候选](agents/verification.md) 的 `WEARBASE_BINARY` 后运行 `make test-traceway-signals`。使用回环 OTLP 接收器验证并发关联、脱敏、独立开关、采集失败和退出排空。运行 `make test-traceway-signals-live` 从临时 Traceway 实例实际回读 Span 和日志，要求本机已有下述固定摘要的镜像。两项均使用内存业务存储，无需共享服务或 DSH。
 - `make test-dsh-agent test-monitor` 覆盖宿主接口、工具、权限、独立采样与本地模拟通知。插件依赖按自身锁文件安装。
 - 按[数据库验收](agents/database.md)核实整套集群可丢弃。仅限回环的独立 PostgreSQL、Redis。按[验证清单](agents/verification.md)取得本轮二进制，通过环境设置 WEARBASE_BINARY、WEARBASE_TEST_PG_ADMIN_URL 和 REDIS_URL。禁止使用共享服务。
+- `make test-traceway-datastores` 使用上述隔离实例和本地 OTLP 接收器，验证 JSON/PB 并发、事务提交与回滚、登录短期状态、故障及未采样请求。CI 在临时数据库服务上运行该检查。`make test-traceway-datastores-live` 另需本机固定镜像，在真实 Traceway 回读同一请求下的 SQL 与 Redis 子 Span。两项均不依赖 DSH。
 - `make test-agent-live` 需要本地 node:22-bookworm-slim 镜像。回放真实服务和插件，用临时仓库、模拟 AI 与测试身份验证审批和 MR 准备。设置 WEARBASE_TEST_MONITOR_DOCKER=1 可另启一次性 PG 和 Redis 实测无响应及恢复。
 - `make test-traceway-live` 依赖[测试脚本](../apps/server/tests/traceway_live.py)固定摘要的本地 DuckDB 镜像，临时启动新实例，注册临时项目，验证 OTLP、业务隔离、两类依赖及插件 WS 查询。测试结束即停止该容器。

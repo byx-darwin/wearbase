@@ -18,8 +18,8 @@ use wearbase_server_support::protobuf::CONTENT_TYPE;
 
 pub use crate::routes::pb::register;
 use crate::{
-    api, pb,
-    pb_transport::{self, PbMetadata, PbOutcome},
+    api, pb, pb_transport,
+    pb_transport::{PbMetadata, PbOutcome},
     service::AppState,
 };
 
@@ -33,7 +33,7 @@ pub(crate) async fn dispatch_pb(
 ) -> Response {
     let now = app.now();
     // The request id is server-assigned (kernel); never trusted from the client.
-    let audited = crate::domain::audit::SensitiveOperation::from_rpc(method).is_some();
+    let audited = crate::modules::audit::domain::SensitiveOperation::from_rpc(method).is_some();
     let request_id = if audited {
         api::audit_request_id(&request)
     } else {
@@ -42,7 +42,7 @@ pub(crate) async fn dispatch_pb(
     let body = request
         .content()
         .map_or_else(Vec::new, |bytes| bytes.as_ref().to_vec());
-    let replacement = crate::domain::quota::is_totp_replacement(method);
+    let replacement = crate::modules::quota::domain::is_totp_replacement(method);
     let nonce_cookie = if replacement {
         api::TOTP_REPLACEMENT_NONCE_COOKIE
     } else {
@@ -111,6 +111,7 @@ pub(crate) async fn dispatch_pb(
     };
     let response = if replacement
         || method.starts_with("ProfileService/")
+        || method.starts_with("ObservabilityService/")
         || matches!(
             method,
             "AuditService/ListIncidents"

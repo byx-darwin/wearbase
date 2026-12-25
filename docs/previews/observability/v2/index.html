@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src data:">
+<title>系统监控 · WearBase 本地预览</title>
+<link rel="stylesheet" href="../shell.css">
+<link rel="stylesheet" href="../preview.css">
+<link rel="stylesheet" href="v2.css">
+<body>
+<div class="wb-shell">
+  <div class="veil" onclick="toggleNav()"></div>
+  <aside class="wb-sidebar"></aside>
+  <div class="wb-main-area">
+    <header class="wb-topbar"></header>
+    <main></main>
+  </div>
+</div>
+<dialog></dialog>
+<div id="notice" role="status" hidden></div>
+<script src="../icons.js"></script>
+<script src="data.js"></script>
+<script src="ui.js"></script>
+<script src="metrics.js"></script>
+<script src="explore.js"></script>
+<script src="operations.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

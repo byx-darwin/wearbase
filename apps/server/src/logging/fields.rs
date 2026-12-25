@@ -344,7 +344,7 @@ pub(super) fn project(event: &Event<'_>, request: &RequestFields) -> Value {
     let meta = event.metadata();
     if meta.target() == "wearbase::totp"
         && meta.name() == "totp.rejected"
-        && meta.module_path() == Some("wearbase_server::domain::totp")
+        && meta.module_path() == Some(wearbase_server::domain::TotpVerifier::DIAGNOSTIC_MODULE)
     {
         let mut safe = TotpFields::default();
         event.record(&mut safe);

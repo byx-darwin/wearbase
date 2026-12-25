@@ -1,3 +1,8 @@
+[default.extend-identifiers]
+# Fixed trace ID prefixes in the two observability previews.
+9ef42ba8572cde1f86b872fd = "9ef42ba8572cde1f86b872fd"
+9ef42ba8572cde1f86b872fd3041ad7 = "9ef42ba8572cde1f86b872fd3041ad7"
+
 [default.extend-words]
 encrypter = "encrypter"
 ratatui = "ratatui"

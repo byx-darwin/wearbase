@@ -53,7 +53,7 @@ async function fixture(t) {
     const [socket, req] = await opened
     assert.equal(req.headers.host, config.host)
     assert.ok(req.headers['x-agent-token'] === token)
-    return { notifier, socket }
+    return { notifier, socket, version: req.headers['x-notification-version'] }
   }
   return { ws, config, start }
 }
@@ -544,5 +544,133 @@ test('新事件分类暂不识别时隔离该版，不投递未知内容或阻�
   assert.equal(sent.length, 0)
   const id = randomBytes(16).toString('hex')
   assert.deepEqual(await exchange(socket, { ...frame, id }), { ...ack, id })
+  assert.equal(sent.length, 1)
+})
+
+const threshold = {
+  kind: 'threshold_notification',
+  id: '9007199254740993',
+  revision: 1,
+  rule: randomBytes(16).toString('hex'),
+  source: 'postgres',
+  status: 'triggered',
+  possible_duplicate: false,
+}
+function thresholdReceipt(item, kind = 'threshold_ack') {
+  return { kind, id: item.id, revision: item.revision }
+}
+
+test(
+  'v3 阈值触发和恢复逐条发送，重连按事件而非领取代数去重，旧通知继续单独确认',
+  { timeout: 5000 },
+  async (t) => {
+    const { start } = await fixture(t)
+    const sent = []
+    const publish = async (text, key) => sent.push({ text, key })
+    const { socket, notifier, version } = await start({ publish })
+    assert.equal(version, '3')
+    socket.send(JSON.stringify(backlog))
+    assert.deepEqual(await exchange(socket, threshold), thresholdReceipt(threshold))
+    assert.match(sent[0].text, /PostgreSQL.*触发/)
+    assert.doesNotMatch(sent[0].text, /可能重复/)
+    assert.equal(sent[0].key, 'threshold:' + threshold.id)
+    await notifier.stop()
+    const { socket: again } = await start({ publish })
+    again.send(JSON.stringify(backlog))
+    const retry = { ...threshold, revision: 2, possible_duplicate: true }
+    assert.deepEqual(await exchange(again, retry), thresholdReceipt(retry))
+    assert.equal(sent.length, 1)
+    const recovery = { ...threshold, id: '9007199254740994', status: 'recovered' }
+    assert.deepEqual(await exchange(again, recovery), thresholdReceipt(recovery))
+    assert.match(sent[1].text, /PostgreSQL.*恢复/)
+    assert.deepEqual(await exchange(again, frame), ack)
+    assert.equal(sent.length, 3)
+  },
+)
+
+test('v3 阈值失败回执、崩溃后和服务端不确定的重试都标记可能重复', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const sent = []
+  const publish = async (text, key) => {
+    sent.push({ text, key })
+    if (sent.length === 1) throw Error('offline')
+  }
+  const { socket, notifier } = await start({ publish })
+  socket.send(JSON.stringify(backlog))
+  assert.deepEqual(await exchange(socket, threshold), thresholdReceipt(threshold, 'threshold_nack'))
+  await notifier.stop()
+  const { socket: again } = await start({ publish })
+  again.send(JSON.stringify(backlog))
+  const retry = { ...threshold, revision: 2 }
+  assert.deepEqual(await exchange(again, retry), thresholdReceipt(retry))
+  assert.match(sent[1].text, /可能重复/)
+  assert.equal(sent[0].key, sent[1].key)
+  const next = { ...retry, id: '26', source: 'redis', possible_duplicate: true }
+  assert.deepEqual(await exchange(again, next), thresholdReceipt(next))
+  assert.match(sent[2].text, /Redis.*触发/)
+  assert.match(sent[2].text, /可能重复/)
+})
+
+test('v3 未知阈值标签只退回对应事件，连接继续处理故障通知', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const sent = []
+  const { socket } = await start({ publish: async (text) => sent.push(text) })
+  socket.send(JSON.stringify(backlog))
+  for (const future of [{ source: 'private' }, { status: 'private' }]) {
+    const receipt = Promise.race([once(socket, 'message'), once(socket, 'close')])
+    socket.send(JSON.stringify({ ...threshold, ...future }))
+    const [result] = await receipt
+    assert.ok(Buffer.isBuffer(result), 'unexpected disconnect')
+    assert.deepEqual(JSON.parse(result), thresholdReceipt(threshold, 'threshold_nack'))
+  }
+  assert.deepEqual(sent, [])
+  assert.deepEqual(await exchange(socket, frame), ack)
+  assert.equal(sent.length, 1)
+})
+
+test('v3 未协商、异常字段或非法 ID 不发送任何内容', { timeout: 5000 }, async (t) => {
+  const { start } = await fixture(t)
+  const sent = []
+  for (const invalid of [
+    null,
+    { rule: 'private' },
+    { id: '../1' },
+    { id: '0' },
+    { revision: 0 },
+    { source: null },
+    { status: 1 },
+    { possible_duplicate: 1 },
+    { name: 'private' },
+  ]) {
+    const { socket, notifier } = await start({ publish: async (text) => sent.push(text) })
+    if (invalid) socket.send(JSON.stringify(backlog))
+    const closed = once(socket, 'close')
+    socket.send(JSON.stringify({ ...threshold, ...invalid }))
+    await closed
+    await notifier.stop()
+  }
+  assert.deepEqual(sent, [])
+})
+
+test('v3 断电遗留的投递标记先补发再确认，下次领取只确认新代数', { timeout: 5000 }, async (t) => {
+  const { config, start } = await fixture(t)
+  const file = join(config.stateDir, 'threshold-' + threshold.id + '.json')
+  await writeFile(file, JSON.stringify('attempting'))
+  const sent = []
+  const { socket } = await start({
+    publish: async (text, key) => {
+      assert.equal(JSON.parse(await readFile(file, 'utf8')), 'attempting')
+      sent.push({ text, key })
+    },
+  })
+  socket.send(JSON.stringify(backlog))
+  const retry = { ...threshold, source: 'http', revision: 4 }
+  assert.deepEqual(await exchange(socket, retry), thresholdReceipt(retry))
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /HTTP.*触发/)
+  assert.match(sent[0].text, /可能重复/)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')), 'delivered')
+  const again = { ...retry, revision: 5 }
+  assert.deepEqual(await exchange(socket, again), thresholdReceipt(again))
   assert.equal(sent.length, 1)
 })

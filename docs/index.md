@@ -2,6 +2,12 @@
 
 ## 应用与依赖监控
 
+- [管理后台系统监控](observability-admin.md) — 八个原生页面、Traceway 项目隔离、告警评估与投递开关及本地真实回归。
+
+- [系统监控第二版交互预览](previews/observability/v2/index.html) — 本地模拟八个页面，可切换权限和采集状态，从故障追踪到请求、日志和审批记录。查看[总览](previews/observability/v2/overview.png)、[调用瀑布图](previews/observability/v2/waterfall.png)、[模拟故障详情](previews/observability/v2/diagnosis.png)或[第一版](previews/observability/index.html)。已有 Chrome 和前端测试依赖时，在仓库根目录运行 `node docs/previews/observability/v2/regression.cjs` 离线回归。
+
+- [Traceway 调用链和日志](agent-stream.md#traceway-调用链和日志) — 开关、上下游传播、[PostgreSQL 和 Redis 子链路](agent-stream.md#postgresql-和-redis-子链路)、数据边界和本地回读。
+
 - [通知修复与待验收清单](agent-notification-followup.md) — 事件重试、投递去重、探活、队列状态和真实验收边界。
 
 - [本地联调验收记录](agent-acceptance.md) — 实测数字、运行入口与外部验证边界。
@@ -15,7 +21,7 @@
 ## Getting Started
 
 - [CLI Patterns](./cli-patterns.md) — argument parsing, error handling, output, and conventions for CLI tools.
-- [Architecture](./architecture.md) — request flow, module ownership, and verification for the server and Web.
+- [Architecture](./architecture.md) — [server modules](./architecture.md#业务模块), transaction boundaries, request flow and verification.
 - [Config](./config.md) — config file format, env vars, XDG directories, and `.env` loading.
 - [Shell Completions](./shell-completions.md) — how to generate and install tab completions.
 

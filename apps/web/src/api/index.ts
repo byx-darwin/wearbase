@@ -105,7 +105,10 @@ function isAuditEvent(value: unknown): boolean {
   return isAuditId(eventId) && typeof requestId === "string" &&
     /^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) &&
     (actorUserId === undefined || typeof actorUserId === "string") &&
-    (method === "AUDIT_METHOD_REVIEW_APPLICATION" || method === "AUDIT_METHOD_REVIEW_INCIDENT" || method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
+    (method === "AUDIT_METHOD_SAVE_ALERT_RULE" || method === "AUDIT_METHOD_SET_ALERT_RULE_ENABLED" ||
+      method === "AUDIT_METHOD_LIST_LOGS" || method === "AUDIT_METHOD_GET_TRACE" ||
+      method === "AUDIT_METHOD_LIST_TRACES" || method === "AUDIT_METHOD_LIST_SLOW_OPERATIONS" ||
+      method === "AUDIT_METHOD_REVIEW_APPLICATION" || method === "AUDIT_METHOD_REVIEW_INCIDENT" || method === "AUDIT_METHOD_UPDATE_USER" || method === "AUDIT_METHOD_ASSIGN_ROLE" || method === "AUDIT_METHOD_SET_ROLE_PERMISSIONS" ||
       method === "AUDIT_METHOD_SET_STEP_UP_POLICY" || method === "AUDIT_METHOD_SET_STORAGE_CONFIG" ||
       method === "AUDIT_METHOD_SAVE_DEPARTMENT" || method === "AUDIT_METHOD_SAVE_MENU_RULE" ||
       method === "AUDIT_METHOD_SAVE_SMS_SCENE" || method === "AUDIT_METHOD_SET_NOTIFICATION_CONFIG" ||
@@ -640,9 +643,9 @@ export const api = {
     });
   },
 
-  listIncidents(params: ListIncidentsRequest, options: ManualOptions = {}): Promise<ListIncidentsResponse> {
+  listIncidents(params: ListIncidentsRequest, options: ManualOptions & { signal?: AbortSignal } = {}): Promise<ListIncidentsResponse> {
     return request<ListIncidentsResponse>("/AuditService/ListIncidents", {
-      body: params, manual: options.manual,
+      body: params, manual: options.manual, signal: options.signal,
       validate(data) {
         if (!isObject(data) || !Array.isArray(data.items) || data.items.length > 20 || !data.items.every(isIncident) ||
           (data.nextBeforeId !== undefined && (!data.items.length || data.nextBeforeId !== data.items[data.items.length - 1]?.id))) {

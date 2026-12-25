@@ -141,8 +141,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
         <nav aria-label="主导航">
           {resolveAdminNavigation(rules.data?.items ?? []).map(({ label, items }) => {
-            const available = items.filter(({ permissions, override }) =>
-              !override?.hidden && (!permissions || permissions.some((permission) => hasPermission(session, permission))),
+            const available = items.filter(({ permissions, hidden }) =>
+              !hidden && (!permissions || permissions.some((permission) => hasPermission(session, permission))),
             );
             return available.length > 0 ? (
               <NavigationGroup key={label} label={label} items={available} pathname={currentPath} close={() => closeNavigation("main")} />

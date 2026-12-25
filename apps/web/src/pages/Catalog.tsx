@@ -104,7 +104,7 @@ function MenuRuleTable({ rows, filtering, collapsed, toggle, select, editable }:
             );
           }
           const { item, parent } = row;
-          const hidden = item.override?.hidden === true;
+          const hidden = item.hidden;
           return (
             <tr role="row" key={item.to}>
               <td role="cell">
@@ -160,7 +160,7 @@ export function MenuRules() {
     }
     if (type !== "directory" && (filtering || !collapsed.has(label))) {
       for (const item of items) {
-        const hidden = item.override?.hidden === true;
+        const hidden = item.hidden;
         if (visibility && hidden !== (visibility === "hidden")) continue;
         if ([label, item.label, item.defaultTitle, item.to, ...(item.permissions ?? [])].some(matching)) {
           entries.push({ kind: "menu", item, parent: label });
@@ -173,7 +173,7 @@ export function MenuRules() {
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages);
   const rows = entries.slice((page - 1) * pageSize, page * pageSize);
-  const canDisplay = !selected?.override?.hidden
+  const canDisplay = !selected?.hidden
     && (!selected?.permissions || selected.permissions.some((grant) => hasPermission(session, grant)));
 
   async function refresh() {

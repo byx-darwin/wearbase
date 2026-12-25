@@ -20,7 +20,8 @@ use prost::Message;
 use wearbase_server_support::protobuf;
 
 use crate::{
-    domain::{ApiError, BusinessCode, FieldError, quota::Endpoint},
+    domain::{ApiError, BusinessCode, FieldError},
+    modules::quota::domain::Endpoint,
     pb,
     proto::admin::v1,
     service::{self, AppState},
@@ -136,7 +137,8 @@ pub async fn dispatch(
             request_id.to_owned(),
         );
     };
-    let result = if let Some(operation) = crate::domain::audit::SensitiveOperation::from_rpc(method)
+    let result = if let Some(operation) =
+        crate::modules::audit::domain::SensitiveOperation::from_rpc(method)
     {
         dispatch_audited(state, body, metadata, now, request_id, operation, endpoint).await
     } else {
@@ -163,11 +165,11 @@ async fn dispatch_audited(
     metadata: &PbMetadata,
     now: time::OffsetDateTime,
     request_id: &str,
-    operation: crate::domain::audit::SensitiveOperation,
+    operation: crate::modules::audit::domain::SensitiveOperation,
     endpoint: Endpoint,
 ) -> Result<PbOutcome, ApiError> {
-    use crate::domain::audit::SensitiveOperation;
-    let metadata = service::audit::MutationMetadata {
+    use crate::modules::audit::domain::SensitiveOperation;
+    let metadata = crate::modules::audit::service::MutationMetadata {
         endpoint,
         request_id,
         session_token: metadata.session_token.as_deref(),
@@ -179,36 +181,71 @@ async fn dispatch_audited(
     let request_id = request_id.to_owned();
     macro_rules! apply_audited {
         ($apply:path) => {{
-            let response =
-                service::audit::execute(state, metadata, operation, || decode(body), $apply)
-                    .await?;
+            let response = crate::modules::audit::service::execute(
+                state,
+                metadata,
+                operation,
+                || decode(body),
+                $apply,
+            )
+            .await?;
             PbOutcome::ok(&response, request_id)
         }};
     }
     let outcome = match operation {
-        SensitiveOperation::AssignRole => apply_audited!(service::iam::assign_role_with_audit),
-        SensitiveOperation::ReviewApplication => apply_audited!(service::access::review_with_audit),
-        SensitiveOperation::ReviewIncident => apply_audited!(service::ops_admin::review),
-        SensitiveOperation::UpdateUser => apply_audited!(service::user_directory::update),
-        SensitiveOperation::SaveDepartment => apply_audited!(service::departments::save),
-        SensitiveOperation::SaveMenuRule => apply_audited!(service::menu_rules::save),
-        SensitiveOperation::SetRolePermissions => {
-            apply_audited!(service::iam::set_role_permissions_with_audit)
+        SensitiveOperation::AssignRole => {
+            apply_audited!(crate::modules::iam::service::assign_role_with_audit)
         }
-        SensitiveOperation::SetStepUpPolicy => apply_audited!(service::audit::write_step_up_policy),
+        SensitiveOperation::ReviewApplication => {
+            apply_audited!(crate::modules::identity::access::review_with_audit)
+        }
+        SensitiveOperation::SaveAlertRule => {
+            apply_audited!(crate::modules::observability::alerts::save_alert_rule)
+        }
+        SensitiveOperation::SetAlertRuleEnabled => {
+            apply_audited!(crate::modules::observability::alerts::set_alert_rule_enabled)
+        }
+        SensitiveOperation::ListLogs => apply_audited!(crate::modules::observability::list_logs),
+        SensitiveOperation::GetTrace => apply_audited!(crate::modules::observability::get_trace),
+        SensitiveOperation::ListTraces => {
+            apply_audited!(crate::modules::observability::list_traces)
+        }
+        SensitiveOperation::ListSlowOperations => {
+            apply_audited!(crate::modules::observability::list_slow_operations)
+        }
+        SensitiveOperation::ReviewIncident => {
+            apply_audited!(crate::modules::incident::service::review)
+        }
+        SensitiveOperation::UpdateUser => {
+            apply_audited!(crate::modules::iam::user_directory::update)
+        }
+        SensitiveOperation::SaveDepartment => {
+            apply_audited!(crate::modules::organization::service::save)
+        }
+        SensitiveOperation::SaveMenuRule => apply_audited!(crate::modules::iam::menu_rules::save),
+        SensitiveOperation::SetRolePermissions => {
+            apply_audited!(crate::modules::iam::service::set_role_permissions_with_audit)
+        }
+        SensitiveOperation::SetStepUpPolicy => {
+            apply_audited!(crate::modules::audit::service::write_step_up_policy)
+        }
         SensitiveOperation::SetStorageConfig => {
-            apply_audited!(service::integration::set_storage_config)
+            apply_audited!(crate::modules::storage::service::set_storage_config)
         }
         SensitiveOperation::SaveStorageTopology => {
-            apply_audited!(service::integration::topology::save)
+            apply_audited!(crate::modules::storage::topology::save)
         }
         SensitiveOperation::ConfirmTotpReplacement => {
-            apply_audited!(service::auth::replacement::confirm)
+            apply_audited!(crate::modules::identity::service::replacement::confirm)
         }
-        SensitiveOperation::ConfirmProfileEmail => apply_audited!(service::profile_email::confirm),
-        SensitiveOperation::SaveSmsScene => apply_audited!(service::integration::sms_scene::save),
+        SensitiveOperation::ConfirmProfileEmail => {
+            apply_audited!(crate::modules::identity::profile_email::confirm)
+        }
+        SensitiveOperation::SaveSmsScene => {
+            apply_audited!(crate::modules::notification::service::sms_scene::save)
+        }
         SensitiveOperation::SetNotificationConfig => {
-            apply_audited!(service::integration::set_notification_config)
+            apply_audited!(crate::modules::notification::service::set_notification_config)
         }
     };
     Ok(outcome)
@@ -220,7 +257,7 @@ async fn resolve_session(
     metadata: &PbMetadata,
     now: time::OffsetDateTime,
 ) -> Result<crate::store::SessionRecord, ApiError> {
-    service::guards::resolve_session(state, metadata.session_token.as_deref(), now).await
+    crate::shared::guards::resolve_session(state, metadata.session_token.as_deref(), now).await
 }
 
 /// Verifies the same-origin and CSRF binding for a write.
@@ -229,7 +266,7 @@ fn check_write_binding(
     metadata: &PbMetadata,
     session: &crate::store::SessionRecord,
 ) -> Result<(), ApiError> {
-    service::guards::check_write_binding(
+    crate::shared::guards::check_write_binding(
         state,
         metadata.origin.as_deref(),
         metadata.csrf_token.as_deref(),
@@ -269,7 +306,7 @@ async fn dispatch_inner(
     request_id: String,
     endpoint: Endpoint,
 ) -> Result<PbOutcome, ApiError> {
-    service::guards::check_rate_limit(
+    crate::shared::guards::check_rate_limit(
         state,
         endpoint,
         metadata.session_token.as_deref(),
@@ -282,24 +319,26 @@ async fn dispatch_inner(
         "ProfileService/GetEmail" => {
             let session = resolve_session(state, metadata, now).await?;
             let _: v1::GetProfileEmailRequest = decode(body)?;
-            let view = service::profile_email::get(state, &session).await?;
+            let view = crate::modules::identity::profile_email::get(state, &session).await?;
             Ok(PbOutcome::ok(&view, request_id))
         }
         "ProfileService/SendEmailCode" => {
             let session = resolve_session(state, metadata, now).await?;
             check_write_binding(state, metadata, &session)?;
             let input = decode(body)?;
-            let view = service::profile_email::send(state, &session, &input, now).await?;
+            let view =
+                crate::modules::identity::profile_email::send(state, &session, &input, now).await?;
             Ok(PbOutcome::ok(&view, request_id))
         }
-        _ if crate::domain::quota::is_totp_replacement(method) => {
+        _ if crate::modules::quota::domain::is_totp_replacement(method) => {
             dispatch_totp_replacement(state, method, body, metadata, now, request_id).await
         }
         // ── AuthService ──────────────────────────────────────────────────
         "AuthService/StartLogin" => {
             let request: v1::StartLoginRequest = decode(body)?;
             let purpose = v1::LoginPurpose::try_from(request.purpose).unwrap_or_default();
-            let outcome = service::auth::start_login(state, purpose, now).await?;
+            let outcome =
+                crate::modules::identity::service::start_login(state, purpose, now).await?;
             let mut ok = PbOutcome::ok(&outcome.view, request_id);
             if let PbOutcome::Ok(ok) = &mut ok {
                 ok.browser_nonce = Some(outcome.browser_nonce);
@@ -309,7 +348,7 @@ async fn dispatch_inner(
         "AuthService/CompleteEnterpriseLogin" => {
             let request: v1::CompleteEnterpriseLoginRequest = decode(body)?;
             let browser_nonce = metadata.browser_nonce.as_deref().unwrap_or_default();
-            let response = service::auth::complete_enterprise_login(
+            let response = crate::modules::identity::service::complete_enterprise_login(
                 state,
                 &request.state,
                 browser_nonce,
@@ -321,13 +360,17 @@ async fn dispatch_inner(
         }
         "AuthService/BeginTotpBinding" => {
             let request: v1::BeginTotpBindingRequest = decode(body)?;
-            let response =
-                service::auth::begin_totp_binding(state, &request.challenge, now).await?;
+            let response = crate::modules::identity::service::begin_totp_binding(
+                state,
+                &request.challenge,
+                now,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AuthService/VerifyTotp" => {
             let request: v1::VerifyTotpRequest = decode(body)?;
-            let issued = service::auth::verify_totp(
+            let issued = crate::modules::identity::service::verify_totp(
                 state,
                 &request.challenge,
                 &request.code,
@@ -347,7 +390,7 @@ async fn dispatch_inner(
         "AuthService/Logout" => {
             let session = resolve_session(state, metadata, now).await?;
             check_write_binding(state, metadata, &session)?;
-            service::auth::logout(state, &session.token).await?;
+            crate::modules::identity::service::logout(state, &session.token).await?;
             let mut ok = PbOutcome::ok(&v1::LogoutResponse {}, request_id);
             if let PbOutcome::Ok(ok) = &mut ok {
                 // Delete the client cookies only after the server confirmed the
@@ -359,14 +402,14 @@ async fn dispatch_inner(
         }
         "AuthService/GetSession" => {
             let session = resolve_session(state, metadata, now).await?;
-            let view = service::auth::session_view_for(state, &session).await?;
+            let view = crate::modules::identity::service::session_view_for(state, &session).await?;
             Ok(PbOutcome::ok(&view, request_id))
         }
 
         // ── AccessService ────────────────────────────────────────────────
         "AccessService/Apply" => {
             let request: v1::ApplyRequest = decode(body)?;
-            let response = service::access::apply_in_department(
+            let response = crate::modules::identity::access::apply_in_department(
                 state,
                 &request.application_proof,
                 &request.display_name,
@@ -396,7 +439,7 @@ async fn dispatch_inner(
             };
             let application_id = empty_to_none(&request.application_id);
             let proof = empty_to_none(&request.application_proof);
-            let response = service::access::get_application(
+            let response = crate::modules::identity::access::get_application(
                 state,
                 application_id,
                 proof,
@@ -414,15 +457,22 @@ async fn dispatch_inner(
                 let session = resolve_session(state, metadata, now).await?;
                 Some(principal_for(state, &session).await?)
             };
-            let response =
-                service::departments::list(state, principal.as_ref(), &request, now).await?;
+            let response = crate::modules::organization::service::list(
+                state,
+                principal.as_ref(),
+                &request,
+                now,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AccessService/ListApplications" => {
             let request: v1::ListAccessApplicationsRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response = service::access::list_applications(state, &principal, &request).await?;
+            let response =
+                crate::modules::identity::access::list_applications(state, &principal, &request)
+                    .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         // ── IamService ───────────────────────────────────────────────────
@@ -430,55 +480,73 @@ async fn dispatch_inner(
             let request: v1::ListUsersRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::iam::list_users(state, &principal, request.page_size, &request.page_token)
-                    .await?;
+            let response = crate::modules::iam::service::list_users(
+                state,
+                &principal,
+                request.page_size,
+                &request.page_token,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "IamService/ListRoles" => {
             let request: v1::ListRolesRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::iam::list_roles(state, &principal, request.page_size, &request.page_token)
-                    .await?;
+            let response = crate::modules::iam::service::list_roles(
+                state,
+                &principal,
+                request.page_size,
+                &request.page_token,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "IamService/ListPermissions" => {
             let request: v1::ListPermissionsRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::iam::list_permissions(&principal, request.page_size, &request.page_token)?;
+            let response = crate::modules::iam::service::list_permissions(
+                &principal,
+                request.page_size,
+                &request.page_token,
+            )?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "IamService/ListApiResources" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
             let _: v1::ListApiResourcesRequest = decode(body)?;
-            let response = service::iam::list_api_resources(&principal)?;
+            let response = crate::modules::iam::service::list_api_resources(&principal)?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "IamService/ListMenuRules" => {
             let _: v1::ListMenuRulesRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             principal_for(state, &session).await?;
-            let response = service::menu_rules::list(state).await?;
+            let response = crate::modules::iam::menu_rules::list(state).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/ListRules" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
             let _: v1::ListRateLimitRulesRequest = decode(body)?;
-            let response = service::quota::list_rules(state, &principal, &session.token).await?;
+            let response =
+                crate::modules::quota::service::list_rules(state, &principal, &session.token)
+                    .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/GetRule" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
             let request: v1::GetRateLimitRuleRequest = decode(body)?;
-            let response =
-                service::quota::get_rule(state, &principal, &session.token, &request).await?;
+            let response = crate::modules::quota::service::get_rule(
+                state,
+                &principal,
+                &session.token,
+                &request,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/SetDefaultRule" => {
@@ -486,9 +554,13 @@ async fn dispatch_inner(
             check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
             let request: v1::SetDefaultRateLimitRuleRequest = decode(body)?;
-            let response =
-                service::quota::set_default_rule(state, &principal, &session.token, &request)
-                    .await?;
+            let response = crate::modules::quota::service::set_default_rule(
+                state,
+                &principal,
+                &session.token,
+                &request,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "RateLimitService/SetRule" => {
@@ -496,38 +568,92 @@ async fn dispatch_inner(
             check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
             let request: v1::SetRateLimitRuleRequest = decode(body)?;
-            let response =
-                service::quota::set_rule(state, &principal, &session.token, &request).await?;
+            let response = crate::modules::quota::service::set_rule(
+                state,
+                &principal,
+                &session.token,
+                &request,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
+        }
+        rpc if rpc.starts_with("ObservabilityService/") => {
+            let session = resolve_session(state, metadata, now).await?;
+            let principal = principal_for(state, &session).await?;
+            let name = rpc.trim_start_matches("ObservabilityService/");
+            if name.contains("Alert") {
+                if name == "PreviewAlertRule" {
+                    check_write_binding(state, metadata, &session)?;
+                }
+                let result = crate::modules::observability::alert_read(
+                    state,
+                    &principal,
+                    &session.token,
+                    name,
+                    &decode(body)?,
+                )
+                .await?;
+                Ok(PbOutcome::ok(&result, request_id))
+            } else {
+                let result = crate::modules::observability::monitor(
+                    state,
+                    &principal,
+                    &session.token,
+                    name,
+                    &decode(body)?,
+                    None,
+                )
+                .await?;
+                Ok(PbOutcome::ok(&result, request_id))
+            }
         }
         "AuditService/ListIncidents" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::ops_admin::list(state, &principal, &session.token, &decode(body)?).await?;
+            let response = crate::modules::incident::service::list(
+                state,
+                &principal,
+                &session.token,
+                &decode(body)?,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AuditService/GetIncident" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::ops_admin::get(state, &principal, &session.token, &decode(body)?).await?;
+            let response = crate::modules::incident::service::get(
+                state,
+                &principal,
+                &session.token,
+                &decode(body)?,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "AuditService/ListEvents" => {
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
             let request: v1::ListEventsRequest = decode(body)?;
-            let response =
-                service::audit::list_events(state, &principal, &session.token, &request).await?;
+            let response = crate::modules::audit::service::list_events(
+                state,
+                &principal,
+                &session.token,
+                &request,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "SecurityService/ListStepUpPolicies" => {
             let _: v1::ListStepUpPoliciesRequest = decode(body)?;
             let session = resolve_session(state, metadata, now).await?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::security::list_step_up_policies(state, &principal, &session.token).await?;
+            let response = crate::modules::iam::security::list_step_up_policies(
+                state,
+                &principal,
+                &session.token,
+            )
+            .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
         "SecurityService/VerifyStepUp" => {
@@ -535,8 +661,12 @@ async fn dispatch_inner(
             let session = resolve_session(state, metadata, now).await?;
             check_write_binding(state, metadata, &session)?;
             let principal = principal_for(state, &session).await?;
-            let response =
-                service::security::verify_step_up(state, &principal, &session.token, &request)?;
+            let response = crate::modules::iam::security::verify_step_up(
+                state,
+                &principal,
+                &session.token,
+                &request,
+            )?;
             Ok(PbOutcome::ok(&response, request_id))
         }
 
@@ -552,7 +682,7 @@ async fn dispatch_totp_replacement(
     now: time::OffsetDateTime,
     request_id: String,
 ) -> Result<PbOutcome, ApiError> {
-    use service::auth::replacement;
+    use crate::modules::identity::service::replacement;
 
     let session = resolve_session(state, metadata, now).await?;
     check_write_binding(state, metadata, &session)?;
@@ -592,17 +722,17 @@ async fn dispatch_integration(
     let session = resolve_session(state, metadata, now).await?;
     let principal = principal_for(state, &session).await?;
     macro_rules! invoke {
-        ($operation:ident, $input:ident, $write:literal $(, $family:ident)?) => {{
+        ($operation:path, $input:ident, $write:literal $(, $family:ident)?) => {{
             if $write {
                 check_write_binding(state, metadata, &session)?;
             }
             let input: v1::$input = decode(body)?;
-            let response = service::integration::$operation(state, &principal, &session.token, &input
-                $(, crate::domain::integration::IntegrationFamily::$family)?).await?;
+            let response = $operation(state, &principal, &session.token, &input
+                $(, crate::shared::integration::IntegrationFamily::$family)?).await?;
             Ok(PbOutcome::ok(&response, request_id))
         }};
     }
-    service::integration::dispatch_integration!(method, invoke)
+    crate::http::channels::dispatch_integration!(method, invoke)
 }
 
 /// Converts an empty string to `None` for optional request fields.
