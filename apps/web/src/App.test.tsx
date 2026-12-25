@@ -442,6 +442,28 @@ describe("系统监控入口", () => {
     expect(within(table).getByText("4")).toBeVisible();
   });
 
+  it("计数和耗时跨分钟时保留全窗分位数，缺失的趋势值不补零", async () => {
+    const now = Date.now();
+    const series = [
+      { at: new Date(now - 120000).toISOString(), count: 6, qps: 0.1 },
+      { at: new Date(now - 60000).toISOString(), p95Ms: 7 },
+    ];
+    server.use(http.post(monitor + "GetOverview", () => response({
+      state:"partial", summary:{count:6,p95Ms:11}, series,
+    })));
+    renderAdmin("/admin/monitor/overview",perms(["dashboard"]));
+    expect(await screen.findByText("11 ms")).toBeVisible();
+    expect(screen.getByText(/仅返回部分数据/)).toBeVisible();
+    fireEvent.click(screen.getByText("查看请求速率 · 次/秒数据"));
+    const rates = screen.getByRole("table",{name:"请求速率 · 次/秒"});
+    expect(within(rates).getByText("0.1")).toBeVisible();
+    expect(within(rates).getByText("—")).toBeVisible();
+    fireEvent.click(screen.getByText("查看接口耗时 · ms数据"));
+    const times = screen.getByRole("table",{name:"接口耗时 · ms"});
+    expect(within(times).getByText("7 ms")).toBeVisible();
+    expect(within(times).queryByText("0 ms")).not.toBeInTheDocument();
+  });
+
   it("总览最近故障遇到无等待时间的端点限流后可单次手动重试", async () => {
     const list = vi.fn().mockImplementationOnce(() =>
       HttpResponse.json({code:42901,msg:"rate_limited",data:{scope:"ENDPOINT"}},{status:429}))

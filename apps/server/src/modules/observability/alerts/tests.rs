@@ -62,8 +62,13 @@ fn test_should_apply_thresholds_only_to_complete_windows() {
     data.truncated = true;
     assert_eq!(measurement(&rule, Some(&data)).0, Observation::Unknown);
     data.truncated = false;
-    data.state = "stale".into();
-    assert_eq!(measurement(&rule, Some(&data)).0, Observation::Unknown);
+    for state in ["stale", "partial"] {
+        data.state = state.into();
+        assert_eq!(
+            measurement(&rule, Some(&data)),
+            (Observation::Unknown, None)
+        );
+    }
     data.state = "ok".into();
     point.count = Some(9.);
     data.summary = Some(point);

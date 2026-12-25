@@ -12,8 +12,28 @@ use super::{
 const PARTIAL: &str = "partial";
 type Measures = [Option<f64>; 7];
 
+fn latency_point([_, _, _, avg, p95, p99, p50]: Measures) -> Result<MonitorPoint> {
+    if [avg, p50, p95, p99]
+        .iter()
+        .flatten()
+        .any(|v| !(v * 1000.).is_finite() || *v < 0.)
+        || p95.zip(p99).is_some_and(|(x, y)| x > y)
+        || p50.zip(p95.or(p99)).is_some_and(|(x, y)| x > y)
+    {
+        return Err(BAD_DATA);
+    }
+    let ms = |n: Option<f64>| n.map(|s| s * 1000.);
+    Ok(MonitorPoint {
+        avg_ms: ms(avg),
+        p50_ms: ms(p50),
+        p95_ms: ms(p95),
+        p99_ms: ms(p99),
+        ..Default::default()
+    })
+}
+
 pub(in super::super) fn http_point(values: Measures, seconds: f64) -> Result<MonitorPoint> {
-    let [count, c4, c5, avg, p95, p99, p50] = values;
+    let [count, c4, c5, ..] = values;
     let count = count.unwrap_or_default();
     let c4 = c4.unwrap_or_default();
     let c5 = c5.unwrap_or_default();
@@ -23,27 +43,17 @@ pub(in super::super) fn http_point(values: Measures, seconds: f64) -> Result<Mon
         || [count, c4, c5]
             .into_iter()
             .any(|n| n.fract() != 0. || !(0.0..=9_007_199_254_740_991.).contains(&n))
-        || [avg, p50, p95, p99]
-            .iter()
-            .flatten()
-            .any(|v| !(v * 1000.).is_finite() || *v < 0. || count == 0.)
-        || p95.zip(p99).is_some_and(|(x, y)| x > y)
-        || p50.zip(p95).is_some_and(|(x, y)| x > y)
+        || (count == 0. && values[3..].iter().any(Option::is_some))
     {
         return Err(BAD_DATA);
     }
-    let ms = |n: Option<f64>| n.map(|s| s * 1000.);
     Ok(MonitorPoint {
         count: Some(count),
         client_errors: Some(c4),
         server_errors: Some(c5),
         qps: Some(count / seconds),
         error_rate_pct: (count > 0.).then(|| 100. * c5 / count),
-        avg_ms: ms(avg),
-        p50_ms: ms(p50),
-        p95_ms: ms(p95),
-        p99_ms: ms(p99),
-        ..Default::default()
+        ..latency_point(values)?
     })
 }
 
@@ -52,7 +62,14 @@ pub(in super::super) fn dependency(
     stats: &BTreeMap<String, f64>,
     kind: &str,
 ) -> Result<MonitorPoint> {
-    let mut row = http_point(values, 1.)?;
+    Ok(dependency_point(http_point(values, 1.)?, stats, kind))
+}
+
+fn dependency_point(
+    mut row: MonitorPoint,
+    stats: &BTreeMap<String, f64>,
+    kind: &str,
+) -> MonitorPoint {
     row.failures = row.client_errors.take();
     row.failure_rate_pct = row
         .failures
@@ -78,7 +95,16 @@ pub(in super::super) fn dependency(
         row.commands_per_sec = stat("commands");
         row.evictions_per_sec = stat("evictions");
     }
-    Ok(row)
+    row
+}
+
+fn incomplete(row: &MonitorPoint, dep: bool) -> bool {
+    row.count.is_none()
+        || (row.count != Some(0.)
+            && (row.avg_ms.is_none()
+                || row.p95_ms.is_none()
+                || row.p99_ms.is_none()
+                || (!dep && row.p50_ms.is_none())))
 }
 
 #[derive(Default)]
@@ -93,6 +119,20 @@ impl Bucket {
             Some(name) => dependency(self.values, &self.stats, name),
             None => http_point(self.values, seconds),
         }
+    }
+
+    fn trend(&self, kind: Option<&str>, seconds: f64) -> Result<MonitorPoint> {
+        // Traceway can bucket histograms and counters on opposite sides of a
+        // minute boundary. Keep the original times and leave missing counts
+        // and rates unset. An explicit zero or conflicting errors stay invalid.
+        if self.values[0].is_none() && self.values[1..3].iter().flatten().all(|n| *n == 0.) {
+            let latency = latency_point(self.values)?;
+            return Ok(match kind {
+                Some(name) => dependency_point(latency, &self.stats, name),
+                None => latency,
+            });
+        }
+        self.project(kind, seconds)
     }
 
     fn matches_totals(&self, totals: [f64; 3]) -> bool {
@@ -277,11 +317,7 @@ impl Projection<'_> {
             out.state = "no_data".into();
             return Ok(());
         }
-        if summary.avg_ms.is_none()
-            || summary.p95_ms.is_none()
-            || summary.p99_ms.is_none()
-            || (!dep && summary.p50_ms.is_none())
-        {
+        if incomplete(&summary, dep) {
             out.state = PARTIAL.into();
         }
         let series = fetch(false).await?.admin_buckets(dep, false, true)?;
@@ -292,7 +328,10 @@ impl Projection<'_> {
             if t >= to || t + Duration::minutes(1) <= from {
                 continue;
             }
-            let mut row = b.project(kind, interval(t, from, to)?)?;
+            let mut row = b.trend(kind, interval(t, from, to)?)?;
+            if incomplete(&row, dep) {
+                out.state = PARTIAL.into();
+            }
             row.at = format(t.max(from))?;
             for (sum, value) in totals.iter_mut().zip(b.values) {
                 *sum += value.unwrap_or_default();
@@ -325,6 +364,56 @@ impl Projection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_limit_sparse_latency_handling_to_minute_trends() -> Result<()> {
+        let mut bucket = Bucket {
+            values: [
+                None,
+                None,
+                None,
+                Some(0.001),
+                Some(0.002),
+                Some(0.003),
+                None,
+            ],
+            ..Bucket::default()
+        };
+        for kind in [None, Some("redis"), Some("postgres")] {
+            let row = bucket.trend(kind, 60.)?;
+            assert!(incomplete(&row, kind.is_some()));
+            assert_eq!(row.count, None);
+            assert_eq!(row.p99_ms, Some(3.));
+            assert!(bucket.project(kind, 60.).is_err());
+        }
+        bucket.values[0] = Some(0.);
+        assert!(bucket.trend(None, 60.).is_err());
+        bucket.values[0] = None;
+        bucket.values[1] = Some(1.);
+        assert!(bucket.trend(Some("redis"), 60.).is_err());
+        bucket.values[1] = None;
+        bucket.values[4] = Some(0.004);
+        assert!(bucket.trend(None, 60.).is_err());
+        bucket.values[4] = Some(f64::MAX);
+        bucket.values[5] = None;
+        assert!(bucket.trend(None, 60.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_distinguish_missing_timings_from_idle_minutes() -> Result<()> {
+        let mut bucket = Bucket::default();
+        bucket.values[0] = Some(0.);
+        let idle = bucket.trend(None, 60.)?;
+        assert_eq!(idle.qps, Some(0.));
+        assert!(!incomplete(&idle, false));
+        bucket.values[0] = Some(6.);
+        let busy = bucket.trend(None, 60.)?;
+        assert!(incomplete(&busy, false));
+        assert_eq!(busy.qps, Some(0.1));
+        assert_eq!(busy.p95_ms, None);
+        Ok(())
+    }
 
     #[test]
     fn test_should_validate_units_and_trend_timestamps_before_ranking() -> Result<()> {

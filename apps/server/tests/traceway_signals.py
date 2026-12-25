@@ -212,6 +212,76 @@ class AdminReadback(admin_api.AdminApiCase):
                 self.assertEqual([r.result() for r in requests], [503, 503])
                 self.assertEqual(len(calls), expected)
 
+    def test_should_keep_full_window_when_histograms_and_counters_straddle_minutes(self):
+        # A counter-only first minute and histogram-only tail, as seen on the
+        # staging dependency charts. The partial end minutes are both in range.
+        def metrics(body):
+            result = []
+            for item in body["queries"]:
+                name = item["name"]
+                latency = "duration" in name
+                stat = item["groupBy"] == "wearbase.stat"
+                whole = body["wholeRange"]
+                if latency:
+                    minutes, value = [1, 2], 0.011 if whole else 0.007
+                elif stat:
+                    minutes, value = [1, 2], 4
+                elif {"wearbase.failure", "wearbase.status_class"}.intersection(item["tagFilters"]):
+                    minutes, value = [], 0
+                else:
+                    minutes, value = [0, 1], 6 if whole else 3
+                if whole and minutes:
+                    minutes = [0]
+                points = [{"timestamp": f"2026-01-01T00:0{m}:00Z", "value": value} for m in minutes]
+                unit = "{request}" if name.startswith("http.") else ""
+                result.append({"name": name, "unit": "s" if latency else unit,
+                               "series": {"connections" if stat else "__all__": points} if points else {}})
+            return {"results": result}
+
+        self.reply = metrics
+        for method, fields in [("GetOverview", {}), ("GetEndpoint", {"rpc": "AuthService/GetSession"}),
+                               ("GetDependency", {"kind": "postgres"}), ("GetDependency", {"kind": "redis"})]:
+            with self.subTest(method=method, fields=fields):
+                window = {"from": "2026-01-01T00:00:30Z", "to": "2026-01-01T00:02:05Z"}
+                data = self.query(method, **fields, **window)
+                self.assertEqual(data["state"], "partial")
+                self.assertEqual(data["summary"]["count"], 6)
+                self.assertEqual(data["summary"]["p95Ms"], 11)
+                first, middle, tail = data["series"]
+                self.assertEqual(first["at"], "2026-01-01T00:00:30Z")
+                self.assertEqual(first["count"], 3)
+                self.assertIsNone(first.get("avgMs"))
+                self.assertEqual(middle["count"], 3)
+                self.assertEqual(middle["p95Ms"], 7)
+                self.assertEqual(tail["at"], "2026-01-01T00:02:00Z")
+                self.assertEqual(tail["p95Ms"], 7)
+                for key in ("count", "qps", "clientErrors", "serverErrors", "errorRatePct",
+                            "failures", "failureRatePct"):
+                    self.assertIsNone(tail.get(key), key)
+                if "kind" in fields:
+                    self.assertEqual(tail["connections"], 4)
+                else:
+                    self.assertAlmostEqual(first["qps"], 0.1)
+                    self.assertAlmostEqual(data["summary"]["qps"], 6 / 95)
+
+    def test_should_ignore_histogram_exactly_at_exclusive_end(self):
+        def metrics(body):
+            results = []
+            for q in body["queries"]:
+                duration = "duration" in q["name"]
+                points = [{"timestamp": body["from"], "value": 0.002 if duration else 1}]
+                if duration and not body["wholeRange"]:
+                    points.append({"timestamp": body["to"], "value": 99})
+                results.append({"name": q["name"], "unit": "s" if duration else "{request}",
+                                "series": {} if "wearbase.status_class" in q["tagFilters"] else {"": points}})
+            return {"results": results}
+
+        self.reply = metrics
+        data = self.query("GetOverview")
+        self.assertEqual(data["state"], "ok")
+        self.assertEqual([p["p95Ms"] for p in data["series"]], [2])
+        self.assertEqual(data["summary"]["p95Ms"], 2)
+
     def test_should_flag_conflicting_error_totals_and_missing_probe_minutes(self):
         def metrics(body):
             dep = "dependency" in body["queries"][0]["name"]
