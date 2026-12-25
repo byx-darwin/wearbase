@@ -1,4 +1,4 @@
-//! Fixed, read-only whole-range queries. Never accept upstream expressions from the socket.
+//! Fixed, read-only metric queries. Never accept upstream expressions from the socket.
 
 pub(super) mod admin;
 
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{COUNT, Catalog, Category, LATENCY, RPC, SCOPE, TIMEOUT, Target, dependencies as dep};
+use crate::proto::admin::v1::{MonitorPoint, MonitorQuery};
 
 const PAGE: usize = 25;
 const INVALID: &str = "invalid_query";
@@ -144,30 +145,46 @@ impl Query {
             .format(&Rfc3339)
             .map_err(|_| BAD_DATA)?;
         let to = now.format(&Rfc3339).map_err(|_| BAD_DATA)?;
-        let queries = self.queries(reader, by);
-        let batch = reader
-            .batch(json!({"queries":queries,"from":from,"to":to,"wholeRange":true}))
-            .await?;
-        if dependency {
-            let item = batch.dependency(&self.audience)?;
-            return Ok(
-                json!({"kind":"metrics_result","request_id":self.request_id,"source":"traceway",
-                "audience":self.audience,"scope":self.scope,"window_minutes":minutes,"from":from,"to":to,
-                "items":[item],"next_offset":null}),
-            );
-        }
-        let data = batch.values(by)?;
+        let method = if dependency {
+            "GetDependency"
+        } else if by {
+            "ListEndpoints"
+        } else if self.endpoint.is_some() {
+            "GetEndpoint"
+        } else {
+            "GetOverview"
+        };
+        let query = MonitorQuery {
+            from,
+            to,
+            audience: self.audience.clone(),
+            kind: if dependency {
+                self.audience.clone()
+            } else {
+                String::new()
+            },
+            rpc: self.endpoint.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        let data = admin::socket_metrics(reader, catalog, method, &query).await?;
         let mut items = Vec::new();
         for name in names.iter().skip(self.offset).take(PAGE) {
-            let values = data
-                .get(if by { name.unwrap_or_default() } else { "" })
-                .copied()
-                .unwrap_or_default();
-            items.push(row(*name, values, minutes)?);
+            let point = if by {
+                data.items
+                    .iter()
+                    .find(|item| Some(item.rpc.as_str()) == *name)
+            } else {
+                data.summary.as_ref()
+            };
+            if dependency {
+                items.push(dependency_item(&self.audience, point));
+            } else {
+                items.push(http_item(*name, point));
+            }
         }
         let end = self.offset + items.len();
         let output = json!({"kind":"metrics_result","request_id":self.request_id,"source":"traceway",
-            "audience":self.audience,"scope":self.scope,"window_minutes":minutes,"from":from,"to":to,"items":items,
+            "audience":self.audience,"scope":self.scope,"window_minutes":minutes,"from":query.from,"to":query.to,"state":data.state,"items":items,
             "next_offset":(end<names.len()).then_some(end)});
         if output.to_string().len() > 16 * 1024 {
             return Err("result_too_large");
@@ -245,74 +262,36 @@ const DEPENDENCY: [(&str, &str, &str); 6] = [
     (dep::STAT, "avg", "field"),
 ];
 
-impl Batch {
-    fn dependency(&self, kind: &str) -> Result<Value, &'static str> {
-        let [total, failed, avg, p95, p99, stats] = self.results.as_slice() else {
-            return Err(BAD_DATA);
-        };
-        if self
-            .results
-            .iter()
-            .zip(DEPENDENCY)
-            .any(|(m, (name, _, _))| m.truncated_groups || m.name != name)
-        {
-            return Err(BAD_DATA);
-        }
-        let get = |entry: &Metric| -> Result<Option<f64>, &'static str> {
-            if entry.series.len() > 1 {
-                return Err(BAD_DATA);
-            }
-            entry.series.values().next().map(|v| point(v)).transpose()
-        };
-        let fields = stats
-            .series
-            .iter()
-            .map(|(key, vals)| Ok((key.clone(), point(vals)?)))
-            .collect::<Result<BTreeMap<_, _>, &'static str>>()?;
-        let sample = admin::metrics::dependency(
-            [
-                get(total)?,
-                get(failed)?,
-                None,
-                get(avg)?,
-                get(p95)?,
-                get(p99)?,
-                None,
-            ],
-            &fields,
-            kind,
-        )?;
-        if sample.count == Some(0.) && !fields.is_empty()
-            || sample.count != Some(0.)
-                && [sample.avg_ms, sample.p95_ms, sample.p99_ms].contains(&None)
-        {
-            return Err(BAD_DATA);
-        }
-        let mut output = json!({"probes":sample.count, "failures":sample.failures,
+fn dependency_item(kind: &str, point: Option<&MonitorPoint>) -> Value {
+    let empty = MonitorPoint {
+        count: Some(0.),
+        failures: Some(0.),
+        ..Default::default()
+    };
+    let sample = point.unwrap_or(&empty);
+    let mut output = json!({"probes":sample.count, "failures":sample.failures,
             "error_rate_pct":sample.failure_rate_pct,
             "avg_ms":sample.avg_ms, "p95_ms":sample.p95_ms, "p99_ms":sample.p99_ms,
             "connections_avg":sample.connections,"cache_hit_pct":sample.cache_hit_pct});
-        let fields = if kind == "postgres" {
-            [
-                ("commits_per_second", sample.commits_per_sec),
-                ("rollbacks_per_second", sample.rollbacks_per_sec),
-                ("deadlocks_per_second", sample.deadlocks_per_sec),
-            ]
-        } else {
-            [
-                ("commands_per_second", sample.commands_per_sec),
-                ("evictions_per_second", sample.evictions_per_sec),
-                ("memory_bytes_avg", sample.memory_bytes),
-            ]
-        };
-        for (field, value) in fields {
-            output
-                .as_object_mut()
-                .ok_or(BAD_DATA)?
-                .insert(field.into(), json!(value));
+    let fields = if kind == "postgres" {
+        [
+            ("commits_per_second", sample.commits_per_sec),
+            ("rollbacks_per_second", sample.rollbacks_per_sec),
+            ("deadlocks_per_second", sample.deadlocks_per_sec),
+        ]
+    } else {
+        [
+            ("commands_per_second", sample.commands_per_sec),
+            ("evictions_per_second", sample.evictions_per_sec),
+            ("memory_bytes_avg", sample.memory_bytes),
+        ]
+    };
+    for (field, value) in fields {
+        if let Some(object) = output.as_object_mut() {
+            object.insert(field.into(), json!(value));
         }
-        Ok(output)
     }
+    output
 }
 
 fn point(points: &[Point]) -> Result<f64, &'static str> {
@@ -322,50 +301,25 @@ fn point(points: &[Point]) -> Result<f64, &'static str> {
     }
 }
 
-type Values = [Option<f64>; 6];
-impl Batch {
-    fn values(&self, by: bool) -> Result<BTreeMap<String, Values>, &'static str> {
-        if self.results.len() != MEASURES.len() {
-            return Err(BAD_DATA);
-        }
-        let mut data = BTreeMap::<String, Values>::new();
-        for (i, (entry, (name, _, _))) in self.results.iter().zip(MEASURES).enumerate() {
-            if entry.truncated_groups || entry.name != name || (!by && entry.series.len() > 1) {
-                return Err(BAD_DATA);
-            }
-            for (key, points) in &entry.series {
-                let name = if by { key.clone() } else { String::new() };
-                *data.entry(name).or_default().get_mut(i).ok_or(BAD_DATA)? = Some(point(points)?);
-            }
-        }
-        Ok(data)
-    }
-}
-
-fn row(
-    name: Option<&str>,
-    [count, c4, c5, avg, p95, p99]: Values,
-    minutes: u16,
-) -> Result<Value, &'static str> {
-    let sample = admin::metrics::http_point(
-        [count, c4, c5, avg, p95, p99, None],
-        f64::from(minutes) * 60.,
-    )?;
+fn http_item(name: Option<&str>, point: Option<&MonitorPoint>) -> Value {
+    let empty = MonitorPoint {
+        count: Some(0.),
+        qps: Some(0.),
+        client_errors: Some(0.),
+        server_errors: Some(0.),
+        ..Default::default()
+    };
+    let sample = point.unwrap_or(&empty);
     let requests = sample.count.unwrap_or_default();
-    if requests > 0. && [sample.avg_ms, sample.p95_ms, sample.p99_ms].contains(&None) {
-        return Err(BAD_DATA);
-    }
     let mut item = json!({"requests":requests,"qps":sample.qps,
         "errors_4xx":sample.client_errors,"errors_5xx":sample.server_errors,
         "client_error_pct":(requests>0.).then(||100.*sample.client_errors.unwrap_or_default()/requests),
         "error_rate_pct":sample.error_rate_pct,"avg_ms":sample.avg_ms,
         "p95_ms":sample.p95_ms,"p99_ms":sample.p99_ms});
-    if let Some(name) = name {
-        item.as_object_mut()
-            .ok_or(BAD_DATA)?
-            .insert("endpoint".into(), name.into());
+    if let (Some(name), Some(object)) = (name, item.as_object_mut()) {
+        object.insert("endpoint".into(), name.into());
     }
-    Ok(item)
+    item
 }
 
 impl Reader {
@@ -449,14 +403,12 @@ impl Reader {
 mod tests {
     use super::*;
     #[test]
-    fn should_report_nulls_for_empty_windows_and_reject_partial_metrics() {
-        let empty = row(None, [None; 6], 15).ok();
-        assert_eq!(
-            empty.as_ref().and_then(|r| r.get("error_rate_pct")),
-            Some(&Value::Null)
-        );
-        let values = [10., 2., 1., 0.01, 0.02, 0.04].map(Some);
-        let item = row(None, values, 5).ok();
+    fn should_report_nulls_for_empty_windows_and_reject_invalid_metrics() {
+        let empty = http_item(None, None);
+        assert_eq!(empty.get("error_rate_pct"), Some(&Value::Null));
+        let values = [10., 2., 1., 0.01, 0.02, 0.04, 0.01].map(Some);
+        let point = admin::metrics::http_point(values, 300.).ok();
+        let item = http_item(None, point.as_ref());
         for (key, v) in [
             ("avg_ms", 10.),
             ("p95_ms", 20.),
@@ -464,19 +416,18 @@ mod tests {
             ("error_rate_pct", 10.),
             ("client_error_pct", 20.),
         ] {
-            assert_eq!(
-                item.as_ref()
-                    .and_then(|r| r.get(key))
-                    .and_then(Value::as_f64),
-                Some(v)
-            );
+            assert_eq!(item.get(key).and_then(Value::as_f64), Some(v));
         }
         for invalid in [
-            [10., 9., 2., 0.01, 0.02, 0.04],
-            [1., 0., 0., 0.01, 0.02, 0.01],
+            [10., 9., 2., 0.01, 0.02, 0.04, 0.01],
+            [1., 0., 0., 0.01, 0.02, 0.01, 0.01],
         ] {
-            assert!(row(None, invalid.map(Some), 5).is_err());
+            assert!(admin::metrics::http_point(invalid.map(Some), 300.).is_err());
         }
-        assert!(row(None, [Some(1.), None, None, None, None, None], 5).is_err());
+        assert_eq!(http_item(Some("idle"), None).get("qps"), Some(&json!(0.0)));
+        assert_eq!(
+            dependency_item("redis", None).get("probes"),
+            Some(&json!(0.0))
+        );
     }
 }

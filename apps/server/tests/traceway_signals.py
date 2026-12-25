@@ -1,5 +1,6 @@
 """Exercise WearBase OTLP/HTTP on loopback without external credentials or an Agent."""
 
+import hashlib
 import http.client
 import http.server
 import json
@@ -14,6 +15,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import admin_api
+from agent_socket import AgentSocket, METRICS_PATH
 import pg_concurrency as pg
 from pg_concurrency import ARG_BINARY, BINARY, first_bytes, first_str, first_varint, parse, str_fields
 
@@ -139,7 +141,10 @@ class AdminReadback(admin_api.AdminApiCase):
         thread.start()
         self.addCleanup(thread.join, 3)
         self.addCleanup(server.shutdown)
-        self.start_server(WEARBASE_TRACEWAY_URL=f"http://127.0.0.1:{server.server_port}",
+        self.socket_token = secrets.token_hex(32)
+        self.start_server(WEARBASE_AGENT_ALLOWED_CIDRS="127.0.0.1/32",
+                          WEARBASE_METRICS_TOKEN_SHA256=hashlib.sha256(self.socket_token.encode()).hexdigest(),
+                          WEARBASE_TRACEWAY_URL=f"http://127.0.0.1:{server.server_port}",
                           WEARBASE_TRACEWAY_READ_TOKEN=secrets.token_hex(24),
                           WEARBASE_TRACEWAY_PROJECT_ID="local",
                           WEARBASE_TRACEWAY_ISOLATED_PROJECT="true")
@@ -212,6 +217,122 @@ class AdminReadback(admin_api.AdminApiCase):
                 requests = [pool.submit(read) for _ in range(2)]
                 self.assertEqual([r.result() for r in requests], [503, 503])
                 self.assertEqual(len(calls), expected)
+
+    def test_probe_coverage_requires_every_complete_interval_even_with_latency(self):
+        def metrics(body):
+            results = []
+            for q in body["queries"]:
+                latency = "duration" in q["name"]
+                points = [{"timestamp": f"2026-01-01T00:{start+i:02}:00Z",
+                           "value": 0.003 if latency else n}
+                          for i, n in enumerate([sum(counts)] if body["wholeRange"] else counts) if n]
+                empty = q["groupBy"] or "wearbase.failure" in q["tagFilters"]
+                results.append(dict(name=q["name"], unit="s" if latency else "",
+                                    series={} if empty else {"__all__": points}))
+            return dict(results=results)
+
+        self.reply = metrics
+        for kind in ["postgres", "redis"]:
+            for start, counts, expected in [
+                (0, [6]*5, "ok"), (5, [6, 6, 1, 6, 6], "partial"), (10, [1]*5, "partial"),
+                (15, [6, 5, 7, 6, 6], "partial"), (20, [6, 6, 6, 6, 0], "stale"),
+                (25, [6, 6, 6, 6, 5], "partial"),
+            ]:
+                with self.subTest(kind=kind, counts=counts):
+                    window = {"from": f"2026-01-01T00:{start:02}:00Z", "to": f"2026-01-01T00:{start+5:02}:00Z"}
+                    data = self.query("GetDependency", kind=kind, **window)
+                    self.assertEqual(data["state"], expected)
+                    self.assertEqual(data["summary"]["count"], sum(counts))
+
+    def test_http_sample_counts_must_match_summary_and_each_minute(self):
+        rpc = "AuthService/GetSession"
+
+        def metrics(body):
+            results = []
+            for q in body["queries"]:
+                duration = "duration" in q["name"]
+                samples = q["aggregation"] == "count"
+                values = [5] if body["wholeRange"] else [2, 3]
+                if samples:
+                    values = ([total] if total is not None else []) if body["wholeRange"] else parts
+                if duration and not samples:
+                    values = [0.012]*len(values)
+                points = [{"timestamp": f"2026-01-01T00:{start+i:02}:00Z", "value": n}
+                          for i, n in enumerate(values)]
+                results.append(dict(name=q["name"], unit="count" if samples else "s" if duration else "{request}",
+                                    series={} if not points or "wearbase.status_class" in q["tagFilters"]
+                                    else {rpc if q["groupBy"] else "__all__": points}))
+            return dict(results=results)
+
+        self.reply = metrics
+        for start, total, parts in [
+            (0, 4, [2, 2]), (5, 5, [1, 4]), (10, 5, [2, 3]), (15, 6, [2, 3]),
+            (20, None, []), (25, 5, []),
+        ]:
+            window = {"from": f"2026-01-01T00:{start:02}:00Z", "to": f"2026-01-01T00:{start+5:02}:00Z"}
+            for method, fields in [("GetOverview", {}), ("GetEndpoint", {"rpc": rpc}), ("ListEndpoints", {})]:
+                with self.subTest(method=method, total=total, parts=parts):
+                    data = self.query(method, **fields, **window)
+                    complete = total == 5 and (method == "ListEndpoints" or parts == [2, 3])
+                    self.assertEqual(data["state"], "ok" if complete else "partial")
+                    row = data["items"][0] if method == "ListEndpoints" else data["summary"]
+                    self.assertEqual(row["count"], 5)
+                    for field in ["avgMs", "p50Ms", "p95Ms", "p99Ms"]:
+                        self.assertEqual(row.get(field), 12 if complete else None)
+                    if method != "ListEndpoints" and parts != [2, 3]:
+                        self.assertIsNone(data["series"][1].get("p95Ms"))
+
+    def test_socket_checks_the_same_windows_and_preserves_catalog_pagination(self):
+        import datetime as dt
+        rpc = "AuthService/GetSession"
+
+        def metrics(body):
+            start = dt.datetime.fromisoformat(body["from"][:19])
+            offset = dt.timedelta(minutes=1 if state == "stale" else 4)
+            stamp = (start.replace(second=0, microsecond=0) + offset).strftime("%Y-%m-%dT%H:%M:%SZ")
+            results = []
+            for q in body["queries"]:
+                duration = "duration" in q["name"]
+                samples = q["aggregation"] == "count"
+                dep = "dependency" in q["name"]
+                empty = (sample_count == 0 or q["groupBy"] == "wearbase.stat" or
+                         {"wearbase.failure", "wearbase.status_class"}.intersection(q["tagFilters"]))
+                value = sample_count if samples else 0.012 if duration else 5
+                results.append(dict(name=q["name"], unit="count" if samples else "s" if duration else "" if dep else "{request}",
+                                    series={} if empty else {rpc if q["groupBy"] else "__all__":
+                                                          [{"timestamp": stamp, "value": value}]}))
+            return dict(results=results)
+
+        self.reply = metrics
+        ws = AgentSocket(self, self.socket_token, path=METRICS_PATH)
+        for audience, scope, sample_count, state in [
+            ("postgres", "summary", 5, "partial"), ("redis", "summary", 5, "partial"),
+            ("admin", "summary", 4, "partial"), ("admin", "endpoint", 4, "partial"),
+            ("admin", "by_endpoint", 4, "partial"), ("admin", "summary", 5, "ok"),
+            ("admin", "summary", 0, "no_data"), ("postgres", "summary", 0, "no_data"),
+            ("redis", "summary", 5, "stale"),
+        ]:
+            with self.subTest(audience=audience, scope=scope, samples=sample_count):
+                ws.send("metrics_query", request_id="quality", audience=audience, scope=scope,
+                        **({"endpoint": rpc} if scope == "endpoint" else {}))
+                data = ws.receive()
+                self.assertEqual(data["kind"], "metrics_result")
+                self.assertEqual(data.get("state"), state)
+                if state == "no_data":
+                    row = data["items"][0]
+                    self.assertEqual(row["requests" if audience == "admin" else "probes"], 0)
+                    self.assertIsNone(row["error_rate_pct"])
+                    self.assertIsNone(row["p95_ms"])
+                    continue
+                if scope == "by_endpoint":
+                    self.assertEqual(data["next_offset"], 25)
+                    names = [item["endpoint"] for item in data["items"]]
+                    self.assertEqual(names, sorted(names))
+                    self.assertIn(rpc, names)
+                if audience == "admin":
+                    row = next(item for item in data["items"] if item.get("endpoint", rpc) == rpc)
+                    self.assertEqual(row["requests"], 5)
+                    self.assertEqual(row["p95_ms"], 12 if sample_count == 5 else None)
 
     def test_should_distinguish_clipped_probe_minutes_from_missing_data(self):
         # Traceway timestamps histograms at minute boundaries. The probe
@@ -392,6 +513,10 @@ class AdminReadback(admin_api.AdminApiCase):
                     minutes = [0]
                 points = [{"timestamp": f"2026-01-01T00:0{m}:00Z", "value": value} for m in minutes]
                 unit = "{request}" if name.startswith("http.") else ""
+                if item["aggregation"] == "count":
+                    unit, latency = "count", False
+                    for point in points:
+                        point["value"] = 6 if whole else 3
                 result.append({"name": name, "unit": "s" if latency else unit,
                                "series": {"connections" if stat else "__all__": points} if points else {}})
             return {"results": result}
@@ -404,7 +529,7 @@ class AdminReadback(admin_api.AdminApiCase):
                 data = self.query(method, **fields, **window)
                 self.assertEqual(data["state"], "partial")
                 self.assertEqual(data["summary"]["count"], 6)
-                self.assertEqual(data["summary"]["p95Ms"], 11)
+                self.assertEqual(data["summary"].get("p95Ms"), 11 if "kind" in fields else None)
                 first, middle, tail = data["series"]
                 self.assertEqual(first["at"], "2026-01-01T00:00:30Z")
                 self.assertEqual(first["count"], 3)
@@ -461,7 +586,7 @@ class AdminReadback(admin_api.AdminApiCase):
                 unit = "count" if samples else ("s" if duration else "{request}")
                 points = [{"timestamp": f"2026-01-01T00:{m}:00Z", "value": v} for m, v in values.items()]
                 results.append({"name": q["name"], "unit": unit, "series": {"__all__": points} if points else {}})
-                if samples and case == "truncated":
+                if samples and aligned and case == "truncated":
                     results[-1]["truncatedGroups"] = True
             return {"results": results}
 
@@ -477,7 +602,7 @@ class AdminReadback(admin_api.AdminApiCase):
                     self.assertEqual(data["state"], "ok" if recovered else "partial")
                     self.assertEqual(data["summary"]["count"], 6)
                     self.assertAlmostEqual(data["summary"]["qps"], 6 / 900)
-                    self.assertEqual(data["summary"]["p95Ms"], 16 if recovered else 17)
+                    self.assertEqual(data["summary"].get("p95Ms"), 16 if recovered else None)
                     first = data["series"][0]
                     self.assertEqual(first["at"], window["from"])
                     self.assertAlmostEqual(first["qps"], (6 if case == "only first" else 1) / (44 - i))
@@ -497,7 +622,7 @@ class AdminReadback(admin_api.AdminApiCase):
                         result = parse(raw)
                         self.assertEqual(first_str(result, 1), data["state"])
                         summary = parse(first_bytes(result, 4))
-                        self.assertEqual(first_bytes(summary, 8), struct.pack("<d", data["summary"]["p95Ms"]))
+                        self.assertEqual(first_bytes(summary, 8), struct.pack("<d", 16) if recovered else None)
                         point = parse(first_bytes(result, 5))
                         self.assertEqual(first_bytes(point, 6), struct.pack("<d", 10) if recovered else None)
 
@@ -605,13 +730,14 @@ class AdminReadback(admin_api.AdminApiCase):
             results = []
             for q in body["queries"]:
                 duration = "duration" in q["name"]
-                points = [{"timestamp": body["from"], "value": 0.002 if duration else 1}]
+                samples = q["aggregation"] == "count"
+                points = [{"timestamp": body["from"], "value": 0.002 if duration and not samples else 1}]
                 if duration and body["to"] == "2026-01-01T00:03:00Z":
                     if body["wholeRange"]:
                         points[0]["value"] = 99
                     else:
                         points.append({"timestamp": body["to"], "value": 99})
-                results.append({"name": q["name"], "unit": "s" if duration else "{request}",
+                results.append({"name": q["name"], "unit": "count" if samples else "s" if duration else "{request}",
                                 "series": {} if "wearbase.status_class" in q["tagFilters"] else {"": points}})
             return {"results": results}
 
@@ -629,10 +755,10 @@ class AdminReadback(admin_api.AdminApiCase):
             values = [2 if whole else 1, 0]
             if not dep:
                 values.append(0 if whole else 1)
-            values.extend([0.01, 0.02, 0.03, 0.005])
+            values.extend([0.01, 0.02, 0.03, 0.005, values[0]])
             return {"results": [
                 {"name": item["name"],
-                 "unit": "s" if "duration" in item["name"] else ("" if dep else "{request}"),
+                 "unit": "count" if item["aggregation"] == "count" else "s" if "duration" in item["name"] else ("" if dep else "{request}"),
                  "series": {} if item["groupBy"] else {"": [
                      {"timestamp": f"2026-01-01T00:0{minute}:00Z", "value": value}
                      for minute in minutes]}}

@@ -162,6 +162,11 @@ pub(crate) async fn admin_query(
         match method {
             "GetOverview" | "ListEndpoints" | "GetEndpoint" | "GetDependency" => {
                 access.metrics(method, &mut out).await?;
+                if method == "ListEndpoints" {
+                    let mut items = std::mem::take(&mut out.items);
+                    paginate(&mut items, q, &mut out);
+                    out.items = items;
+                }
             }
             "ListLogs" => access.logs(&mut out).await?,
             "ListTraces" | "GetTrace" | "ListSlowOperations" if !reader.isolated => {
@@ -196,6 +201,36 @@ pub(crate) async fn admin_query(
     tokio::time::timeout(TIMEOUT, read)
         .await
         .map_err(|_| DOWN)?
+}
+
+// Socket callers validate scope and catalog membership before projecting.
+// Preserve their own reader budget and catalog pagination (including idle RPCs).
+pub(super) async fn socket_metrics(
+    reader: &Reader,
+    catalog: &Catalog,
+    method: &str,
+    q: &MonitorQuery,
+) -> Result<MonitorResult> {
+    let mut out = MonitorResult {
+        state: "ok".into(),
+        ..Default::default()
+    };
+    Projection {
+        reader,
+        catalog,
+        q,
+        pg: false,
+        redis: false,
+    }
+    .metrics(method, &mut out)
+    .await?;
+    if out.truncated {
+        return Err(BAD_DATA);
+    }
+    if method == "ListEndpoints" && out.items.is_empty() && out.state == "ok" {
+        out.state = "no_data".into();
+    }
+    Ok(out)
 }
 
 struct Projection<'a> {

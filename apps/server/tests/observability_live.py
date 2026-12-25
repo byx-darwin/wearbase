@@ -1,6 +1,7 @@
 """Real admin queries against disposable Traceway and dedicated loopback PG/Redis."""
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import unittest
 from urllib.parse import urlsplit
 
 import pg_concurrency as pg
+from agent_socket import AgentSocket, METRICS_PATH
 from traceway_live import disposable_traceway
 from web_live import WEB, listener, process_environment
 
@@ -108,8 +110,11 @@ class ObservabilityLive(unittest.TestCase):
             self.port = reservation.getsockname()[1]
         self.addCleanup(setattr, pg, "ORIGIN", pg.ORIGIN)
         pg.ORIGIN = f"http://127.0.0.1:{self.port}"
+        self.metrics_token = secrets.token_hex(32)
         process, self.address = pg.start_server(
             self.db, directory.name, RATE_LIMIT_STORE="redis",
+            WEARBASE_AGENT_ALLOWED_CIDRS="127.0.0.1/32",
+            WEARBASE_METRICS_TOKEN_SHA256=hashlib.sha256(self.metrics_token.encode()).hexdigest(),
             WEARBASE_TRACEWAY_URL=f"http://{host}:{port}",
             WEARBASE_TRACEWAY_PROJECT_ID=data["project"]["id"],
             WEARBASE_TRACEWAY_READ_TOKEN=data["token"],
@@ -154,6 +159,26 @@ class ObservabilityLive(unittest.TestCase):
                 input=json.dumps([pg.ORIGIN, pg.ADMIN_TOKEN, pg.ADMIN_CSRF]), text=True,
                 env=browser, check=True, cwd=destination,
             )
+
+    def verify_socket_windows(self):
+        ws = AgentSocket(self, self.metrics_token, path=METRICS_PATH)
+        for kind in ["all", "postgres", "redis"]:
+            ws.send("metrics_query", request_id=kind, scope="summary", audience=kind)
+            result = ws.receive()
+            self.assertEqual(result["kind"], "metrics_result", result.get("code"))
+            # Read the identical UTC window. This fresh instance cannot have
+            # five minutes of probe coverage, even when every sample succeeded.
+            period = {"from": result["from"], "to": result["to"]}
+            if kind == "all":
+                admin = self.api("GetOverview", period)
+                self.assertEqual(result["state"], "ok")
+                self.assertAlmostEqual(result["items"][0]["p95_ms"], admin["summary"]["p95Ms"])
+            else:
+                admin = self.api("GetDependency", dict(period, kind=kind))
+                self.assertEqual(result["state"], "partial")
+            self.assertEqual(result["state"], admin["state"])
+            self.assertEqual(result["items"][0]["requests" if kind == "all" else "probes"],
+                             admin["summary"]["count"])
 
     def verify_threshold(self):
         # Wait for the true, lagged minute boundary. Do not write measurements or
@@ -246,6 +271,7 @@ class ObservabilityLive(unittest.TestCase):
             self.assertGreater(dependency["summary"]["count"], 0, kind)
             slow = self.api("ListSlowOperations", dict(window(), kind=kind, minDurationMs=0))
             self.assertTrue(slow.get("spans"), kind)
+        self.verify_socket_windows()
         if os.getenv("WEARBASE_MONITOR_BROWSER") == "1":
             self.browser()
             self.assertEqual(pg.fetch(self.db.dsn, """

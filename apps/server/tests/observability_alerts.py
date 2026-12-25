@@ -187,6 +187,7 @@ class AlertAcceptance(unittest.TestCase):
         # This synthetic Traceway listener can only be reached on the loopback interface.
         class Metrics(BaseHTTPRequestHandler):
             failures = 2
+            samples = 10
             started = Event()
             release = Event()
 
@@ -197,10 +198,10 @@ class AlertAcceptance(unittest.TestCase):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 self.started.set()
                 self.release.wait(timeout=3)
-                values = [10, 0, self.failures, 0.012, 0.014, 0.015, 0.011]
+                values = [10, 0, self.failures, 0.012, 0.014, 0.015, 0.011, self.samples]
                 results = [
                     {"name": metric["name"],
-                     "unit": "{request}" if metric["aggregation"] == "sum" else "s",
+                     "unit": "count" if metric["aggregation"] == "count" else "{request}" if metric["aggregation"] == "sum" else "s",
                      "series": {"": [{"timestamp": request["from"], "value": value}]}}
                     for metric, value in zip(request["queries"], values)
                 ]
@@ -249,10 +250,35 @@ class AlertAcceptance(unittest.TestCase):
                 start_worker(workers)
                 wait_for(state, saved["id"])
 
+        def incomplete_window(firing):
+            Metrics.samples = 9
+            pg.run_psql(self.db.dsn, "UPDATE observability_alert_state SET last_window=0;")
+            with ExitStack() as workers:
+                start_worker(workers)
+                deadline = time.monotonic() + 9
+                while time.monotonic() < deadline:
+                    result = pg.fetch(self.db.dsn, """
+                        SELECT observation,firing::int,streak,last_value IS NULL
+                        FROM observability_alert_state WHERE last_window>0;
+                    """)
+                    if result:
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(result, f"unknown|{int(firing)}|0|t")
+            self.assertEqual(self.api("ListAlertEvents")["events"][0]["state"],
+                             "triggered" if firing else "enabled")
+            if not firing:
+                pg.run_psql(self.db.dsn, "UPDATE observability_alert_state SET last_window=0;")
+            Metrics.samples = 10
+
+        if not deliver:
+            incomplete_window(False)
         observe("triggered")
         active = self.api("ListAlertRules")["rules"][0]
         self.assertEqual((active["state"], active["lastValue"]), ("firing", 20))
         Metrics.failures = 0
+        if not deliver:
+            incomplete_window(True)
         # Advance one synthetic minute while no evaluation process is running.
         pg.run_psql(self.db.dsn, """
             UPDATE observability_alert_state SET last_window=last_window-60;

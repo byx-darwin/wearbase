@@ -59,12 +59,12 @@ pub(in super::super) fn http_point(values: Measures, seconds: f64) -> Result<Mon
     })
 }
 
-pub(in super::super) fn dependency(
-    values: Measures,
-    stats: &BTreeMap<String, f64>,
-    kind: &str,
-) -> Result<MonitorPoint> {
-    Ok(dependency_point(http_point(values, 1.)?, stats, kind))
+fn dependency(values: Measures, stats: &BTreeMap<String, f64>, kind: &str) -> Result<MonitorPoint> {
+    let row = http_point(values, 1.)?;
+    if row.count == Some(0.) && !stats.is_empty() {
+        return Err(BAD_DATA);
+    }
+    Ok(dependency_point(row, stats, kind))
 }
 
 fn dependency_point(
@@ -100,6 +100,13 @@ fn dependency_point(
     row
 }
 
+fn clear_latency(row: &mut MonitorPoint) {
+    row.avg_ms = None;
+    row.p50_ms = None;
+    row.p95_ms = None;
+    row.p99_ms = None;
+}
+
 fn incomplete(row: &MonitorPoint, dep: bool) -> bool {
     row.count.is_none()
         || (row.count != Some(0.)
@@ -132,18 +139,17 @@ fn clipped_probe(
 struct Bucket {
     values: Measures,
     stats: BTreeMap<String, f64>,
-    ranking_samples: Option<f64>,
+    latency_samples: Option<f64>,
 }
 
 impl Bucket {
-    fn rank_point(&self, seconds: f64) -> Result<MonitorPoint> {
+    fn checked_http(&self, seconds: f64) -> Result<MonitorPoint> {
         let mut row = http_point(self.values, seconds)?;
-        if row.count != self.ranking_samples {
-            // A percentile over only a subset of calls can change the order.
-            row.avg_ms = None;
-            row.p50_ms = None;
-            row.p95_ms = None;
-            row.p99_ms = None;
+        if row.count == Some(0.) && self.latency_samples.is_some_and(|n| n > 0.) {
+            return Err(BAD_DATA);
+        }
+        if row.count != self.latency_samples {
+            clear_latency(&mut row);
         }
         Ok(row)
     }
@@ -151,7 +157,7 @@ impl Bucket {
     fn project(&self, kind: Option<&str>, seconds: f64) -> Result<MonitorPoint> {
         match kind {
             Some(name) => dependency(self.values, &self.stats, name),
-            None => http_point(self.values, seconds),
+            None => self.checked_http(seconds),
         }
     }
 
@@ -228,52 +234,56 @@ impl Bucket {
 }
 
 impl Batch {
-    fn ranking_buckets(mut self) -> Result<Buckets> {
+    // Match histograms by RPC or timestamp, never by position. A missing
+    // sample count cannot establish coverage even when all quantiles exist.
+    fn http_buckets(mut self, by: bool, series: bool) -> Result<Buckets> {
         let samples = self.results.pop().ok_or(BAD_DATA)?;
         if samples.name != LATENCY
             || samples.truncated_groups
             || (!samples.series.is_empty() && samples.unit != "count")
+            || (!by && samples.series.len() > 1)
         {
             return Err(BAD_DATA);
         }
-        let mut rows = self.admin_buckets(false, true, false)?;
-        for (rpc, points) in samples.series {
-            rows.get_mut(&rpc).ok_or(BAD_DATA)?.ranking_samples = Some(point(&points)?);
+        let mut rows = self.admin_buckets(false, by, series)?;
+        for (label, points) in samples.series {
+            if !series && points.len() != 1 {
+                return Err(BAD_DATA);
+            }
+            for p in points {
+                let key = if by {
+                    label.clone()
+                } else if series {
+                    format(instant(&p.timestamp)?)?
+                } else {
+                    String::new()
+                };
+                let n = point(std::slice::from_ref(&p))?;
+                let row = rows.get_mut(&key).ok_or(BAD_DATA)?;
+                if n.fract() != 0. || row.latency_samples.replace(n).is_some() {
+                    return Err(BAD_DATA);
+                }
+            }
         }
         Ok(rows)
     }
 
-    // A wider read is usable only when the distribution accounts for every
-    // request, including in each individual minute. Do not infer coverage
-    // from the presence of percentiles, or match points by array position.
-    fn verified_http(mut self, series: bool) -> Result<Buckets> {
-        let samples = self.results.pop().ok_or(BAD_DATA)?;
-        if samples.name != LATENCY
-            || samples.unit != "count"
-            || samples.truncated_groups
-            || samples.series.len() != 1
-        {
-            return Err(BAD_DATA);
-        }
-        let mut rows = self.admin_buckets(false, false, series)?;
-        let mut verified = Buckets::new();
-        for p in samples.series.values().flatten() {
-            let key = if series {
-                format(instant(&p.timestamp)?)?
-            } else {
-                String::new()
-            };
-            let row = rows.remove(&key).ok_or(BAD_DATA)?;
-            let n = point(std::slice::from_ref(p))?;
-            if row.values[0] != Some(n) || incomplete(&row.project(None, 1.)?, false) {
+    fn verified_http(self, series: bool) -> Result<Buckets> {
+        let rows = self.http_buckets(false, series)?;
+        for row in rows.values() {
+            if row.values[0].is_none() || incomplete(&row.checked_http(1.)?, false) {
                 return Err(BAD_DATA);
             }
-            verified.insert(key, row);
         }
-        if !rows.is_empty() {
-            return Err(BAD_DATA);
+        Ok(rows)
+    }
+
+    fn window_buckets(self, dep: bool, series: bool) -> Result<Buckets> {
+        if dep {
+            self.admin_buckets(true, false, series)
+        } else {
+            self.http_buckets(false, series)
         }
-        Ok(verified)
     }
 
     fn admin_buckets(&self, dep: bool, by: bool, series: bool) -> Result<BTreeMap<String, Bucket>> {
@@ -411,6 +421,23 @@ impl Projection<'_> {
     ) -> Result<bool> {
         let period = dep::PROBE_INTERVAL.as_secs_f64();
         let expected = ((to - from).as_seconds_f64() / period).floor();
+        // A burst in another minute must not hide missed probes. Include
+        // absent buckets, even when the gap lies at a clipped edge.
+        let mut minute = from
+            .replace_second(0)
+            .and_then(|t| t.replace_nanosecond(0))
+            .map_err(|_| BAD_DATA)?;
+        while minute < to {
+            let required = (interval(minute, from, to)? / period).floor();
+            let actual = series
+                .get(&format(minute)?)
+                .and_then(|b| b.values[0])
+                .unwrap_or_default();
+            if actual < required {
+                return Ok(false);
+            }
+            minute += Duration::minutes(1);
+        }
         if count >= expected {
             return Ok(true);
         }
@@ -479,13 +506,12 @@ impl Projection<'_> {
         &self,
         start: &str,
         upper: &str,
-        mut measures: Vec<Value>,
+        measures: &[Value],
         whole: &Bucket,
         series: &Buckets,
     ) -> Result<(Bucket, Buckets)> {
-        add_latency_measure(&mut measures, "count")?;
         let trend = self
-            .fetch_metrics(start, upper, &measures, false)
+            .fetch_metrics(start, upper, measures, false)
             .await?
             .verified_http(true)?;
         if trend.len() != series.len()
@@ -498,7 +524,7 @@ impl Projection<'_> {
             return Err(BAD_DATA);
         }
         let full = self
-            .fetch_metrics(start, upper, &measures, true)
+            .fetch_metrics(start, upper, measures, true)
             .await?
             .verified_http(false)?
             .remove("")
@@ -525,12 +551,12 @@ impl Projection<'_> {
             return Ok(());
         }
         // A single grouped read precedes sorting and pagination. If it fails,
-        // rank_page keeps the original rows and flags the missing measurements.
+        // rank_items keeps the original rows and flags the missing measurements.
         let start = format(start)?;
         let read = async {
             self.fetch_metrics(&start, upper, measures, true)
                 .await?
-                .ranking_buckets()
+                .http_buckets(true, false)
         };
         let Ok(Ok(wider)) = tokio::time::timeout(RECOVERY_TIMEOUT, read).await else {
             return Ok(());
@@ -538,7 +564,7 @@ impl Projection<'_> {
         for row in items {
             if incomplete(row, false)
                 && let Some(bucket) = wider.get(&row.rpc)
-                && let Ok(candidate) = bucket.rank_point(seconds)
+                && let Ok(candidate) = bucket.checked_http(seconds)
                 && !incomplete(&candidate, false)
                 && candidate.count == row.count
                 && candidate.client_errors == row.client_errors
@@ -574,7 +600,7 @@ impl Projection<'_> {
             {
                 continue;
             }
-            let mut row = bucket.rank_point(seconds)?;
+            let mut row = bucket.checked_http(seconds)?;
             if row.count == Some(0.)
                 || q.status == "4xx" && row.client_errors == Some(0.)
                 || q.status == "5xx" && row.server_errors == Some(0.)
@@ -588,7 +614,7 @@ impl Projection<'_> {
         Ok(items)
     }
 
-    fn rank_page(&self, mut items: Vec<MonitorPoint>, out: &mut MonitorResult) {
+    fn rank_items(mut items: Vec<MonitorPoint>, out: &mut MonitorResult) {
         if items.iter().any(|row| incomplete(row, false)) {
             out.state = PARTIAL.into();
         }
@@ -603,7 +629,7 @@ impl Projection<'_> {
                 })
                 .then_with(|| a.rpc.cmp(&b.rpc))
         });
-        super::paginate(&mut items, self.q, out);
+
         out.items = items;
     }
     pub(super) async fn metrics(&self, method: &str, out: &mut MonitorResult) -> Result<()> {
@@ -631,8 +657,6 @@ impl Projection<'_> {
         let mut measures = query.queries(self.reader, by);
         if !dep {
             add_latency_measure(&mut measures, "p50")?;
-        }
-        if by {
             add_latency_measure(&mut measures, "count")?;
         }
         let upper = metric_end(from, to, &q.to)?;
@@ -643,15 +667,16 @@ impl Projection<'_> {
         }
         let seconds = (to - from).as_seconds_f64();
         if by {
-            let mut items = self.ranking_items(&query, full.ranking_buckets()?, seconds, out)?;
+            let mut items =
+                self.ranking_items(&query, full.http_buckets(true, false)?, seconds, out)?;
             if can_recover(started) {
                 self.recover_ranking(&mut items, &measures, &upper, from, seconds)
                     .await?;
             }
-            self.rank_page(items, out);
+            Self::rank_items(items, out);
             return Ok(());
         }
-        let mut rows = full.admin_buckets(dep, false, false)?;
+        let mut rows = full.window_buckets(dep, false)?;
         let Some(mut whole) = rows.remove("") else {
             out.state = "no_data".into();
             return Ok(());
@@ -665,7 +690,7 @@ impl Projection<'_> {
         let mut series = self
             .fetch_metrics(&q.from, &upper, &measures, false)
             .await?
-            .admin_buckets(dep, false, true)?;
+            .window_buckets(dep, true)?;
         let probe_coverage = if dep {
             self.probe_coverage(
                 &series,
@@ -684,7 +709,7 @@ impl Projection<'_> {
             && let Some(start) = clipped_http_start(&series, from, &whole)?
             && let Ok(Ok(recovered)) = tokio::time::timeout(
                 RECOVERY_TIMEOUT,
-                self.recover_http(start, &upper, measures, &whole, &series),
+                self.recover_http(start, &upper, &measures, &whole, &series),
             )
             .await
         {
@@ -695,10 +720,13 @@ impl Projection<'_> {
         if rpc {
             summary.rpc = q.rpc.clone();
         }
-        if incomplete(&summary, dep) {
+        if (dep && !probe_coverage) || incomplete(&summary, dep) {
             out.state = PARTIAL.into();
         }
         whole.append_trend(series, kind, from, to, probe_coverage, out)?;
+        if !dep && out.state == PARTIAL {
+            clear_latency(&mut summary);
+        }
         out.summary = Some(summary);
         Ok(())
     }
@@ -741,6 +769,19 @@ mod tests {
         bucket.values[5] = None;
         assert!(bucket.trend(None, 60.).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_should_reject_measurements_conflicting_with_zero_traffic() {
+        let mut bucket = Bucket::default();
+        bucket.values[0] = Some(0.);
+        bucket.latency_samples = Some(1.);
+        assert!(bucket.checked_http(60.).is_err());
+        bucket.latency_samples = None;
+        bucket.stats.insert("connections".into(), 1.);
+        for kind in ["postgres", "redis"] {
+            assert!(bucket.project(Some(kind), 60.).is_err());
+        }
     }
 
     #[test]
