@@ -111,23 +111,21 @@ fn incomplete(row: &MonitorPoint, dep: bool) -> bool {
 
 // Traceway filters counters by sample time but stores histograms at the
 // start of a minute. A clipped first minute can therefore have only counts,
-// and a tail shorter than one probe interval can have only histograms.
+// and either the count or the histogram can arrive first in the last tick.
 fn clipped_probe(
     row: &MonitorPoint,
     t: OffsetDateTime,
     from: OffsetDateTime,
     to: OffsetDateTime,
-    probes: f64,
 ) -> bool {
-    let period = dep::PROBE_INTERVAL.as_secs_f64();
-    if probes < ((to - from).as_seconds_f64() / period).floor() {
-        return false;
-    }
     let timings = [row.avg_ms, row.p95_ms, row.p99_ms];
-    (t < from && row.count.is_some_and(|n| n > 0.) && timings.iter().all(Option::is_none))
-        || (row.count.is_none()
-            && (to - t).as_seconds_f64() < period
-            && timings.iter().all(Option::is_some))
+    let counts_only = timings.iter().all(Option::is_none);
+    if t < from {
+        return row.count.is_some_and(|n| n > 0.) && counts_only;
+    }
+    (to - t).as_seconds_f64() < dep::PROBE_INTERVAL.as_secs_f64()
+        && ((row.count.is_none() && timings.iter().all(Option::is_some))
+            || (row.count == Some(1.) && counts_only))
 }
 
 #[derive(Default)]
@@ -177,6 +175,7 @@ impl Bucket {
         kind: Option<&str>,
         from: OffsetDateTime,
         to: OffsetDateTime,
+        probe_coverage: bool,
         out: &mut MonitorResult,
     ) -> Result<()> {
         let dep = kind.is_some();
@@ -188,9 +187,7 @@ impl Bucket {
                 continue;
             }
             let mut row = b.trend(kind, interval(t, from, to)?)?;
-            if incomplete(&row, dep)
-                && !(dep && clipped_probe(&row, t, from, to, self.values[0].unwrap_or_default()))
-            {
+            if incomplete(&row, dep) && !(probe_coverage && clipped_probe(&row, t, from, to)) {
                 out.state = PARTIAL.into();
             }
             row.at = format(t.max(from))?;
@@ -389,7 +386,82 @@ fn interval(t: OffsetDateTime, from: OffsetDateTime, to: OffsetDateTime) -> Resu
     }
     Ok(seconds)
 }
+
+// Traceway includes the upper bound. Keep a histogram stamped at the
+// start of the next minute out of both the distribution and the trend.
+fn metric_end(from: OffsetDateTime, to: OffsetDateTime, raw: &str) -> Result<String> {
+    if to.second() == 0 && to.nanosecond() == 0 && to - from > Duration::MICROSECOND {
+        format(to - Duration::MICROSECOND)
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
 impl Projection<'_> {
+    // A small change in probe phase can move one tick just before the
+    // window. Verify it separately, never add it to the returned aggregates.
+    async fn probe_coverage(
+        &self,
+        series: &Buckets,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+        count: f64,
+        measure: &Value,
+        started: tokio::time::Instant,
+    ) -> Result<bool> {
+        let period = dep::PROBE_INTERVAL.as_secs_f64();
+        let expected = ((to - from).as_seconds_f64() / period).floor();
+        if count >= expected {
+            return Ok(true);
+        }
+        // Counts have already been validated as non-negative integers.
+        if expected - count > 1. || !can_recover(started) {
+            return Ok(false);
+        }
+        let Some((key, first)) = series.first_key_value() else {
+            return Ok(false);
+        };
+        if instant(key)? >= from
+            || first.values[0].is_none()
+            || first.values[3..].iter().any(Option::is_some)
+        {
+            return Ok(false);
+        }
+        // Both clipped edges and every full minute must account for all
+        // complete probe intervals. Never offset an interior loss with a burst.
+        for (key, bucket) in series {
+            let Ok(seconds) = interval(instant(key)?, from, to) else {
+                return Ok(false);
+            };
+            if bucket.values[0] != Some((seconds / period).floor()) {
+                return Ok(false);
+            }
+        }
+        let Some(start) = from.checked_sub(Duration::SECOND) else {
+            return Ok(false);
+        };
+        let prefix = format(start)?;
+        let end = format(from - Duration::MICROSECOND)?;
+        let check = self.fetch_metrics(&prefix, &end, std::slice::from_ref(measure), true);
+        let Ok(Ok(batch)) = tokio::time::timeout(RECOVERY_TIMEOUT, check).await else {
+            return Ok(false);
+        };
+        let [metric] = batch.results.as_slice() else {
+            return Ok(false);
+        };
+        let Some(points) = metric.series.get("__all__") else {
+            return Ok(false);
+        };
+        Ok(metric.name == dep::COUNT
+            && !metric.truncated_groups
+            && metric.unit.is_empty()
+            && metric.series.len() == 1
+            && point(points) == Ok(1.)
+            && points
+                .first()
+                .is_some_and(|p| instant(&p.timestamp) == Ok(start)))
+    }
+
     async fn fetch_metrics(
         &self,
         from: &str,
@@ -563,14 +635,7 @@ impl Projection<'_> {
         if by {
             add_latency_measure(&mut measures, "count")?;
         }
-        // Traceway includes the upper bound. Keep the next minute out of
-        // both the distribution and its trend, even for alerts.
-        let upper = if to.second() == 0 && to.nanosecond() == 0 && to - from > Duration::MICROSECOND
-        {
-            format(to - Duration::MICROSECOND)?
-        } else {
-            q.to.clone()
-        };
+        let upper = metric_end(from, to, &q.to)?;
         let full = self.fetch_metrics(&q.from, &upper, &measures, true).await?;
         if full.results.iter().any(|m| m.truncated_groups) {
             out.truncated = true;
@@ -601,6 +666,19 @@ impl Projection<'_> {
             .fetch_metrics(&q.from, &upper, &measures, false)
             .await?
             .admin_buckets(dep, false, true)?;
+        let probe_coverage = if dep {
+            self.probe_coverage(
+                &series,
+                from,
+                to,
+                summary.count.unwrap_or_default(),
+                measures.first().ok_or(BAD_DATA)?,
+                started,
+            )
+            .await?
+        } else {
+            false
+        };
         if !dep
             && can_recover(started)
             && let Some(start) = clipped_http_start(&series, from, &whole)?
@@ -620,7 +698,7 @@ impl Projection<'_> {
         if incomplete(&summary, dep) {
             out.state = PARTIAL.into();
         }
-        whole.append_trend(series, kind, from, to, out)?;
+        whole.append_trend(series, kind, from, to, probe_coverage, out)?;
         out.summary = Some(summary);
         Ok(())
     }

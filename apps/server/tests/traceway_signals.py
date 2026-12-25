@@ -271,6 +271,78 @@ class AdminReadback(admin_api.AdminApiCase):
                         self.assertIsNone(first_bytes(points[-1], 4))  # count
                         self.assertIsNone(first_bytes(points[-1], 14))  # failure_rate_pct
 
+    def test_should_verify_five_minute_probe_edges_without_filling_missing_samples(self):
+        # In a rolling window the last counter can arrive before its minute
+        # histogram. Also replay a sub-second shift of the ten-second cadence.
+        def metrics(body):
+            whole = body["wholeRange"]
+            check = body["from"] != window["from"]
+            if check:
+                checks.append(body)
+                if case == "bad response":
+                    return {"results": []}
+            results = []
+            for q in body["queries"]:
+                latency = "duration" in q["name"]
+                if q["groupBy"] or "wearbase.failure" in q["tagFilters"]:
+                    values = {}
+                elif check:
+                    values = {0: 1} if case != "no evidence" else {}
+                elif latency:
+                    values = {0: 0.011} if whole else {m: 0.007 for m in timings}
+                    if case == "partial tail" and not whole and q["aggregation"] == "avg":
+                        values[5] = 0.006
+                else:
+                    values = {0: sum(counts) + int(case == "mismatch")} if whole else dict(enumerate(counts))
+                points = [{"timestamp": f"2026-01-01T00:{m:02}:00Z", "value": v} for m, v in values.items()]
+                if check and points and case != "wrong time":
+                    points[0]["timestamp"] = body["from"]
+                results.append({"name": q["name"], "unit": "s" if latency else "",
+                                "series": {"__all__": points} if points else {}})
+            return {"results": results}
+
+        self.reply = metrics
+        for kind in ["postgres", "redis"]:
+            for case, offset, counts, timings, state in [
+                ("pending", "05", [5, 6, 6, 6, 6, 1], range(1, 5), "ok"),
+                ("late", "10", [5, 6, 6, 6, 6, 1], range(1, 5), "partial"),
+                ("partial tail", "06", [5, 6, 6, 6, 6, 1], range(1, 5), "partial"),
+                ("mismatch", "07", [5, 6, 6, 6, 6, 1], range(1, 5), "partial"),
+                ("interior gap", "08", [5, 6, 6, 6, 6, 1], [1, 3, 4], "partial"),
+                ("shift", "31.753", [2, 6, 6, 6, 6, 3], range(1, 6), "ok"),
+                ("no evidence", "32", [2, 6, 6, 6, 6, 3], range(1, 6), "partial"),
+                ("bad response", "33", [2, 6, 6, 6, 6, 3], range(1, 6), "partial"),
+                ("lost probe", "34", [3, 5, 6, 6, 6, 3], range(1, 6), "partial"),
+                ("two missing", "35", [2, 6, 6, 6, 6, 2], range(1, 6), "partial"),
+                ("wrong time", "37", [2, 6, 6, 6, 6, 3], range(1, 6), "partial"),
+            ]:
+                with self.subTest(kind=kind, case=case):
+                    checks = []
+                    window = {"from": f"2026-01-01T00:00:{offset}Z", "to": f"2026-01-01T00:05:{offset}Z"}
+                    data = self.query("GetDependency", kind=kind, **window)
+                    self.assertEqual(data["state"], state)
+                    self.assertEqual([p["count"] for p in data["series"]], counts)
+                    self.assertEqual(data["summary"]["count"], sum(counts) + int(case == "mismatch"))
+                    self.assertEqual(data["summary"]["p95Ms"], 11)
+                    if case == "shift":
+                        self.assertEqual(len(checks), 1)
+                        self.assertEqual(checks[0]["from"], "2026-01-01T00:00:30.753Z")
+                        self.assertEqual(checks[0]["to"], "2026-01-01T00:00:31.752999Z")
+                        self.assertEqual(len(checks[0]["queries"]), 1)
+                    if case == "pending":
+                        self.assertFalse(checks)
+                        self.assertIsNone(data["series"][-1].get("avgMs"))
+                        self.assertIsNone(data["series"][-1].get("p95Ms"))
+                        payload = (pg.tag_bytes(1, window["from"].encode()) + pg.tag_bytes(2, window["to"].encode())
+                                   + pg.tag_bytes(5, kind.encode()))
+                        res, raw = pg.pb_request("/pb/admin/v1/ObservabilityService/GetDependency", payload,
+                                                self.headers, address=self.address)
+                        self.assertEqual(res.status, 200)
+                        self.assertEqual(first_str(parse(raw), 1), "ok")
+                        tail = parse(str_fields(parse(raw), 5)[-1])
+                        self.assertIsNone(first_bytes(tail, 6))
+                        self.assertIsNotNone(first_bytes(tail, 4))
+
     def test_should_exclude_next_probe_histogram_from_aligned_window(self):
         def metrics(body):
             # Traceway includes a histogram stamped exactly at its upper bound.
