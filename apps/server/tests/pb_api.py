@@ -228,9 +228,12 @@ class PbApiTest(unittest.TestCase):
         supplied = "client-routing-marker"
         for method, route, http_status, rpc_code in (
             ("POST", prefix + "NoSuchMethod", 404, 5),
+            ("POST", "/pb/admin/v1/SecurityService/ListStepUpPolicies", 404, 5),
+            ("POST", "/pb/admin/v1/SecurityService/SetStepUpPolicy", 404, 5),
+            ("POST", "/pb/admin/v1/SecurityService/VerifyStepUp", 404, 5),
             ("GET", prefix + "StartLogin", 405, 12),
         ):
-            with self.subTest(method=method, status=http_status):
+            with self.subTest(route=route, method=method, status=http_status):
                 response, raw = self.request(method, route, headers={"X-Request-Id": supplied})
                 self.assert_business_error(response, raw, http_status, rpc_code, 40401, "not_found")
                 if http_status == 405:
@@ -393,16 +396,9 @@ class PbApiTest(unittest.TestCase):
         admin_headers = {"Cookie": f"wb_session={admin_cookies['wb_session']}",
                          "X-CSRF-Token": admin_cookies["XSRF-TOKEN"],
                          "Origin": "https://admin.example.test"}
-        response, raw = self.request(
-            "POST", "/pb/admin/v1/SecurityService/ListStepUpPolicies", b"", headers=admin_headers)
-        self.assertEqual(response.status, 200, raw)
-        operations = [first_varint(parse(item), 1) for item in str_fields(parse(raw), 1)]
-        self.assertEqual(operations, [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        policy = message([tag_varint(1, 2), tag_varint(2, 0), tag_varint(3, 120), tag_varint(4, 1)])
-        response, raw = self.request(
-            "POST", "/pb/admin/v1/SecurityService/SetStepUpPolicy", policy, headers=admin_headers)
-        self.assertEqual(response.status, 200, raw)
-        self.assertEqual(first_varint(parse(raw), 4), 2)
+        for method in ("ListStepUpPolicies", "SetStepUpPolicy", "VerifyStepUp"):
+            response, raw = self.request("POST", "/pb/admin/v1/SecurityService/" + method, b"", headers=admin_headers)
+            self.assert_business_error(response, raw, 404, 5, 40401, "not_found")
 
         # A stale confirmation against the old revision maps to ABORTED/40902,
         # matching the HTTP/JSON business code.

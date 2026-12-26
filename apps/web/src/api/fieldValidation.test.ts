@@ -31,7 +31,6 @@ describe("per-interface success field validation (B3.1)", () => {
         roleId: "viewer",
         expectedRevision: "1",
         confirmationToken: undefined,
-          stepUpToken: undefined,
       }),
     ).rejects.toMatchObject({ msg: "invalid_response", requestId: "req-fields" });
 
@@ -81,7 +80,6 @@ describe("per-interface success field validation (B3.1)", () => {
           roleId: "viewer",
           expectedRevision: "1",
           confirmationToken: undefined,
-          stepUpToken: undefined,
         }),
       { roleIds: ["viewer"] },
     ],

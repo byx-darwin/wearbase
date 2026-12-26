@@ -226,9 +226,6 @@ async fn dispatch_audited(
         SensitiveOperation::SetRolePermissions => {
             apply_audited!(crate::modules::iam::service::set_role_permissions_with_audit)
         }
-        SensitiveOperation::SetStepUpPolicy => {
-            apply_audited!(crate::modules::audit::service::write_step_up_policy)
-        }
         SensitiveOperation::SetStorageConfig => {
             apply_audited!(crate::modules::storage::service::set_storage_config)
         }
@@ -644,32 +641,6 @@ async fn dispatch_inner(
             .await?;
             Ok(PbOutcome::ok(&response, request_id))
         }
-        "SecurityService/ListStepUpPolicies" => {
-            let _: v1::ListStepUpPoliciesRequest = decode(body)?;
-            let session = resolve_session(state, metadata, now).await?;
-            let principal = principal_for(state, &session).await?;
-            let response = crate::modules::iam::security::list_step_up_policies(
-                state,
-                &principal,
-                &session.token,
-            )
-            .await?;
-            Ok(PbOutcome::ok(&response, request_id))
-        }
-        "SecurityService/VerifyStepUp" => {
-            let request: v1::VerifyStepUpRequest = decode(body)?;
-            let session = resolve_session(state, metadata, now).await?;
-            check_write_binding(state, metadata, &session)?;
-            let principal = principal_for(state, &session).await?;
-            let response = crate::modules::iam::security::verify_step_up(
-                state,
-                &principal,
-                &session.token,
-                &request,
-            )?;
-            Ok(PbOutcome::ok(&response, request_id))
-        }
-
         _ => dispatch_integration(state, method, body, metadata, now, request_id).await,
     }
 }

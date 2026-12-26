@@ -7,15 +7,9 @@ use time::OffsetDateTime;
 
 use crate::{
     domain::{ApiError, BusinessCode, Permission},
-    modules::{
-        audit::domain::AuditWrite,
-        iam::{
-            role_grants::{self, ActorScope, GrantScopeChange},
-            step_up::{
-                RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction,
-                StepUpPolicy,
-            },
-        },
+    modules::iam::{
+        role_change::{RoleAssignment, RolePermissionsChange},
+        role_grants::{self, ActorScope, GrantScopeChange},
     },
     sql_store::{SqlStore, cursor, recover_api_error, trim_page},
     store::{
@@ -451,77 +445,6 @@ impl SqlStore {
         .await
         .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
         Ok(())
-    }
-
-    pub(crate) async fn list_step_up_policies(
-        &self,
-        auth: &WriteAuth<'_>,
-        clock: &dyn crate::service::Clock,
-    ) -> Result<Vec<StepUpPolicy>, ApiError> {
-        laravel::db::transaction(async |_tx| {
-            self.lock_sensitive_write().await?;
-            self.authorize_locked(auth, clock.now_utc()).await?;
-            let mut policies = Vec::with_capacity(STEP_UP_OPERATIONS.len());
-            for operation in STEP_UP_OPERATIONS {
-                policies.push(self.step_up_policy(operation).await?);
-            }
-            Ok(policies)
-        })
-        .await
-        .map_err(|error| recover_api_error(&error))
-    }
-
-    pub(crate) async fn set_step_up_policy(
-        &self,
-        mut requested: StepUpPolicy,
-        auth: &WriteAuth<'_>,
-        clock: &dyn crate::service::Clock,
-        audit: Option<&AuditWrite>,
-    ) -> Result<StepUpPolicy, ApiError> {
-        use laravel::db;
-        laravel::db::transaction(async |_tx| {
-            self.lock_sensitive_write().await?;
-            self.authorize_locked(auth, clock.now_utc()).await?;
-            let current = self.step_up_policy(requested.operation).await?;
-            let revision = current.next_revision(requested.revision)?;
-            let operation = requested.operation.wire().as_str_name();
-            let updated = db::query!(
-                "UPDATE admin_step_up_policies SET required = {requested.required},                  ttl_seconds = {requested.ttl_seconds}, revision = {revision} WHERE                  operation = {operation} AND revision = {requested.revision}"
-            ).update().await.map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?;
-            if updated == 0 {
-                return Err(ApiError::new(BusinessCode::RevisionConflict).into());
-            }
-            if let Some(event) = audit {
-                self.append_audit(&event.event).await?;
-            }
-            requested.revision = revision;
-            Ok(requested)
-        }).await.map_err(|error| recover_api_error(&error))
-    }
-
-    async fn step_up_policy(&self, operation: StepUpAction) -> Result<StepUpPolicy, ApiError> {
-        use laravel::db;
-        let name = operation.wire().as_str_name();
-        let unavailable = |_| ApiError::new(BusinessCode::ServiceUnavailable);
-        let row = db::query!(
-            "SELECT ttl_seconds, revision FROM admin_step_up_policies WHERE operation = {name}"
-        )
-        .use_write_connection()
-        .select_one()
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))?;
-        Ok(StepUpPolicy {
-            operation,
-            // Existing deployments may have enabled policies. They no longer apply.
-            required: false,
-            ttl_seconds: row
-                .try_get("ttl_seconds")
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
-            revision: row
-                .try_get("revision")
-                .map_err(|_| ApiError::new(BusinessCode::ServiceUnavailable))?,
-        })
     }
 
     async fn check_role_permissions(

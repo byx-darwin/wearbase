@@ -23,11 +23,8 @@ use crate::{
     modules::{
         audit::domain::{AuditQuery, AuditRow, AuditWrite},
         iam::{
+            role_change::{RoleAssignment, RolePermissionsChange},
             role_grants::{self, ActorScope, GrantScopeChange},
-            step_up::{
-                RoleAssignment, RolePermissionsChange, STEP_UP_OPERATIONS, StepUpAction,
-                StepUpPolicy,
-            },
         },
         identity::totp::Check,
         quota::domain::{Endpoint, Quota, QuotaRule, RequestRules, RuleTarget, RuleWithDefault},
@@ -69,7 +66,6 @@ struct State {
     menu_rules: HashMap<String, crate::proto::admin::v1::MenuRuleItem>,
     default_quota_rule: QuotaRule,
     personal_rules: HashMap<String, QuotaRule>,
-    step_up_policies: HashMap<StepUpAction, StepUpPolicy>,
 }
 
 /// An access application record.
@@ -511,14 +507,6 @@ fn check_role_permissions(
     Ok(())
 }
 
-fn read_step_up_policy(state: &State, operation: StepUpAction) -> Result<StepUpPolicy, ApiError> {
-    state
-        .step_up_policies
-        .get(&operation)
-        .copied()
-        .ok_or_else(|| ApiError::new(BusinessCode::ServiceUnavailable))
-}
-
 #[derive(Debug, Default)]
 struct MemoryAudit {
     rows: Vec<AuditRow>,
@@ -744,10 +732,6 @@ impl MemoryStore {
                 menu_rules: HashMap::new(),
                 default_quota_rule: QuotaRule::default(),
                 personal_rules: HashMap::new(),
-                step_up_policies: STEP_UP_OPERATIONS
-                    .into_iter()
-                    .map(|operation| (operation, StepUpPolicy::initial(operation)))
-                    .collect(),
             })),
         }
     }
@@ -804,7 +788,7 @@ mod audit_tests {
                 monitor_query: None,
                 request_id: "test-audit-request".to_owned(),
                 actor_user_id: "test-admin".to_owned(),
-                method: AuditMethod::SetStepUpPolicy,
+                method: AuditMethod::AssignRole,
                 occurred_at: first,
                 outcome: AuditOutcome::Succeeded,
                 business_code: 200,

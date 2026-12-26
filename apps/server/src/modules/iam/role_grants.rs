@@ -4,7 +4,7 @@ use std::{collections::HashSet, fmt::Write as _};
 
 use crate::{
     domain::{ApiError, BusinessCode, ConfirmationDiff, FieldError, Permission},
-    modules::iam::step_up::RolePermissionsChange,
+    modules::iam::role_change::RolePermissionsChange,
     proto::admin::v1,
     store::RoleRecord,
 };

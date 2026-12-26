@@ -12,7 +12,6 @@ import "./app-shell.css";
 
 const pageTitles = new Map<string, string>(adminNavigation.flatMap(({ items }) => items.map(({ to, label }) => [to, label])));
 pageTitles.set("/admin/profile", "个人详情");
-pageTitles.set("/admin/security/step-up", "登录验证");
 
 function NavigationGroup({ label, items, pathname, close }: {
   label: string;

@@ -43,8 +43,6 @@ pub enum BusinessCode {
     ApplicationNotApproved,
     /// `40302` — the caller lacks the required permission.
     PermissionDenied,
-    /// `40303` — the write needs fresh verification for this operation.
-    StepUpRequired,
     /// `40401` — the resource does not exist.
     NotFound,
     /// `40901` — the write requires an explicit confirmation.
@@ -71,7 +69,6 @@ impl BusinessCode {
             Self::InvalidTotpCode => 40104,
             Self::ApplicationNotApproved => 40301,
             Self::PermissionDenied => 40302,
-            Self::StepUpRequired => 40303,
             Self::NotFound => 40401,
             Self::ConfirmationRequired => 40901,
             Self::RevisionConflict => 40902,
@@ -92,7 +89,6 @@ impl BusinessCode {
             Self::InvalidTotpCode => "invalid_totp_code",
             Self::ApplicationNotApproved => "application_not_approved",
             Self::PermissionDenied => "permission_denied",
-            Self::StepUpRequired => "step_up_required",
             Self::NotFound => "not_found",
             Self::ConfirmationRequired => "confirmation_required",
             Self::RevisionConflict => "revision_conflict",
@@ -112,9 +108,7 @@ impl BusinessCode {
             | Self::SessionExpired
             | Self::ChallengeExpired
             | Self::InvalidTotpCode => StatusCode::UNAUTHORIZED,
-            Self::ApplicationNotApproved | Self::PermissionDenied | Self::StepUpRequired => {
-                StatusCode::FORBIDDEN
-            }
+            Self::ApplicationNotApproved | Self::PermissionDenied => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::ConfirmationRequired | Self::RevisionConflict => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -135,7 +129,7 @@ impl BusinessCode {
             | Self::InvalidTotpCode => 16, // UNAUTHENTICATED
             Self::ApplicationNotApproved | Self::PermissionDenied => 7, // PERMISSION_DENIED
             Self::NotFound => 5,     // NOT_FOUND
-            Self::ConfirmationRequired | Self::StepUpRequired => 9, // FAILED_PRECONDITION
+            Self::ConfirmationRequired => 9, // FAILED_PRECONDITION
             Self::RevisionConflict => 10, // ABORTED
             Self::RateLimited => 8,  // RESOURCE_EXHAUSTED
             Self::InternalError => 13, // INTERNAL

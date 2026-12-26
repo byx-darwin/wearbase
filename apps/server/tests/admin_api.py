@@ -192,6 +192,7 @@ class AdminApiTest(AdminApiCase):
         response, body = self.request("POST", route, {}, headers(admin))
         self.assertEqual(response.status, 200)
         items = {item["rpc"]: item for item in body["data"]["items"]}
+        self.assertFalse(any(rpc.startswith("SecurityService/") for rpc in items))
         self.assertEqual(len(items), len(body["data"]["items"]))
         session = {key: value for key, value in items["AuthService/GetSession"].items() if key != "roleScoped"}
         self.assertEqual(session, {
@@ -447,8 +448,6 @@ class AdminApiTest(AdminApiCase):
             response, result = self.request("POST", "/api/admin/v1/" + path, payload, browser)
             self.assertEqual(response.status, expected, (result or {}).get("msg"))
             return result["data"]
-        policy = {"operation": "SET_ROLE_PERMISSIONS", "ttlSeconds": 120, "required": False, "expectedRevision": "1"}
-        call("SecurityService/SetStepUpPolicy", policy, admin_browser, 200)
         write = {"roleId": "reviewer", "expectedRevision": "1",
                  "permissions": ["access:review", "user:read", "role:read", "user:role:assign"],
                  "grantScope": {"roleIds": []}}
@@ -480,10 +479,6 @@ class AdminApiTest(AdminApiCase):
         def session(cookies):
             return {"Cookie": f"wb_session={cookies['wb_session']}", "X-CSRF-Token": cookies["XSRF-TOKEN"],
                     "Origin": "https://admin.example.test"}
-        response, _ = self.request("POST", "/api/admin/v1/SecurityService/SetStepUpPolicy",
-            {"operation": "SET_ROLE_PERMISSIONS", "required": False, "ttlSeconds": 120, "expectedRevision": "1"},
-            session(admin))
-        self.assertEqual(response.status, 200)
         response, written = self.request("POST", "/api/admin/v1/IamService/SetRolePermissions", {
             "roleId": "reviewer", "permissions": ["access:review", "role:read", "user:read", "user:role:assign"],
             "expectedRevision": "1", "rpcScope": {"rpcNames": ["IamService/ListRoles"]},
@@ -505,9 +500,12 @@ class AdminApiTest(AdminApiCase):
         supplied = "client-routing-marker"
         for method, route, status in (
             ("POST", prefix + "NoSuchMethod", 404),
+            ("POST", "/api/admin/v1/SecurityService/ListStepUpPolicies", 404),
+            ("POST", "/api/admin/v1/SecurityService/SetStepUpPolicy", 404),
+            ("POST", "/api/admin/v1/SecurityService/VerifyStepUp", 404),
             ("GET", prefix + "StartLogin", 405),
         ):
-            with self.subTest(method=method, status=status):
+            with self.subTest(route=route, method=method, status=status):
                 response, error = self.request(method, route, headers={"X-Request-Id": supplied})
                 self.assertEqual(response.status, status)
                 self.assertEqual(error, {"code": 40401, "msg": "not_found"})
@@ -643,9 +641,11 @@ class AdminApiTest(AdminApiCase):
         )
         self.assertEqual(response.status, 200, assigned)
 
-    def test_should_change_permissions_without_step_up_and_reject_reactivation(self):
+    def test_should_change_permissions_after_login(self):
         self.start_server(SENSITIVE_CONFIRMATION="false")
-        _, cookies = self.login("admin-code")
+        session, cookies = self.login("admin-code")
+        retired = "security:policy:manage"
+        self.assertNotIn(retired, session["permissions"])
         headers = {
             "Cookie": f"wb_session={cookies['wb_session']}",
             "X-CSRF-Token": cookies["XSRF-TOKEN"],
@@ -654,24 +654,10 @@ class AdminApiTest(AdminApiCase):
         operation = {"roleId": "viewer", "permissions": ["user:read", "role:read"], "expectedRevision": "1"}
         write = "/api/admin/v1/IamService/SetRolePermissions"
 
-        security = "/api/admin/v1/SecurityService/"
-        response, policy_data = self.request("POST", security + "ListStepUpPolicies", {}, headers)
-        self.assertEqual(response.status, 200, policy_data)
-        policies = {item["operation"]: item for item in policy_data["data"]["items"]}
-        self.assertFalse(any(item["required"] for item in policies.values()))
-        policy = {"operation": "SET_ROLE_PERMISSIONS", "ttlSeconds": 45,
-                  "expectedRevision": policies["SET_ROLE_PERMISSIONS"]["revision"]}
-        response, invalid = self.request("POST", security + "SetStepUpPolicy", policy, headers)
-        self.assertEqual(response.status, 400, invalid)
-        response, invalid = self.request("POST", security + "SetStepUpPolicy", {**policy, "required": True}, headers)
-        self.assertEqual(response.status, 400, invalid)
-        response, saved = self.request("POST", security + "SetStepUpPolicy", {**policy, "required": False}, headers)
-        self.assertEqual(response.status, 200, saved)
-        self.assertFalse(saved["data"]["required"])
-        response, rejected = self.request("POST", security + "VerifyStepUp", {
-            "code": "000000", "setRolePermissions": operation,
-        }, headers)
-        self.assertEqual(response.status, 400, rejected)
+        response, rejected = self.request("POST", write, {**operation, "permissions": [retired]}, headers)
+        self.assertEqual((response.status, rejected["code"]), (400, 40001))
+        self.assertEqual(rejected["data"]["fields"], [{"field": "permissions", "reason": "unknown_permission"}])
+        # Rejecting a stale client must leave the revision available for a valid write.
         response, applied = self.request("POST", write, operation, headers)
         self.assertEqual(response.status, 200, applied)
         self.assertEqual(set(applied["data"]["permissions"]), {"user:read", "role:read"})
@@ -686,14 +672,13 @@ class AdminApiTest(AdminApiCase):
                     "X-CSRF-Token": cookies["XSRF-TOKEN"],
                     "Origin": "https://admin.example.test"}
 
-        path = "/api/admin/v1/SecurityService/SetStepUpPolicy"
-        policy = {"operation": "ASSIGN_ROLE", "ttlSeconds": 45, "expectedRevision": "1",
-                  "required": False}
+        path = "/api/admin/v1/AccessService/SaveDepartment"
+        department = {"name": "Audit fixture"}
         supplied = "client-request-marker"
-        response, _ = self.request("POST", path, policy, {**headers(admin), "X-Request-Id": supplied})
+        response, _ = self.request("POST", path, department, {**headers(admin), "X-Request-Id": supplied})
         self.assertEqual(response.status, 200)
         succeeded = response.getheader("X-Request-Id")
-        response, _ = self.request("POST", path, policy, headers(reviewer))
+        response, _ = self.request("POST", path, department, headers(reviewer))
         self.assertEqual(response.status, 403)
         rejected = response.getheader("X-Request-Id")
         self.assertTrue(succeeded)
@@ -710,7 +695,7 @@ class AdminApiTest(AdminApiCase):
             self.assertEqual(len(events), 1)
             event = events[0]
             self.assertEqual(event["requestId"], request_id)
-            self.assertEqual(event["method"], "AUDIT_METHOD_SET_STEP_UP_POLICY")
+            self.assertEqual(event["method"], "AUDIT_METHOD_SAVE_DEPARTMENT")
             self.assertEqual(event["actorUserId"], actor)
             self.assertEqual(event["outcome"], outcome)
             self.assertTrue(event["occurredAt"])
@@ -722,7 +707,7 @@ class AdminApiTest(AdminApiCase):
         response, found = self.request("POST", listing, {"requestId": malformed_id}, headers(admin))
         self.assertEqual(found["data"]["items"][0]["actorUserId"], "admin")
 
-        response, denied = self.request("POST", path, policy,
+        response, denied = self.request("POST", path, department,
             {**headers(admin), "X-CSRF-Token": "incorrect-fixture-csrf"})
         self.assertEqual(response.status, 401, denied)
         unbound_id = response.getheader("X-Request-Id")

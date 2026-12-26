@@ -149,7 +149,6 @@ export interface VerifyTotpReplacementIdentityResponse {
 
 export interface BeginTotpReplacementRequest {
   challenge: string;
-  code: string;
 }
 
 export interface BeginTotpReplacementResponse {
@@ -160,7 +159,6 @@ export interface BeginTotpReplacementResponse {
 
 export interface ConfirmTotpReplacementRequest {
   ticket: string;
-  code: string;
 }
 
 export interface ConfirmTotpReplacementResponse {

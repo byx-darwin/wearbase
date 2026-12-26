@@ -10,7 +10,7 @@ import { AuthFlowProvider } from "./auth/flow";
 import { RateLimitProvider } from "./auth/ratelimit";
 import { SessionProvider } from "./auth/session";
 import { server } from "./mocks/server";
-import { ADMIN_MENU_PATHS } from "./generated";
+import { ADMIN_ENDPOINTS, ADMIN_MENU_PATHS } from "./generated";
 
 function LocationProbe() {
   const { pathname, search, hash } = useLocation();
@@ -702,4 +702,10 @@ describe("系统监控入口", () => {
     expect(saves).toEqual([expect.objectContaining({expectedRevision:0,confirmationId:"preview-handle",
       rule:expect.objectContaining({name:"延迟告警",kind:"http",audience:"all",threshold:25,enabled:false})})]);
   });
+});
+
+it("removes the old verification page even for a session carrying retired permissions", async () => {
+  renderAdmin("/admin/security/step-up", ["security:policy:manage"]);
+  expect(await screen.findByRole("heading", { name: "找不到此页面" })).toBeVisible();
+  expect(ADMIN_ENDPOINTS.some(rpc => rpc.startsWith("SecurityService/"))).toBe(false);
 });

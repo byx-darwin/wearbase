@@ -9,8 +9,6 @@ syntax = "proto3";
 
 package wearbase.admin.v1;
 
-import "wearbase/admin/v1/integrations.proto";
-
 service IamService {
   rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
   rpc ListRoles(ListRolesRequest) returns (ListRolesResponse);
@@ -22,74 +20,6 @@ service IamService {
       returns (SetRolePermissionsResponse);
   rpc UpdateUser(UpdateUserRequest) returns (UserItem);
   rpc AssignRole(AssignRoleRequest) returns (AssignRoleResponse);
-}
-
-service SecurityService {
-  // Retired. Returns step_up_disabled. Policies can no longer be enabled.
-  rpc VerifyStepUp(VerifyStepUpRequest) returns (VerifyStepUpResponse);
-  rpc ListStepUpPolicies(ListStepUpPoliciesRequest) returns (ListStepUpPoliciesResponse);
-  rpc SetStepUpPolicy(SetStepUpPolicyRequest) returns (StepUpPolicyItem);
-}
-
-enum StepUpOperation {
-  STEP_UP_OPERATION_UNSPECIFIED = 0;
-  ASSIGN_ROLE = 1;
-  SET_ROLE_PERMISSIONS = 2;
-  SET_OSS_CONFIG = 3;
-  SET_COS_CONFIG = 4;
-  SET_AWS_SMS_CONFIG = 5;
-  SET_AMAZON_SES_CONFIG = 6;
-  SET_ALIYUN_SMS_CONFIG = 7;
-  SET_TENCENT_SMS_CONFIG = 8;
-  SET_SMTP_CONFIG = 9;
-}
-
-message ListStepUpPoliciesRequest {}
-
-message ListStepUpPoliciesResponse {
-  repeated StepUpPolicyItem items = 1;
-}
-
-message StepUpPolicyItem {
-  StepUpOperation operation = 1;
-  bool required = 2;
-  int32 ttl_seconds = 3;
-  int64 revision = 4;
-}
-
-message SetStepUpPolicyRequest {
-  StepUpOperation operation = 1;
-  // Presence is required to distinguish disabling from an omitted field.
-  optional bool required = 2;
-  int32 ttl_seconds = 3;
-  int64 expected_revision = 4;
-}
-
-message RoleAssignmentOperation {
-  string user_id = 1;
-  string role_id = 2;
-  int64 expected_revision = 3;
-}
-
-message RolePermissionsOperation {
-  string role_id = 1;
-  repeated string permissions = 2;
-  int64 expected_revision = 3;
-  optional RoleGrantScope grant_scope = 4;
-  optional RoleRpcScope rpc_scope = 5;
-}
-
-message VerifyStepUpRequest {
-  string code = 1;
-  // Supply exactly one operation.
-  optional RoleAssignmentOperation assign_role = 2;
-  optional RolePermissionsOperation set_role_permissions = 3;
-  optional IntegrationConfigChange integration_config = 4;
-}
-
-message VerifyStepUpResponse {
-  string step_up_token = 1;
-  string expires_at = 2;
 }
 
 message UserItem {
@@ -221,7 +151,8 @@ message SetRolePermissionsRequest {
   int64 expected_revision = 3;
   // Optional confirmation token when the change requires confirmation.
   optional string confirmation_token = 4;
-  optional string step_up_token = 5;
+  reserved 5;
+  reserved "step_up_token";
   // Omit to preserve the existing delegation policy.
   optional RoleGrantScope grant_scope = 6;
   optional RoleRpcScope rpc_scope = 7;
@@ -241,8 +172,8 @@ message AssignRoleRequest {
   int64 expected_revision = 3;
   // Optional confirmation token when the change requires confirmation.
   optional string confirmation_token = 4;
-  // One-time authorization for this exact operation and session.
-  optional string step_up_token = 5;
+  reserved 5;
+  reserved "step_up_token";
 }
 
 message AssignRoleResponse {
@@ -306,14 +237,15 @@ message ReviewIncidentRequest {
   // Explicit "approve" or "reject", never default a missing decision.
   string decision = 4;
   optional string review_note = 5;
-  // Legacy field. Decisions are authorized by the admin session.
-  string code = 6;
+  reserved 6;
+  reserved "code";
 }
 
 enum AuditMethod {
   AUDIT_METHOD_UNSPECIFIED = 0;
   AUDIT_METHOD_ASSIGN_ROLE = 1;
   AUDIT_METHOD_SET_ROLE_PERMISSIONS = 2;
+  // Read-only historical events. No corresponding write RPC remains.
   AUDIT_METHOD_SET_STEP_UP_POLICY = 3;
   AUDIT_METHOD_SET_STORAGE_CONFIG = 4;
   AUDIT_METHOD_SET_NOTIFICATION_CONFIG = 5;

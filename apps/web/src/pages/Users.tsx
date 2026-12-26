@@ -267,7 +267,6 @@ export function Users() {
       roleId: assignState.roleId,
       expectedRevision: assignState.user.revision,
       confirmationToken: undefined,
-      stepUpToken: undefined,
     };
     setBusy(true);
     setAssignError(null);

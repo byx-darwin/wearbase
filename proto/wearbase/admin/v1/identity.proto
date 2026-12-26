@@ -330,8 +330,8 @@ message VerifyTotpReplacementIdentityResponse {
 
 message BeginTotpReplacementRequest {
   string challenge = 1;
-  // Legacy field. Omit on write. Only login consumes an authenticator code.
-  string code = 2;
+  reserved 2;
+  reserved "code";
 }
 
 message BeginTotpReplacementResponse {
@@ -343,8 +343,8 @@ message BeginTotpReplacementResponse {
 
 message ConfirmTotpReplacementRequest {
   string ticket = 1;
-  // Legacy field. Omit on write. Only login consumes an authenticator code.
-  string code = 2;
+  reserved 2;
+  reserved "code";
 }
 
 message ConfirmTotpReplacementResponse {}

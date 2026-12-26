@@ -6,8 +6,7 @@ use crate::{
     modules::{
         audit::handler::list_audit_events,
         iam::handler::{
-            assign_role, list_permissions, list_roles, list_step_up_policies, list_users,
-            set_role_permissions, set_step_up_policy, verify_step_up,
+            assign_role, list_permissions, list_roles, list_users, set_role_permissions,
         },
         identity::handler::{
             apply, begin_totp_binding, complete_enterprise_login, get_application, get_session,
@@ -60,15 +59,6 @@ pub fn register(routes: &mut Router) {
     routes.post("/admin/v1/AuthService/VerifyTotp", verify_totp);
     routes.post("/admin/v1/AuthService/Logout", logout);
     register_iam(routes);
-    routes.post("/admin/v1/SecurityService/VerifyStepUp", verify_step_up);
-    routes.post(
-        "/admin/v1/SecurityService/ListStepUpPolicies",
-        list_step_up_policies,
-    );
-    routes.post(
-        "/admin/v1/SecurityService/SetStepUpPolicy",
-        set_step_up_policy,
-    );
     register_audit(routes);
     routes.post(
         "/admin/v1/RateLimitService/ListRules",

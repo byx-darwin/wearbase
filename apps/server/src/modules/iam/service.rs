@@ -6,7 +6,7 @@ use crate::{
     domain::{ApiError, BusinessCode, FieldError, Permission},
     modules::{
         audit::domain::AuditWrite,
-        iam::step_up::{RoleAssignment, RolePermissionsChange},
+        iam::role_change::{RoleAssignment, RolePermissionsChange},
         quota::domain::ENDPOINTS,
     },
     proto::admin::v1,

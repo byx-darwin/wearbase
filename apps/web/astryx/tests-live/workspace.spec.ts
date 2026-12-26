@@ -55,6 +55,8 @@ test(`approve, edit and disable a new applicant at ${width}px`, async ({ page })
     if (new URL(request.url()).pathname.startsWith('/api/mock/')) demoRequests.push(request.url());
   });
   await login(page.request, 'admin-code');
+  await page.goto('/admin/security/step-up');
+  await expect(page.getByRole('heading', { name: '找不到此页面' })).toBeVisible();
   await page.goto('/admin/departments');
   await page.getByRole('button', { name: '新增部门' }).click();
   await page.getByRole('textbox', { name: '部门名称' }).fill('联调部门');

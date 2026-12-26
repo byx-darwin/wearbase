@@ -66,7 +66,6 @@ impl SqlStore {
             .await
             .map_err(unavailable)?;
             if next.status == "DISABLED" {
-                Self::revoke_totp_grants(user_id).await?;
                 db::query!("DELETE FROM admin_sessions WHERE user_id = {user_id}")
                     .delete()
                     .await

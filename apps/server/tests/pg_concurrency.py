@@ -50,6 +50,7 @@ import json
 import os
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
@@ -87,7 +88,6 @@ ADMIN_PERMISSIONS = [
     "department:manage",
     "user:role:assign",
     "role:permission:write",
-    "security:policy:manage",
     "audit:read",
     "rate-limit:manage",
     "storage:configure",
@@ -439,7 +439,7 @@ def migrate(database, binary=BINARY):
     database.verify_target()
 
 
-def seed(database, *, protect_role_permissions=False):
+def seed(database):
     database.verify_target()
     run_psql(
         database.dsn,
@@ -450,8 +450,6 @@ def seed(database, *, protect_role_permissions=False):
                  admin_endpoint_limits, admin_default_limit, admin_personal_limits, admin_menu_rules, admin_integration_configs,
                  admin_sms_scene_challenges, admin_sms_scenes, admin_notification_templates, admin_integration_results, admin_storage_locations, admin_storage_buckets;
         UPDATE admin_storage_catalog SET revision = 0;
-        UPDATE admin_step_up_policies SET revision = 1, ttl_seconds = 120,
-            required = operation = 'ASSIGN_ROLE' OR %s;
         INSERT INTO roles (id, name, revision) VALUES
             ('viewer', 'Viewer', 1), ('admin', 'Admin', 1);
         INSERT INTO permissions (code, name) VALUES
@@ -459,7 +457,7 @@ def seed(database, *, protect_role_permissions=False):
             ('permission:read', '查看权限'), ('access:review', '审批申请'),
             ('department:manage', '管理部门'),
             ('user:role:assign', '分配角色'), ('role:permission:write', '配置角色权限'),
-            ('security:policy:manage', '管理二次验证策略'), ('audit:read', '读取审计记录'),
+            ('audit:read', '读取审计记录'),
             ('rate-limit:manage', '管理限流规则'), ('storage:configure', '配置测试对象存储'),
             ('storage:test', '执行对象存储测试'), ('storage:read', '查看对象存储测试结果'),
             ('notification:configure', '配置通知沙箱'), ('notification:template', '管理通知模板'),
@@ -483,7 +481,7 @@ def seed(database, *, protect_role_permissions=False):
             (token, public_id, user_id, permissions, csrf_token, expires_at)
             VALUES ('%s', 'pub-admin', 'admin', '%s', '%s', 4102444800);
         """
-        % ("TRUE" if protect_role_permissions else "FALSE", ADMIN_TOKEN, ",".join(ADMIN_PERMISSIONS), ADMIN_CSRF),
+        % (ADMIN_TOKEN, ",".join(ADMIN_PERMISSIONS), ADMIN_CSRF),
     )
 
 
@@ -649,20 +647,9 @@ def assign_role_request(assignment, headers=None, *, pb=False):
         return http_request("POST", "/api/admin/v1/IamService/AssignRole", assignment, headers)
     fields = [tag_bytes(1, assignment["userId"].encode()), tag_bytes(2, assignment["roleId"].encode()),
               tag_varint(3, int(assignment["expectedRevision"]))]
-    for field, key in ((4, "confirmationToken"), (5, "stepUpToken")):
-        if assignment.get(key):
-            fields.append(tag_bytes(field, assignment[key].encode()))
+    if assignment.get("confirmationToken"):
+        fields.append(tag_bytes(4, assignment["confirmationToken"].encode()))
     return pb_request("/pb/admin/v1/IamService/AssignRole", message(fields), headers)
-
-
-def verify_step_up_request(operation, code, headers=None, *, pb=False):
-    if not pb:
-        return http_request("POST", "/api/admin/v1/SecurityService/VerifyStepUp",
-                            {"assignRole": operation, "code": code}, headers)
-    target = message([tag_bytes(1, operation["userId"].encode()), tag_bytes(2, operation["roleId"].encode()),
-                      tag_varint(3, int(operation["expectedRevision"]))])
-    return pb_request("/pb/admin/v1/SecurityService/VerifyStepUp",
-                      message([tag_bytes(1, code.encode()), tag_bytes(2, target)]), headers)
 
 
 def pb_managed_storage_draft(draft, provider, connection_field):
@@ -941,6 +928,27 @@ class PgUpgradeTest(unittest.TestCase):
         self.assertEqual(len(before.splitlines()), 2)
         applied = "SELECT count(*) FROM migrations;"
         initial_count = int(fetch(database.dsn, applied))
+        has_legacy_policy = fetch(database.dsn, """
+            SELECT to_regclass('admin_step_up_policies') IS NOT NULL AND
+                EXISTS(SELECT FROM information_schema.columns WHERE table_name='roles' AND column_name='allowed_rpcs');
+        """) == "t"
+        if has_legacy_policy:
+            run_psql(database.dsn, """
+                INSERT INTO roles (id, name, revision, allowed_rpcs) VALUES
+                  ('old', 'Old', 2, '["SecurityService/ListStepUpPolicies","IamService/ListRoles"]'),
+                  ('restricted', 'Restricted', 5, '["SecurityService/VerifyStepUp"]');
+                INSERT INTO role_permissions (role_id, permission_code) VALUES
+                  ('old', 'security:policy:manage'), ('old', 'role:read');
+                INSERT INTO admin_endpoint_limits (endpoint, revision) VALUES
+                  ('SecurityService/SetStepUpPolicy', 1), ('IamService/ListRoles', 1);
+                INSERT INTO admin_menu_rules (path, revision) VALUES
+                  ('/admin/security/step-up', 1), ('/admin/users', 2);
+                INSERT INTO admin_audit_events (request_id, actor_user_id, method, occurred_at, outcome, business_code)
+                  VALUES ('history', 'upgrade-user', 'AUDIT_METHOD_SET_STEP_UP_POLICY', 1, 'AUDIT_OUTCOME_SUCCEEDED', 200);
+                INSERT INTO admin_confirmations (token, session, method, target, change, revision, expires_at)
+                  VALUES ('legacy', 'session', 'step_up.assign', 'old', 'change', 1, 1),
+                         ('keep', 'session', 'IamService/AssignRole', 'old', 'change', 1, 1);
+            """)
         # An older PR base may predate incident capture altogether.
         legacy_incidents = fetch(database.dsn, """
             SELECT to_regclass('wearbase_incidents') IS NOT NULL;
@@ -953,6 +961,17 @@ class PgUpgradeTest(unittest.TestCase):
                        (repeat('b',32),'server.down','private','legacy',1,6,6,'prepared',1,false);
             """)
         migrate(database)
+        if has_legacy_policy:
+            self.assertEqual(fetch(database.dsn, """
+                SELECT to_regclass('admin_step_up_policies') IS NULL;
+                SELECT id,revision,allowed_rpcs FROM roles WHERE id IN ('old','restricted') ORDER BY id;
+                SELECT permission_code FROM role_permissions WHERE role_id='old';
+                SELECT endpoint FROM admin_endpoint_limits;
+                SELECT path FROM admin_menu_rules WHERE path IN ('/admin/security/step-up', '/admin/users');
+                SELECT token FROM admin_confirmations;
+                SELECT method FROM admin_audit_events WHERE request_id='history';
+            """).splitlines(), ['t', 'old|3|["IamService/ListRoles"]', 'restricted|6|[]', 'role:read',
+                                'IamService/ListRoles', '/admin/users', 'keep', 'AUDIT_METHOD_SET_STEP_UP_POLICY'])
         if legacy_incidents:
             self.assertEqual(fetch(database.dsn, """
                 SELECT id, revision, status, occurrences, failures, queued_at<=now(), retry_at<=now()
@@ -999,14 +1018,9 @@ class PgBootstrapTest(unittest.TestCase):
         )
 
     def test_should_bootstrap_one_wecom_admin_without_creating_a_login(self):
-        self.assertEqual(fetch(self.database.dsn,
-            "SELECT operation || ':' || required || ':' || ttl_seconds "
-            "FROM admin_step_up_policies ORDER BY operation;"),
-            "ASSIGN_ROLE:true:120\nSET_ALIYUN_SMS_CONFIG:true:120\nSET_AMAZON_SES_CONFIG:true:120\n"
-            "SET_AWS_SMS_CONFIG:true:120\n"
-            "SET_COS_CONFIG:true:120\nSET_OSS_CONFIG:true:120\nSET_ROLE_PERMISSIONS:true:120\n"
-            "SET_SMTP_CONFIG:true:120\nSET_TENCENT_SMS_CONFIG:true:120")
-        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "8")
+        self.assertEqual(fetch(self.database.dsn, "SELECT to_regclass('admin_step_up_policies') IS NULL;"), "t")
+        self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM permissions WHERE code='security:policy:manage';"), "0")
+        self.assertEqual(fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'admin';"), "9")
         self.assertEqual(fetch(self.database.dsn, """
             SELECT role_id || ':' || count(*) FROM role_permissions
             WHERE permission_code LIKE 'observability:%' GROUP BY role_id;
@@ -1635,8 +1649,6 @@ class PgAcceptanceTest(unittest.TestCase):
                 self.assertEqual(fetch(self.database.dsn, "SELECT (sms_target_ciphertext IS NULL)" + where), "t")
 
     def test_should_persist_console_managed_storage_across_restart(self):
-        run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true "
-                 "WHERE operation IN ('SET_OSS_CONFIG', 'SET_COS_CONFIG');")
         overrides = {
             "APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode("ascii"),
             "WEARBASE_INTEGRATION_FIXTURES": "true",
@@ -1760,7 +1772,6 @@ class PgAcceptanceTest(unittest.TestCase):
             self.assertEqual(response.status, expected, raw)
             return response, envelope(raw).get("data")
 
-        run_psql(self.database.dsn, "UPDATE admin_step_up_policies SET required = true WHERE operation = 'SET_OSS_CONFIG';")
         oss = {"provider": "OSS", "credentialRef": "fixture", "expectedRevision": "0"}
         headers, _, _ = self._bind_admin(address)
         response, raw = pb_request("/pb/admin/v1/StorageService/SetProviderConfig", message([
@@ -2412,12 +2423,9 @@ class PgAcceptanceTest(unittest.TestCase):
 
         invalid_csrf = {**headers, "X-CSRF-Token": "different-holder"}
         for pb in (False, True):
-            response, raw = verify_step_up_request(operation, "000000", invalid_csrf, pb=pb)
+            response, raw = assign_role_request(preview, invalid_csrf, pb=pb)
             self.assertEqual(response.status, 401)
             self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40101)
-            response, raw = verify_step_up_request(operation, "unused", headers, pb=pb)
-            self.assertEqual(response.status, 400)
-            self.assertEqual((pb_business(raw) if pb else envelope(raw))["code"], 40001)
         stored_key = preview["confirmationToken"]
         mismatch = {**preview, "roleId": "viewer"}
         response, raw = assign_role_request(mismatch, headers)
@@ -2444,29 +2452,8 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(self._confirmation_count(preview["confirmationToken"]), 1)
         self.assertEqual(self._assigned_roles(), "viewer")
 
-    def test_should_ignore_legacy_step_up_and_protect_the_exact_role_permission_change(self):
-        seed(self.database, protect_role_permissions=True)
+    def test_should_protect_the_exact_role_permission_change(self):
         headers, _, _ = self._bind_admin()
-        route = "/api/admin/v1/SecurityService/"
-        response, raw = http_request("POST", route + "ListStepUpPolicies", {}, headers)
-        self.assertEqual(response.status, 200)
-        self.assertFalse(any(policy["required"] for policy in envelope(raw)["data"]["items"]))
-
-        policy_write = "/pb/admin/v1/SecurityService/SetStepUpPolicy"
-        policy = message([tag_varint(1, 2), tag_varint(2, 1), tag_varint(3, 45), tag_varint(4, 1)])
-        response, raw = pb_request(policy_write, policy, headers)
-        self.assertEqual(response.status, 400)
-        policy = message([tag_varint(1, 2), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)])
-        response, raw = pb_request(policy_write, policy, headers)
-        self.assertEqual(response.status, 200, raw)
-        self.assertEqual(first_varint(parse(raw), 4), 2)
-        response, raw = pb_request(policy_write, policy, headers)
-        self.assertEqual(response.status, 409)
-        self.assertEqual(pb_business(raw)["code"], 40902)
-        self.assertEqual(fetch(self.database.dsn,
-            "SELECT required || ':' || ttl_seconds || ':' || revision "
-            "FROM admin_step_up_policies WHERE operation = 'SET_ROLE_PERMISSIONS';"), "false:45:2")
-
         mutation = "/api/admin/v1/IamService/SetRolePermissions"
         change = {"roleId": "viewer", "permissions": ["role:read", "user:read"], "expectedRevision": "1"}
         response, raw = http_request("POST", mutation, change, headers)
@@ -2488,25 +2475,11 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(envelope(raw)["code"], 40902)
         self.assertEqual(self._role_state(), "2:role:read,user:read")
 
-        disabled = {"operation": "SET_ROLE_PERMISSIONS", "required": False,
-                    "ttlSeconds": 45, "expectedRevision": "2"}
-        response, raw = http_request("POST", route + "SetStepUpPolicy", disabled, headers)
-        self.assertEqual(response.status, 200)
-        self.assertFalse(envelope(raw)["data"]["required"])
-        response, raw = pb_request("/pb/admin/v1/SecurityService/ListStepUpPolicies", b"", headers)
-        self.assertEqual(response.status, 200)
-        items = [parse(item) for item in str_fields(parse(raw), 1)]
-        self.assertTrue(all(first_varint(item, 2, 0) == 0 for item in items))
-        self.assertEqual(first_varint(items[1], 3), 45)
-        self.assertEqual(first_varint(items[1], 4), 3)
-
     def test_should_correlate_audit_across_transports_and_prune_expired_rows(self):
-        policy_path = "/api/admin/v1/SecurityService/SetStepUpPolicy"
         audit_path = "/api/admin/v1/AuditService/ListEvents"
         pb_audit_path = "/pb/admin/v1/AuditService/ListEvents"
-        policy = {"operation": "ASSIGN_ROLE", "required": False,
-                  "ttlSeconds": 45, "expectedRevision": "1"}
-        response, raw = http_request("POST", policy_path, policy, {"X-Request-Id": "client-label"})
+        response, raw = http_request("POST", "/api/admin/v1/AccessService/SaveDepartment",
+                                     {"name": "Audit success"}, {"X-Request-Id": "client-label"})
         self.assertEqual(response.status, 200, raw)
         successful_id = response.getheader("x-request-id")
         self.assertNotEqual(successful_id, "client-label")
@@ -2518,8 +2491,8 @@ class PgAcceptanceTest(unittest.TestCase):
             "('sess-audit-viewer', 'public-audit-viewer', 'uA', 'user:read', 'csrf-audit-viewer', 4102444800);")
         viewer_headers = {"Cookie": "wb_session=sess-audit-viewer", "X-CSRF-Token": "csrf-audit-viewer"}
         submitted_id = "client-pb-label"
-        response, raw = pb_request("/pb/admin/v1/SecurityService/SetStepUpPolicy",
-            message([tag_varint(1, 1), tag_varint(2, 0), tag_varint(3, 45), tag_varint(4, 1)]),
+        response, raw = pb_request("/pb/admin/v1/AccessService/SaveDepartment",
+            tag_bytes(2, b"Audit denied"),
             {**viewer_headers, "X-Request-Id": submitted_id})
         self.assertEqual(response.status, 403, raw)
         denied_id = response.getheader("x-request-id")
@@ -2531,9 +2504,9 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.status, 200, raw)
         item = parse(str_fields(parse(raw), 1)[0])
         self.assertEqual((first_str(item, 2), first_str(item, 3)), (successful_id, "admin"))
-        self.assertEqual((first_varint(item, 4), first_varint(item, 6), first_varint(item, 7)), (3, 1, 200))
+        self.assertEqual((first_varint(item, 4), first_varint(item, 6), first_varint(item, 7)), (7, 1, 200))
         response, raw = http_request("POST", audit_path, {
-            "requestId": denied_id, "actorUserId": "uA", "method": "AUDIT_METHOD_SET_STEP_UP_POLICY",
+            "requestId": denied_id, "actorUserId": "uA", "method": "AUDIT_METHOD_SAVE_DEPARTMENT",
             "outcome": "AUDIT_OUTCOME_REJECTED",
         })
         self.assertEqual(response.status, 200, raw)
@@ -2634,7 +2607,7 @@ class PgAcceptanceTest(unittest.TestCase):
             "SELECT request_id FROM admin_audit_events WHERE request_id IN ('older-audit','retained-audit');"),
             "retained-audit")
 
-    def test_should_roll_back_policy_when_success_cannot_be_audited(self):
+    def test_should_roll_back_department_when_success_cannot_be_audited(self):
         self.database.verify_target()
         run_psql(self.database.dsn, """
             CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2644,14 +2617,11 @@ class PgAcceptanceTest(unittest.TestCase):
             FOR EACH ROW EXECUTE FUNCTION fail_audit_insert();
         """)
         try:
-            policy = {"operation": "ASSIGN_ROLE", "required": False,
-                      "ttlSeconds": 45, "expectedRevision": "1"}
-            response, raw = http_request("POST", "/api/admin/v1/SecurityService/SetStepUpPolicy", policy)
+            response, raw = http_request("POST", "/api/admin/v1/AccessService/SaveDepartment",
+                                         {"name": "Audit rollback"})
             self.assertEqual(response.status, 503, raw)
             self.assertEqual(envelope(raw)["code"], 50301)
-            self.assertEqual(fetch(self.database.dsn,
-                "SELECT required || ':' || ttl_seconds || ':' || revision "
-                "FROM admin_step_up_policies WHERE operation = 'ASSIGN_ROLE';"), "true:120:1")
+            self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_departments;"), "0")
             self.assertEqual(fetch(self.database.dsn, "SELECT count(*) FROM admin_audit_events;"), "0")
         finally:
             self.database.verify_target()
@@ -2840,6 +2810,22 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertNotIn("data", conflict)
         self.assertEqual(self._role_state(), "2:user:read")
 
+    def _hold_role_change(self, mutation):
+        # Wait for PostgreSQL to acquire the lock. Starting psql (especially
+        # through docker exec) can take longer than a fixed client-side sleep.
+        holder = psql_popen(
+            self.database.dsn,
+            f"BEGIN; SELECT 'locked' FROM pg_advisory_xact_lock({ADVISORY_KEY});\n"
+            f"{mutation}\nSELECT pg_sleep(2); COMMIT;",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(holder.wait, 10)
+        self.assertTrue(select.select([holder.stdout], [], [], 10)[0], "role lock timed out")
+        self.assertEqual(holder.stdout.readline().strip(), "locked")
+        self.assertIsNone(holder.poll(), "role lock already released")
+        return holder
+
     def test_should_reject_write_when_revocation_commits_while_blocked(self):
         # A first preview creates a live confirmation token.
         response, raw = set_role_permissions()
@@ -2849,19 +2835,13 @@ class PgAcceptanceTest(unittest.TestCase):
         # Connection 2 takes the shared advisory lock, revokes the operator's
         # write permission, holds the lock briefly, then commits. The HTTP write
         # resolves the stale principal but blocks in authorize() on this lock.
-        revoke = psql_popen(
-            self.database.dsn,
-            f"BEGIN; SELECT pg_advisory_xact_lock({ADVISORY_KEY}); "
+        revoke = self._hold_role_change(
             "DELETE FROM role_permissions WHERE role_id = 'admin' AND "
-            "permission_code = 'role:permission:write'; "
-            "SELECT pg_sleep(2); COMMIT;",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            "permission_code = 'role:permission:write';"
         )
-        self.addCleanup(revoke.wait, 10)
-        time.sleep(0.5)
         response, raw = set_role_permissions(token=token)
         revoke.communicate(timeout=10)
+        self.assertEqual(revoke.returncode, 0)
         self.assertEqual(response.status, 403, raw)
         denied = envelope(raw)
         self.assertEqual(denied["code"], 40302)
@@ -3012,25 +2992,14 @@ class PgAcceptanceTest(unittest.TestCase):
         self.assertEqual(response.status, 409, raw)
         token = envelope(raw)["data"]["confirmationToken"]
 
-        bump = psql_popen(
-            self.database.dsn,
-            f"BEGIN; SELECT pg_advisory_xact_lock({ADVISORY_KEY}); "
-            "UPDATE roles SET revision = 2 WHERE id = 'viewer'; "
-            "SELECT pg_sleep(2); COMMIT;",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        self.addCleanup(bump.wait, 10)
-        time.sleep(0.5)
+        bump = self._hold_role_change("UPDATE roles SET revision = 2 WHERE id = 'viewer';")
         response, raw = set_role_permissions(token=token)
         bump.communicate(timeout=10)
+        self.assertEqual(bump.returncode, 0)
         self.assertEqual(response.status, 409, raw)
         conflict = envelope(raw)
         self.assertEqual(conflict["code"], 40902)
-        self.assertEqual(
-            fetch(self.database.dsn, "SELECT revision FROM roles WHERE id = 'viewer';"),
-            "2",
-        )
+        self.assertEqual(self._role_state(), "2:user:read")
         self.assertEqual(
             self._confirmation_count(token),
             1,

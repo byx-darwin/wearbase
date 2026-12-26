@@ -1,7 +1,5 @@
 //! Store dispatch and memory transactions for authenticator replacement.
 
-use std::collections::HashSet;
-
 use time::OffsetDateTime;
 
 use super::{SessionRecord, Store, sessions::check_memory_session};
@@ -9,7 +7,6 @@ use crate::{
     domain::ApiError,
     modules::{
         audit::domain::AuditWrite,
-        iam::confirmation::credential_digest,
         identity::replacement::{ReplacementTicket, check_challenge, expired},
     },
     proto::admin::v1,
@@ -54,14 +51,7 @@ impl Store {
                 check_memory_session(&state, session, now)?;
                 let binding = state.totp.get(&session.user_id).ok_or_else(expired)?;
                 let replacement = ticket.verify(binding, now)?;
-                let keys = state
-                    .sessions
-                    .values()
-                    .filter(|record| record.user_id == session.user_id)
-                    .map(|record| credential_digest(&record.token))
-                    .collect::<Result<HashSet<_>, _>>()?;
                 state.totp.insert(session.user_id.clone(), replacement);
-                state.confirmations.revoke_step_up(&keys);
                 if let Some(event) = event {
                     state.audit.append(event);
                 }

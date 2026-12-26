@@ -29,7 +29,7 @@ export const methodLabels: Record<AuditMethod, string> = {
   AUDIT_METHOD_LIST_SLOW_OPERATIONS: "检索慢操作样本",
   AUDIT_METHOD_ASSIGN_ROLE: "分配用户角色",
   AUDIT_METHOD_SET_ROLE_PERMISSIONS: "修改角色权限",
-  AUDIT_METHOD_SET_STEP_UP_POLICY: "保存二次验证策略",
+  AUDIT_METHOD_SET_STEP_UP_POLICY: "保存二次验证策略（历史）",
   AUDIT_METHOD_SET_STORAGE_CONFIG: "保存对象存储配置",
   AUDIT_METHOD_SAVE_SMS_SCENE: "保存短信验证码场景",
   AUDIT_METHOD_SET_NOTIFICATION_CONFIG: "保存通知渠道配置",

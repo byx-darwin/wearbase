@@ -68,9 +68,6 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     Endpoint("RateLimitService/ListRules"),
     Endpoint("RateLimitService/SetDefaultRule"),
     Endpoint("RateLimitService/SetRule"),
-    Endpoint("SecurityService/ListStepUpPolicies"),
-    Endpoint("SecurityService/SetStepUpPolicy"),
-    Endpoint("SecurityService/VerifyStepUp"),
     Endpoint("StorageService/GetProviderConfig"),
     Endpoint("StorageService/ListProviders"),
     Endpoint("StorageService/GetResult"),
@@ -114,7 +111,6 @@ impl Endpoint {
                     | "AccessService/GetApplication"
                     | "AccessService/ListDepartments"
                     | "IamService/ListMenuRules"
-                    | "SecurityService/VerifyStepUp"
             )
     }
 

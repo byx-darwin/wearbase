@@ -9,7 +9,7 @@ import { Button } from "../../components/Button";
 import { Field } from "../../components/Field";
 import { ListState } from "../../components/ListState";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
-import type { IntegrationConfig, IntegrationConfigChange, ManagedSmtpConfig, ManagedStorageConfig, StorageCredentials } from "../../generated";
+import type { IntegrationConfig, SetIntegrationConfigRequest, ManagedSmtpConfig, ManagedStorageConfig, StorageCredentials } from "../../generated";
 import { IntegrationError, providerNames } from "./ResultLookup";
 
 const managedRef = "console-managed";
@@ -37,7 +37,7 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
   const [credentials, setCredentials] = useState(emptyCredentials);
   const [smtpDraft, setSmtpDraft] = useState<SmtpDraft>();
   const [smtpCredentials, setSmtpCredentials] = useState(emptySmtpCredentials);
-  const [confirmation, setConfirmation] = useState<IntegrationConfigChange | null>(null);
+  const [confirmation, setConfirmation] = useState<SetIntegrationConfigRequest | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
@@ -107,8 +107,8 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
     }
   }
 
-  async function write(change: IntegrationConfigChange) {
-    const updated = await integrationApi.setConfig(provider, { ...change, stepUpToken: undefined });
+  async function write(change: SetIntegrationConfigRequest) {
+    const updated = await integrationApi.setConfig(provider, change);
     await queryClient.cancelQueries({ queryKey, exact: true });
     queryClient.setQueryData<IntegrationConfig>(queryKey, updated);
     resetDraft();
@@ -133,7 +133,7 @@ export function ProviderConfig({ provider }: { provider: ActiveProvider }) {
       secretAccessKey: credentials.secretAccessKey,
       sessionToken: credentials.sessionToken || undefined,
     } : undefined;
-    const change: IntegrationConfigChange = {
+    const change: SetIntegrationConfigRequest = {
       provider,
       credentialRef: managed ? managedRef : credentialRef,
       expectedRevision: current.revision ?? "0",

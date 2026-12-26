@@ -4,14 +4,6 @@
 
 import type { IntegrationProvider } from "./enums";
 
-export interface IntegrationConfigChange {
-  provider: IntegrationProvider;
-  credentialRef: string;
-  expectedRevision: string;
-  storageConnection: StorageConnectionInput | undefined;
-  smtpConnection: SmtpConnectionInput | undefined;
-}
-
 export interface ManagedStorageConfig {
   region: string;
   bucket: string;
@@ -106,7 +98,6 @@ export interface SetIntegrationConfigRequest {
   provider: IntegrationProvider;
   credentialRef: string;
   expectedRevision: string;
-  stepUpToken: string | undefined;
   storageConnection: StorageConnectionInput | undefined;
   smtpConnection: SmtpConnectionInput | undefined;
 }

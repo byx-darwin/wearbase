@@ -101,12 +101,6 @@ impl AuditedInput for v1::SetRolePermissionsRequest {
     }
 }
 
-impl AuditedInput for v1::SetStepUpPolicyRequest {
-    fn submitted_confirmation(&self) -> bool {
-        false
-    }
-}
-
 impl AuditedInput for v1::SetIntegrationConfigRequest {
     fn submitted_confirmation(&self) -> bool {
         false
@@ -229,24 +223,6 @@ pub(crate) async fn execute<Req: AuditedInput, Output>(
         }
     }
     result
-}
-
-pub(crate) async fn write_step_up_policy(
-    state: &AppState,
-    principal: &Principal,
-    session_token: &str,
-    request: &v1::SetStepUpPolicyRequest,
-    _now: OffsetDateTime,
-    event: Option<&AuditWrite>,
-) -> Result<v1::StepUpPolicyItem, ApiError> {
-    crate::modules::iam::security::set_step_up_policy_with_audit(
-        state,
-        principal,
-        session_token,
-        request,
-        event,
-    )
-    .await
 }
 
 fn timestamp(text: Option<&str>, field: &'static str) -> Result<Option<OffsetDateTime>, ApiError> {

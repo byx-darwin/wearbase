@@ -56,6 +56,7 @@ describe("Audit events", () => {
     await screen.findByText("req-success");
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await screen.findByText("req-denied");
+    expect(screen.getByRole("cell", { name: "保存二次验证策略（历史）" })).toBeVisible();
     expect(screen.getByText("40302")).toBeInTheDocument();
     expect(list).toHaveBeenNthCalledWith(2, expect.objectContaining({ beforeEventId: "5" }));
 

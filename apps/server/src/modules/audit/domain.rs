@@ -8,7 +8,6 @@ use crate::proto::admin::v1::{AuditMethod, AuditOutcome};
 pub(crate) enum SensitiveOperation {
     AssignRole,
     SetRolePermissions,
-    SetStepUpPolicy,
     SetStorageConfig,
     SaveStorageTopology,
     SetNotificationConfig,
@@ -33,7 +32,6 @@ impl SensitiveOperation {
         match method {
             "IamService/AssignRole" => Some(Self::AssignRole),
             "IamService/SetRolePermissions" => Some(Self::SetRolePermissions),
-            "SecurityService/SetStepUpPolicy" => Some(Self::SetStepUpPolicy),
             "StorageService/SetProviderConfig" => Some(Self::SetStorageConfig),
             "StorageService/SaveTopology" => Some(Self::SaveStorageTopology),
             "NotificationService/SetChannelConfig" => Some(Self::SetNotificationConfig),
@@ -59,7 +57,6 @@ impl SensitiveOperation {
         match self {
             Self::AssignRole => AuditMethod::AssignRole,
             Self::SetRolePermissions => AuditMethod::SetRolePermissions,
-            Self::SetStepUpPolicy => AuditMethod::SetStepUpPolicy,
             Self::SetStorageConfig | Self::SaveStorageTopology => AuditMethod::SetStorageConfig,
             Self::SetNotificationConfig => AuditMethod::SetNotificationConfig,
             Self::SaveSmsScene => AuditMethod::SaveSmsScene,

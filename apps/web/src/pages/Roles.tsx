@@ -93,7 +93,6 @@ export function Roles() {
   const queryClient = useQueryClient();
   const sessionId = session?.sessionId ?? "";
   const canWrite = hasPermission(session, "role:permission:write");
-  const canManagePolicies = hasPermission(session, "security:policy:manage");
   const canReadAudit = hasPermission(session, "audit:read");
   const canManageRateLimits = hasPermission(session, "rate-limit:manage");
   const canReadPermissions = hasPermission(session, "permission:read");
@@ -308,7 +307,6 @@ export function Roles() {
       ...(editState.grantScope ? { grantScope: editState.grantScope } : {}),
       ...(editState.rpcScope ? { rpcScope: editState.rpcScope } : {}),
       confirmationToken: undefined,
-      stepUpToken: undefined,
     };
     const current = editState.role.permissions;
     if ([...current, ...request.permissions].some(code =>
@@ -473,7 +471,6 @@ export function Roles() {
                         checked={editState?.permissions ?? selectedRole.permissions}
                         disabled={(code) => !editState || readOnly || busy || checking ||
                           protectedMonitoringGrant(selectedRole.roleId, code) ||
-                          (code === "security:policy:manage" && (!canManagePolicies || selectedRole.roleId === "admin")) ||
                           (code === "audit:read" && (!canReadAudit || selectedRole.roleId === "admin")) ||
                           (code === "rate-limit:manage" && (!canManageRateLimits || selectedRole.roleId === "admin"))}
                         onChange={togglePermission}

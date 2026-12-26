@@ -74,7 +74,6 @@ async fn set_role_permissions(
             permissions,
             expected_revision: revision,
             confirmation_token: preview.map(str::to_owned),
-            step_up_token: None,
             grant_scope: None,
             rpc_scope: None,
         },
@@ -624,11 +623,7 @@ async fn test_should_apply_live_rbac_after_role_revocation() {
     set_role_permissions_without_preview(
         &state,
         "admin",
-        vec![
-            Permission::UserRead,
-            Permission::SecurityPolicyManage,
-            Permission::AuditRead,
-        ],
+        vec![Permission::UserRead, Permission::AuditRead],
         1,
         &auth,
     )
@@ -1051,7 +1046,6 @@ async fn test_should_deny_assign_role_outside_grantable_scope() {
             role_id: "admin".into(),
             expected_revision: 2,
             confirmation_token: None,
-            step_up_token: None,
         },
         now(),
     )
@@ -1068,7 +1062,6 @@ async fn test_should_deny_assign_role_outside_grantable_scope() {
             role_id: "missing-role".into(),
             expected_revision: 2,
             confirmation_token: None,
-            step_up_token: None,
         },
         now(),
     )
@@ -1166,11 +1159,7 @@ async fn test_should_refuse_sensitive_write_with_revoked_permission() {
     set_role_permissions_without_preview(
         &state,
         "admin",
-        vec![
-            Permission::UserRead,
-            Permission::SecurityPolicyManage,
-            Permission::AuditRead,
-        ],
+        vec![Permission::UserRead, Permission::AuditRead],
         1,
         &auth,
     )
@@ -1349,7 +1338,6 @@ async fn test_should_return_recoverable_confirmation_on_invalid_assign_role_toke
             role_id: "reviewer".into(),
             expected_revision: 2,
             confirmation_token: None,
-            step_up_token: None,
         },
         now(),
     )
@@ -1372,7 +1360,6 @@ async fn test_should_return_recoverable_confirmation_on_invalid_assign_role_toke
             role_id: "reviewer".into(),
             expected_revision: 2,
             confirmation_token: Some("invalid-token".to_owned()),
-            step_up_token: None,
         },
         now(),
     )
@@ -1614,11 +1601,7 @@ async fn test_should_refuse_confirmation_preview_after_live_revocation() {
     set_role_permissions_without_preview(
         &state,
         "admin",
-        vec![
-            Permission::UserRead,
-            Permission::SecurityPolicyManage,
-            Permission::AuditRead,
-        ],
+        vec![Permission::UserRead, Permission::AuditRead],
         1,
         &auth,
     )
@@ -1695,7 +1678,7 @@ async fn test_should_revalidate_grantable_scope_in_the_review_preview() {
     assert_eq!(application.status, v1::ApplicationStatus::Pending);
 }
 
-async fn enrolled_assignment_admin() -> (AppState, Arc<FixedClock>, Principal, String, String) {
+async fn enrolled_assignment_admin() -> (AppState, Arc<FixedClock>, Principal, String) {
     let (state, clock) = state_with_config(AppConfig {
         enterprise: Some(EnterpriseProvider::Feishu),
         test_identities: true,
@@ -1719,13 +1702,7 @@ async fn enrolled_assignment_admin() -> (AppState, Arc<FixedClock>, Principal, S
         .expect("bind and sign in");
     let principal = principal_for(&state, &signed_in.credential).await;
     clock.advance(time::Duration::seconds(30));
-    (
-        state,
-        clock,
-        principal,
-        signed_in.credential,
-        binding.secret,
-    )
+    (state, clock, principal, signed_in.credential)
 }
 
 fn assignment_request(role_id: &str) -> v1::AssignRoleRequest {
@@ -1734,36 +1711,13 @@ fn assignment_request(role_id: &str) -> v1::AssignRoleRequest {
         role_id: role_id.to_owned(),
         expected_revision: 1,
         confirmation_token: None,
-        step_up_token: None,
-    }
-}
-
-fn verification_request(
-    assignment: &v1::AssignRoleRequest,
-    code: String,
-) -> v1::VerifyStepUpRequest {
-    v1::VerifyStepUpRequest {
-        code,
-        assign_role: Some(v1::RoleAssignmentOperation {
-            user_id: assignment.user_id.clone(),
-            role_id: assignment.role_id.clone(),
-            expected_revision: assignment.expected_revision,
-        }),
-        set_role_permissions: None,
-        integration_config: None,
     }
 }
 
 #[tokio::test]
 async fn test_should_assign_after_login_without_consuming_another_totp() {
-    let (state, clock, admin, credential, secret) = enrolled_assignment_admin().await;
+    let (state, clock, admin, credential) = enrolled_assignment_admin().await;
     let assignment = assignment_request("viewer");
-    let verify = verification_request(
-        &assignment,
-        TotpVerifier::current_code(&secret, clock.now_utc()).expect("current OTP"),
-    );
-    let disabled = service::security::verify_step_up(&state, &admin, &credential, &verify);
-    assert_code(&disabled, BusinessCode::InvalidField);
     service::iam::assign_role(&state, &admin, &credential, &assignment, clock.now_utc())
         .await
         .expect("login suffices");
@@ -1773,29 +1727,8 @@ async fn test_should_assign_after_login_without_consuming_another_totp() {
 }
 
 #[tokio::test]
-async fn test_should_reject_enabling_step_up_and_report_all_operations_disabled() {
-    let (state, _, admin, credential, _) = enrolled_assignment_admin().await;
-    let policies = service::security::list_step_up_policies(&state, &admin, &credential)
-        .await
-        .unwrap();
-    assert_eq!(policies.items.len(), 9);
-    for item in policies.items {
-        assert!(!item.required);
-        let update = v1::SetStepUpPolicyRequest {
-            operation: item.operation,
-            required: Some(true),
-            ttl_seconds: item.ttl_seconds,
-            expected_revision: item.revision,
-        };
-        let result =
-            service::security::set_step_up_policy(&state, &admin, &credential, &update).await;
-        assert_code(&result, BusinessCode::InvalidField);
-    }
-}
-
-#[tokio::test]
-async fn test_should_require_policy_privilege_even_when_role_verification_is_disabled() {
-    let (state, _, admin, credential, _) = enrolled_assignment_admin().await;
+async fn test_should_prevent_a_role_editor_from_granting_restricted_permissions() {
+    let (state, _, admin, credential) = enrolled_assignment_admin().await;
     let allow_role_edits = v1::SetRolePermissionsRequest {
         role_id: "reviewer".to_owned(),
         permissions: vec!["role:permission:write".to_owned()],
@@ -1808,26 +1741,9 @@ async fn test_should_require_policy_privilege_even_when_role_verification_is_dis
     let (editor_session, _) = seed_session(&state, "admin_reviewer").await;
     let editor = principal_for(&state, &editor_session).await;
 
-    let read = service::security::list_step_up_policies(&state, &editor, &editor_session).await;
-    assert_code(&read, BusinessCode::PermissionDenied);
-    let edit = service::security::set_step_up_policy(
-        &state,
-        &editor,
-        &editor_session,
-        &v1::SetStepUpPolicyRequest {
-            operation: v1::StepUpOperation::AssignRole.into(),
-            required: Some(false),
-            ttl_seconds: 120,
-            expected_revision: 1,
-        },
-    )
-    .await;
-    assert_code(&edit, BusinessCode::PermissionDenied);
     let mut elevation = allow_role_edits;
     elevation.expected_revision = 2;
-    elevation
-        .permissions
-        .push("security:policy:manage".to_owned());
+    elevation.permissions.push("audit:read".to_owned());
     let elevation = service::iam::set_role_permissions(
         &state,
         &editor,
@@ -1846,7 +1762,7 @@ async fn test_should_require_policy_privilege_even_when_role_verification_is_dis
 
 #[tokio::test]
 async fn test_should_recheck_live_privilege_after_login() {
-    let (state, _, admin, credential, _) = enrolled_assignment_admin().await;
+    let (state, _, admin, credential) = enrolled_assignment_admin().await;
     let request = v1::SetRolePermissionsRequest {
         role_id: "viewer".to_owned(),
         permissions: vec!["user:read".to_owned(), "role:read".to_owned()],
@@ -1855,7 +1771,7 @@ async fn test_should_recheck_live_privilege_after_login() {
     };
     let revoke = v1::SetRolePermissionsRequest {
         role_id: "admin".to_owned(),
-        permissions: vec!["security:policy:manage".to_owned(), "audit:read".to_owned()],
+        permissions: vec!["audit:read".to_owned()],
         expected_revision: 1,
         ..v1::SetRolePermissionsRequest::default()
     };
@@ -1906,7 +1822,7 @@ async fn test_should_recheck_live_privilege_after_login() {
 
 #[tokio::test]
 async fn test_should_save_exact_role_delegation_scope_without_step_up() {
-    let (state, _, admin, credential, _) = enrolled_assignment_admin().await;
+    let (state, _, admin, credential) = enrolled_assignment_admin().await;
     let request = v1::SetRolePermissionsRequest {
         role_id: "reviewer".to_owned(),
         permissions: vec!["user:read".to_owned(), "user:role:assign".to_owned()],

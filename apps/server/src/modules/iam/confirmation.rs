@@ -14,10 +14,10 @@ use time::OffsetDateTime;
 
 use crate::domain::{ApiError, BusinessCode};
 
-// Step-up and alert credentials are indexed by digest. A stored key cannot be submitted
+// Alert credentials are indexed by digest. A stored key cannot be submitted
 // as a credential, and an existing confirmation keeps its original format.
 pub(crate) fn confirmation_key<'a>(method: &str, value: &'a str) -> Result<Cow<'a, str>, ApiError> {
-    if !(method.starts_with("step_up.") || method.starts_with("ObservabilityService/")) {
+    if !method.starts_with("ObservabilityService/") {
         return Ok(Cow::Borrowed(value));
     }
     Ok(Cow::Owned(credential_digest(value)?))
@@ -189,12 +189,6 @@ impl ConfirmationService {
             return Err(ApiError::new(BusinessCode::RevisionConflict));
         }
         Ok(())
-    }
-
-    pub(crate) fn revoke_step_up(&mut self, session_keys: &std::collections::HashSet<String>) {
-        self.pending.retain(|_, pending| {
-            !pending.method.starts_with("step_up.") || !session_keys.contains(&pending.session)
-        });
     }
 
     /// Drops any token past its expiry.

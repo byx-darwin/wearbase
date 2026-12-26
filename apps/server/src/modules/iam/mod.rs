@@ -7,8 +7,8 @@ mod permission;
 
 pub use permission::Permission;
 mod repository;
+pub(crate) mod role_change;
 pub(crate) mod role_grants;
-pub mod security;
+pub(crate) mod security;
 pub mod service;
-pub(crate) mod step_up;
 pub(crate) mod user_directory;

@@ -6,7 +6,7 @@ use time::{Duration, OffsetDateTime};
 
 // Stable library entry points used by service-level callers.
 pub use crate::modules::{
-    iam::{security, service as iam},
+    iam::service as iam,
     identity::{access, service as auth},
 };
 use crate::{

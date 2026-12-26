@@ -208,15 +208,15 @@ for (const name of identityMessages) {
 }
 writeFileSync(path.join(outDir, "identity.ts"), `${identityLines.join("\n").trimEnd()}\n`);
 
-// iam.ts — IAM and security request/response types and item views.
-const iamMessages = new Set(["UserItem", "RoleItem", "RoleGrantScope", "RoleRpcScope", "PermissionItem", "ApiResourceItem", "RoleAssignmentOperation", "RolePermissionsOperation", "AuditEventItem", "RateLimitRuleItem"]);
-for (const serviceName of ["IamService", "SecurityService", "AuditService", "RateLimitService"]) {
+// iam.ts — IAM request/response types and item views.
+const iamMessages = new Set(["UserItem", "RoleItem", "RoleGrantScope", "RoleRpcScope", "PermissionItem", "ApiResourceItem", "AuditEventItem", "RateLimitRuleItem"]);
+for (const serviceName of ["IamService", "AuditService", "RateLimitService"]) {
   for (const rpc of services.get(serviceName)?.values() ?? []) {
     iamMessages.add(rpc.request);
     iamMessages.add(rpc.response);
   }
 }
-const iamLines = [...header, 'import type { AuditMethod, AuditOutcome, StepUpOperation } from "./enums";', 'import type { IntegrationConfigChange } from "./integrations";', ""];
+const iamLines = [...header, 'import type { AuditMethod, AuditOutcome } from "./enums";', ""];
 for (const name of iamMessages) {
   iamLines.push(...messageLines(name, messages.get(name) ?? [], enums, messages), "");
 }
@@ -230,7 +230,7 @@ iamLines.push("export const ADMIN_MENU_PATHS = [", ...navigationPaths.map((entry
 writeFileSync(path.join(outDir, "iam.ts"), `${iamLines.join("\n").trimEnd()}\n`);
 
 const integrationMessages = new Set([
-  "IntegrationConfigChange", "ManagedStorageConfig", "StorageConnectionInput", "StorageCredentials",
+  "ManagedStorageConfig", "StorageConnectionInput", "StorageCredentials",
   "ManagedSmtpConfig", "SmtpConnectionInput", "SmtpCredentials", "StorageBucket", "StorageLocation",
 ]);
 for (const serviceName of ["StorageService", "NotificationService"]) {

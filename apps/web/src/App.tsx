@@ -32,7 +32,6 @@ const PersonalProfile = lazy(() => import("./pages/ProfileDevice").then(module =
 const Review = lazy(() => import("./pages/Review").then(module => ({ default: module.Review })));
 const RateLimits = lazy(() => import("./pages/RateLimits").then(module => ({ default: module.RateLimits })));
 const Roles = lazy(() => import("./pages/Roles").then(module => ({ default: module.Roles })));
-const StepUpPolicies = lazy(() => import("./pages/StepUpPolicies").then(module => ({ default: module.StepUpPolicies })));
 const TotpSetup = lazy(() => import("./pages/TotpSetup").then(module => ({ default: module.TotpSetup })));
 const Users = lazy(() => import("./pages/Users").then(module => ({ default: module.Users })));
 
@@ -122,14 +121,6 @@ export default function App() {
           element={
             <RequirePermission permission="permission:read">
               <Permissions />
-            </RequirePermission>
-          }
-        />
-        <Route
-          path="security/step-up"
-          element={
-            <RequirePermission permission="security:policy:manage">
-              <StepUpPolicies />
             </RequirePermission>
           }
         />

@@ -71,9 +71,6 @@ const permissionMenus = [
     ["observability:alerts:read", "页面访问", "查看有权访问的数据源的告警规则与历史。"],
     ["observability:alerts:manage", "内置操作", "试算、修订和停启告警规则。"],
   ] },
-  { menu: "登录验证", directory: "安全运营", permissions: [
-    ["security:policy:manage", "内置操作", "查看登录验证说明，兼容旧版策略接口。"],
-  ] },
 ];
 
 const permissionDisplay = new Map(permissionMenus.flatMap(({ menu, directory, permissions }, order) =>

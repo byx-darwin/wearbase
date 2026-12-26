@@ -1,4 +1,4 @@
-//! Transactional authenticator rotation and old step-up grant revocation.
+//! Transactional authenticator rotation.
 
 use laravel::db;
 use secrecy::ExposeSecret;
@@ -8,7 +8,6 @@ use crate::{
     domain::ApiError,
     modules::{
         audit::domain::AuditWrite,
-        iam::confirmation::credential_digest,
         identity::replacement::{ReplacementTicket, check_challenge, expired, unavailable},
     },
     proto::admin::v1,
@@ -75,7 +74,6 @@ impl SqlStore {
             .update()
             .await
             .map_err(unavailable)?;
-            Self::revoke_totp_grants(user_id).await?;
             if let Some(event) = event {
                 self.append_audit(&event.event).await?;
             }
@@ -83,24 +81,5 @@ impl SqlStore {
         })
         .await
         .map_err(|error| recover_api_error(&error))
-    }
-
-    pub(crate) async fn revoke_totp_grants(user_id: &str) -> Result<(), ApiError> {
-        let rows = db::query!("SELECT token FROM admin_sessions WHERE user_id = {user_id}")
-            .use_write_connection()
-            .select()
-            .await
-            .map_err(unavailable)?;
-        for row in rows {
-            let token: String = row.try_get("token").map_err(unavailable)?;
-            let key = credential_digest(&token)?;
-            db::query!(
-                "DELETE FROM admin_confirmations WHERE session = {key} AND method LIKE 'step_up.%'"
-            )
-            .delete()
-            .await
-            .map_err(unavailable)?;
-        }
-        Ok(())
     }
 }

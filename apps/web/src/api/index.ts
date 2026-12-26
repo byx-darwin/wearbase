@@ -439,7 +439,7 @@ export const api = {
   },
 
   beginTotpReplacement(challenge: string): Promise<BeginTotpReplacementResponse> {
-    const body: Omit<BeginTotpReplacementRequest, "code"> = { challenge };
+    const body: BeginTotpReplacementRequest = { challenge };
     return request<BeginTotpReplacementResponse>("/AuthService/BeginTotpReplacement", {
       body,
       manual: true,
@@ -454,7 +454,7 @@ export const api = {
   },
 
   confirmTotpReplacement(ticket: string): Promise<ConfirmTotpReplacementResponse> {
-    const body: Omit<ConfirmTotpReplacementRequest, "code"> = { ticket };
+    const body: ConfirmTotpReplacementRequest = { ticket };
     return request<ConfirmTotpReplacementResponse>("/AuthService/ConfirmTotpReplacement", {
       body,
       manual: true,
@@ -635,7 +635,7 @@ export const api = {
     });
   },
 
-  setRolePermissions(params: Omit<SetRolePermissionsRequest, "stepUpToken"> & { stepUpToken?: string }): Promise<SetRolePermissionsResponse> {
+  setRolePermissions(params: SetRolePermissionsRequest): Promise<SetRolePermissionsResponse> {
     return request<SetRolePermissionsResponse>("/IamService/SetRolePermissions", {
       body: params,
       manual: true,
@@ -669,7 +669,7 @@ export const api = {
     });
   },
 
-  reviewIncident(body: Omit<ReviewIncidentRequest, "code">): Promise<IncidentSummary> {
+  reviewIncident(body: ReviewIncidentRequest): Promise<IncidentSummary> {
     return request<IncidentSummary>("/AuditService/ReviewIncident", {
       body, manual: true,
       validate(data) {

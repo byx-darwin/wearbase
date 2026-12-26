@@ -9,6 +9,26 @@ import type { Session } from "./types";
 // 派生类型由契约/Rust 唯一写入的 `src/generated/` 提供（生成器 proto/gen-web-types.mjs）。
 // 生成物与 IDL 的只读漂移检查见 `genDrift.test.ts`（临时目录输出，不覆写提交产物）。
 
+it("keeps login OTP and recipient verification separate from authenticated writes", () => {
+  const { services, messages, enums } = protoContract();
+  expect(services.has("SecurityService")).toBe(false);
+  expect(enums.has("StepUpOperation")).toBe(false);
+  expect([...messages.keys()].filter(name => name.includes("StepUp"))).toEqual([]);
+  const fields = (name: string) => {
+    const message = messages.get(name);
+    expect(message, name).toBeDefined();
+    return message?.map(field => field.name);
+  };
+  for (const name of ["AssignRoleRequest", "SetRolePermissionsRequest", "SetIntegrationConfigRequest",
+    "ReviewIncidentRequest", "BeginTotpReplacementRequest", "ConfirmTotpReplacementRequest"]) {
+    expect(fields(name)).not.toContain("step_up_token");
+    expect(fields(name)).not.toContain("code");
+  }
+  for (const name of ["VerifyTotpRequest", "ConfirmProfileEmailRequest", "VerifySmsSceneTestRequest"]) {
+    expect(fields(name)).toContain("code");
+  }
+});
+
 async function loginAs(code: string): Promise<Session> {
   const start = await api.startLogin("LOGIN");
   const login = await api.completeEnterpriseLogin(start.state, code);

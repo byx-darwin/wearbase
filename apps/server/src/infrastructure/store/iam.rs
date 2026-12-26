@@ -1,11 +1,11 @@
 //! Store dispatch and in-memory behavior for IAM.
 
 use super::{
-    ApiError, AuditWrite, BusinessCode, GrantScopeChange, MemoryStore, OffsetDateTime, Permission,
-    PreviewOutcome, RoleAssignment, RolePage, RolePermissionsChange, RoleRecord,
-    STEP_UP_OPERATIONS, SensitiveWrite, StepUpPolicy, Store, UserPage, UserRecord, WriteAuth,
-    authorize_inner, check_role_assignment, check_role_permissions, consume_sensitive_write,
-    grantable_inner, paginate, permissions_inner, read_step_up_policy, role_grants,
+    ApiError, BusinessCode, GrantScopeChange, MemoryStore, OffsetDateTime, Permission,
+    PreviewOutcome, RoleAssignment, RolePage, RolePermissionsChange, RoleRecord, SensitiveWrite,
+    Store, UserPage, UserRecord, WriteAuth, authorize_inner, check_role_assignment,
+    check_role_permissions, consume_sensitive_write, grantable_inner, paginate, permissions_inner,
+    role_grants,
 };
 
 impl MemoryStore {
@@ -244,39 +244,6 @@ impl MemoryStore {
         Ok(result)
     }
 
-    async fn list_step_up_policies(
-        &self,
-        auth: &WriteAuth<'_>,
-        clock: &dyn crate::service::Clock,
-    ) -> Result<Vec<StepUpPolicy>, ApiError> {
-        let state = self.lock().await;
-        authorize_inner(&state, auth, clock.now_utc())?;
-        STEP_UP_OPERATIONS
-            .into_iter()
-            .map(|operation| read_step_up_policy(&state, operation))
-            .collect()
-    }
-
-    async fn set_step_up_policy(
-        &self,
-        mut requested: StepUpPolicy,
-        auth: &WriteAuth<'_>,
-        clock: &dyn crate::service::Clock,
-        audit: Option<&AuditWrite>,
-    ) -> Result<StepUpPolicy, ApiError> {
-        let mut state = self.lock().await;
-        authorize_inner(&state, auth, clock.now_utc())?;
-        let current = read_step_up_policy(&state, requested.operation)?;
-        requested.revision = current.next_revision(requested.revision)?;
-        state
-            .step_up_policies
-            .insert(requested.operation, requested);
-        if let Some(event) = audit {
-            state.audit.append(event);
-        }
-        Ok(requested)
-    }
-
     /// Resolves a user's current effective permission set from its live role
     /// grants, so authorization never relies on a stale login snapshot.
     pub async fn permissions_for_user(&self, user_id: &str) -> Vec<Permission> {
@@ -417,38 +384,6 @@ impl Store {
         match self {
             Self::Memory(store) => store.assign_role(assignment, auth, write).await,
             Self::Sql(store) => store.assign_role(assignment, auth, write).await,
-        }
-    }
-
-    pub(crate) async fn list_step_up_policies(
-        &self,
-        auth: &WriteAuth<'_>,
-        clock: &dyn crate::service::Clock,
-    ) -> Result<Vec<StepUpPolicy>, ApiError> {
-        match self {
-            Self::Memory(store) => store.list_step_up_policies(auth, clock).await,
-            Self::Sql(store) => store.list_step_up_policies(auth, clock).await,
-        }
-    }
-
-    pub(crate) async fn set_step_up_policy(
-        &self,
-        requested: StepUpPolicy,
-        auth: &WriteAuth<'_>,
-        clock: &dyn crate::service::Clock,
-        audit: Option<&AuditWrite>,
-    ) -> Result<StepUpPolicy, ApiError> {
-        match self {
-            Self::Memory(store) => {
-                store
-                    .set_step_up_policy(requested, auth, clock, audit)
-                    .await
-            }
-            Self::Sql(store) => {
-                store
-                    .set_step_up_policy(requested, auth, clock, audit)
-                    .await
-            }
         }
     }
 

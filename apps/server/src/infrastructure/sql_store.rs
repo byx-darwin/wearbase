@@ -105,7 +105,7 @@ impl SqlStore {
         Ok(())
     }
 
-    // Shared by login and step-up so the last accepted time step always moves forward.
+    // Reject a previously consumed login time step.
     /// Issues a confirmation token bound to the issuing session.
     ///
     /// # Errors

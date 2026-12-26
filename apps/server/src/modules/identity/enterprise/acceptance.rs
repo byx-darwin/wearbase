@@ -619,7 +619,6 @@ async fn test_rotate_employee_authenticator(
     let new_secret = SecretString::from(string_field(&pending, "secret")?);
     let request = v1::ConfirmTotpReplacementRequest {
         ticket: string_field(&pending, "ticket")?,
-        ..Default::default()
     };
     let (first, second) = tokio::join!(
         browser.pb_with_csrf(CONFIRM, request.clone(), &employee.cookie, &employee.csrf),
@@ -757,10 +756,6 @@ async fn test_role_grant_scope(
     viewer: &BoundEmployee,
     viewer_secret: &str,
 ) -> anyhow::Result<()> {
-    let policy = browser.json("SecurityService/SetStepUpPolicy",
-        json!({"operation":"SET_ROLE_PERMISSIONS","required":false,"ttlSeconds":120,"expectedRevision":"1"}),
-        admin_session, admin_csrf).await?;
-    let _ = data(policy).await?;
     let mut request = v1::SetRolePermissionsRequest {
         role_id: "viewer".to_owned(),
         permissions: vec![
@@ -927,11 +922,6 @@ async fn configure_sms_fixture(
     csrf: &str,
 ) -> anyhow::Result<String> {
     for (rpc, request) in [
-        (
-            "SecurityService/SetStepUpPolicy",
-            json!({"operation":"SET_ALIYUN_SMS_CONFIG","required":false,
-            "ttlSeconds":120,"expectedRevision":"1"}),
-        ),
         (
             "NotificationService/SetChannelConfig",
             json!({"provider":"ALIYUN_SMS","credentialRef":"fixture","expectedRevision":"0"}),

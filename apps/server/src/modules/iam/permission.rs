@@ -19,8 +19,6 @@ pub enum Permission {
     UserRoleAssign,
     /// Replace a role's permission set (`role:permission:write`).
     RolePermissionWrite,
-    /// Read and configure sensitive operation verification policies.
-    SecurityPolicyManage,
     /// Read sensitive operation audit events.
     AuditRead,
     /// Read and manage request rate limit rules.
@@ -90,7 +88,6 @@ impl Permission {
             Self::DepartmentManage => "department:manage",
             Self::UserRoleAssign => "user:role:assign",
             Self::RolePermissionWrite => "role:permission:write",
-            Self::SecurityPolicyManage => "security:policy:manage",
             Self::ObservabilityDashboardRead => "observability:dashboard:read",
             Self::ObservabilityMetricsRead => "observability:metrics:read",
             Self::ObservabilityTracesRead => "observability:traces:read",
@@ -123,7 +120,6 @@ impl Permission {
             Self::DepartmentManage => "管理部门",
             Self::UserRoleAssign => "分配角色",
             Self::RolePermissionWrite => "配置角色权限",
-            Self::SecurityPolicyManage => "管理二次验证策略",
             Self::ObservabilityDashboardRead => "查看监控总览",
             Self::ObservabilityMetricsRead => "查看接口指标",
             Self::ObservabilityTracesRead => "查看调用链",
@@ -160,7 +156,6 @@ impl Permission {
             "department:manage" => Some(Self::DepartmentManage),
             "user:role:assign" => Some(Self::UserRoleAssign),
             "role:permission:write" => Some(Self::RolePermissionWrite),
-            "security:policy:manage" => Some(Self::SecurityPolicyManage),
             "observability:dashboard:read" => Some(Self::ObservabilityDashboardRead),
             "observability:metrics:read" => Some(Self::ObservabilityMetricsRead),
             "observability:traces:read" => Some(Self::ObservabilityTracesRead),
@@ -184,7 +179,7 @@ impl Permission {
 
     /// Every known permission, in display order.
     #[must_use]
-    pub fn all() -> [Self; 26] {
+    pub fn all() -> [Self; 25] {
         [
             Self::UserRead,
             Self::UserManage,
@@ -194,7 +189,6 @@ impl Permission {
             Self::DepartmentManage,
             Self::UserRoleAssign,
             Self::RolePermissionWrite,
-            Self::SecurityPolicyManage,
             Self::ObservabilityDashboardRead,
             Self::ObservabilityMetricsRead,
             Self::ObservabilityTracesRead,

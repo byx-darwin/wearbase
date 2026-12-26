@@ -16,7 +16,6 @@ import {
   sessionFromCookies,
   type MockApplication,
   type MockState,
-  type MockStepUpOperation,
   type PendingConfirmation,
   type Scenario,
 } from "./state";
@@ -31,7 +30,6 @@ export const PERMISSION_DICTIONARY = [
   { code: "permission:read", name: "查看权限" },
   { code: "role:permission:write", name: "修改角色权限" },
   { code: "user:role:assign", name: "分配角色" },
-  { code: "security:policy:manage", name: "管理二次验证策略" },
   { code: "audit:read", name: "读取审计记录" },
   { code: "rate-limit:manage", name: "管理限流配置" },
 ];
@@ -63,7 +61,7 @@ function normalizedPermissions(roleId: string, permissions: string[]): string[] 
 }
 
 function canChangeRestrictedPermissions(roleId: string, operator: string[], before: string[], after: string[]): boolean {
-  return ["security:policy:manage", "audit:read", "rate-limit:manage"].every((permission) => {
+  return ["audit:read", "rate-limit:manage"].every((permission) => {
     const requested = after.includes(permission);
     return (roleId !== "admin" || requested) &&
       (operator.includes(permission) || before.includes(permission) === requested);
@@ -675,7 +673,7 @@ export const handlers = [
       if (guard) return guard;
       const body = await readBody<{
         roleId?: string; permissions?: string[]; expectedRevision?: string;
-        confirmationToken?: string; stepUpToken?: string;
+        confirmationToken?: string;
       }>(request);
       const auth = requireSession(cookies, "role:permission:write");
       if (!("sessionId" in auth)) return auth;
@@ -721,43 +719,6 @@ export const handlers = [
     return okJson({ items, nextBeforeEventId: events.length > limit ? items.at(-1)?.eventId : undefined });
   }),
 
-  http.post("/api/admin/v1/SecurityService/ListStepUpPolicies", ({ cookies }) => {
-    const guard = scenarioGuard();
-    if (guard) return guard;
-    const auth = requireSession(cookies, "security:policy:manage");
-    return auth instanceof HttpResponse ? auth : okJson({ items: Object.values(state.stepUpPolicies) });
-  }),
-
-  http.post("/api/admin/v1/SecurityService/SetStepUpPolicy", ({ request, cookies }) =>
-    auditMutation("AUDIT_METHOD_SET_STEP_UP_POLICY", request, cookies, async () => {
-      const guard = scenarioGuard();
-      if (guard) return guard;
-      const auth = requireSession(cookies, "security:policy:manage");
-      if (!("sessionId" in auth)) return auth;
-      const body = await readBody<{
-        operation?: string; required?: boolean; ttlSeconds?: number; expectedRevision?: string;
-      }>(request);
-      const { operation, required, ttlSeconds, expectedRevision } = body;
-      if ((operation !== "ASSIGN_ROLE" && operation !== "SET_ROLE_PERMISSIONS") ||
-          required !== false || typeof ttlSeconds !== "number" ||
-          !Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > 600) {
-        return errorJson(400, 40001, "invalid_field");
-      }
-      const current = state.stepUpPolicies[operation];
-      if (expectedRevision !== current.revision) return errorJson(409, 40902, "revision_conflict");
-      const updated: MockState["stepUpPolicies"][MockStepUpOperation] = { operation, required, ttlSeconds, revision: String(Number(current.revision) + 1) };
-      state.stepUpPolicies[operation] = updated;
-      return okJson(updated);
-    })),
-
-  http.post("/api/admin/v1/SecurityService/VerifyStepUp", ({ cookies }) => {
-    const auth = requireSession(cookies);
-    if (!("sessionId" in auth)) return auth;
-    return errorJson(400, 40001, "invalid_field", {
-      fields: [{ field: "operation", reason: "step_up_disabled" }],
-    });
-  }),
-
   http.post("/api/admin/v1/IamService/AssignRole", ({ request, cookies }) =>
     auditMutation("AUDIT_METHOD_ASSIGN_ROLE", request, cookies, async () => {
       const guard = scenarioGuard();
@@ -769,7 +730,6 @@ export const handlers = [
         roleId?: string;
         expectedRevision?: string;
         confirmationToken?: string;
-        stepUpToken?: string;
       }>(request);
       const auth = requireSession(cookies, "user:role:assign");
       if (!("sessionId" in auth)) {
